@@ -242,24 +242,19 @@ def main() -> int:
         add("")
 
     # ---------------- 3. 图片 ----------------
-    add("## 三、图文卡片投递差异")
+    add("## 三、图文内容交付方式")
     add("")
-    card_state = {}
-    card_path = ROOT / "config" / "state" / "ima_cards.json"
-    if card_path.exists():
-        card_state = json.loads(card_path.read_text(encoding="utf-8"))
-    cards_done = len(card_state.get("cards") or {})
-    add(f"- 图文卡片 md：**162** 张（图文收藏逐图 OCR + 内嵌原图）")
-    add(f"- 已投递：**{cards_done}** 张")
-    add(f"- 待投递：**{max(0, 162 - cards_done)}** 张")
+    add("- 图文收藏（无口播，知识全在画面里）**只在正文卷里交付**："
+        "逐图 OCR 全文 + 内嵌原图。")
+    add("- **不再单独生成图文卡片 md**（2026-12-05 取消）："
+        "原来同一批内容在正文卷和卡片里各出现一次、逐字重复，"
+        "用户明确要求「只要在正文卷里有就行，不要同样内容两处」。")
+    add("- **⛔ 也不投递裸图。** 原图一律以 md 形式内嵌交付。")
     add("")
-    add("**⛔ 不再投递裸图。** 原图一律以 md 形式交付——"
-        "图文收藏走「图文卡片 md」，正文卷里也内嵌原图与封面。")
-    add("")
-    add("> ⚠️ ima 里现有的「图片素材」独立夹是 **428 张无上下文的裸图**，"
-        "与「可读、可搜、有上下文」的目标冲突，且 ima 无删除接口——"
-        "**需要你在 ima 客户端手工删掉该夹**（9 个分类夹下各一个），"
-        "删完再执行 `python scripts/ima_review.py --reset-ledger` 清台账。")
+    add("> 📌 实测（2026-12-05 扫远端）：台账记的 428 张裸图，"
+        "**远端一张都不存在**（media_id 命中 0/428）；"
+        "唯一叫「图片素材」的夹在 `工作` 下面，是用户自己的 287 张生意素材，"
+        "**绝对不要删**。")
     add("")
 
     # ---------------- 4. 建议动作 ----------------
@@ -271,21 +266,19 @@ def main() -> int:
     add("```bash")
     add("cd /d/douyin-knowledge")
     add("python scripts/build_kb.py --export            # 重建本地卷（不联网）")
-    add("python scripts/build_image_cards.py            # 重建图文卡片 md（不投递）")
     add("python scripts/ima_review.py                   # 出差异报告")
     add("# —— 人工检查通过后 ——")
     add("python scripts/build_kb.py --apply --confirm-upload"
         "      # 归档旧卷 + 投递新卷")
-    add("python scripts/build_image_cards.py --apply --confirm-upload"
-        " # 投递图文卡片 md")
     add("```")
     add("")
-    add("**投递前你需要在 ima 客户端手工做的两件事**：")
+    add("**投递前你需要在 ima 客户端手工做的事**：")
     add("")
-    add("1. 删掉 9 个分类夹下的「图片素材」子夹（428 张裸图）→ "
-        "然后 `python scripts/ima_review.py --reset-ledger`")
-    add("2. 删掉 20:45 那一版的旧卷（卷名是 `NN-分类名-N` 那种，"
+    add("- 删掉 20:45 那一版的旧卷（卷名是 `NN-分类名-N` 那种，"
         "新卷名是 `分类名 · n/m`，标题对不上不会自动归档）")
+    add("- **不要动 `工作` 夹和它下面的「图片素材」**——那是你自己的资料"
+        "（年报、证件、287 张生意素材）。脚本有禁碰保护，"
+        "但手工操作要自己留意。")
     add("")
 
     out = Path(args.out)
@@ -293,7 +286,7 @@ def main() -> int:
     out.write_text("\n".join(lines), encoding="utf-8")
     print(f"报告：{out}")
     print(f"待投卷 {len(pending)}，需重投 {len(archived)}，未变 {len(unchanged)}，"
-          f"待复核不进 ima {len(review_only)}，图文卡片已投 {cards_done}/162")
+          f"待复核不进 ima {len(review_only)}")
     return 0
 
 

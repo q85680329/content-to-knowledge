@@ -83,7 +83,10 @@ STATE_FILE = OUT_DIR / "upload-state.json"
 
 sys.path.insert(0, str(ROOT))
 from core import store  # noqa: E402
+from core import entry_format  # noqa: E402  2026-12-05：条目结构化呈现
+from core import md_design  # noqa: E402  2026-12-05：按 ima 实测的排版规范
 from core.ima_target import kb_id as resolve_kb_id  # noqa: E402  Q90：kb_id 单一来源
+from core.ocr_shape import render_ocr  # noqa: E402  图形化 OCR 的识别与标注
 from core.textutil import ocr_lead  # noqa: E402
 from core.upload_gate import require_confirm  # noqa: E402
 
@@ -416,115 +419,186 @@ def md_slug(text: str) -> str:
     return s.strip("-")
 
 
-def split_paragraphs(text: str, limit: int = 300) -> str:
+def split_paragraphs(text: str, limit: int = 300, min_sentences: int = 4) -> str:
     """长口播分段。
 
     ASR 没带时间戳（transcripts 表只有正文），所以只能在句子边界硬断，
     保证打开不是一整堵墙。断句点优先用句末标点，其次换行。
+
+    【2026-12-05 修】原来只看字数（limit=300），可 271 字的口播整段返回、
+    不分——但实测 ima 里 271 字连成一段读起来就是一堵墙（而且 ima 会把
+    不空行的连续行拆开，拆出来的位置还不是语义边界）。
+
+    改成**按句子数分段**：每段至少 min_sentences 句，或超过 limit 字就断。
+    这样 271 字、10 句的口播会被切成 3 段，读起来有呼吸。
     """
     text = (text or "").strip()
-    if len(text) <= limit:
+    if not text:
+        return ""
+    sentences = [s for s in re.split(r"(?<=[。！？!?；;\n])", text) if s]
+    # 【2026-12-05 修】原来这里有个早退：`if len(sentences) <= min_sentences: return text`。
+    # 那会让「整段没有句末标点」的口播（ASR 把循环字幕转成
+    # 「Five O'clockFive O'clock…」523 字的一整段）**原样返回**，
+    # 后面的分段逻辑全被跳过——实测这类内容在 ima 里就是一堵 500 字的墙。
+    # 现在只对「本来就短」早退，超长的继续往下切。
+    if len(sentences) <= min_sentences and len(text) <= limit:
         return text
+
     out: list[str] = []
     buf = ""
-    for sentence in re.split(r"(?<=[。！？!?；;\n])", text):
-        if not sentence:
-            continue
-        if len(buf) + len(sentence) > limit and buf.strip():
+    count = 0
+    for sentence in sentences:
+        if buf.strip() and (
+            len(buf) + len(sentence) > limit or count >= min_sentences
+        ):
             out.append(buf.strip())
             buf = ""
+            count = 0
         buf += sentence
+        count += 1
     if buf.strip():
         out.append(buf.strip())
-    return "\n\n".join(out)
+
+    # 【2026-12-05 补】单句超长时也要断。
+    # 口播里常有一整句不带标点的话（ASR 把一整段话当成一句），
+    # 上面按句断完还是一整段 800 字——ima 里就是一堵墙。
+    # 这里对超过 limit 的段落，再按逗号/顿号断一次。
+    final: list[str] = []
+    for para in out:
+        if len(para) <= limit:
+            final.append(para)
+            continue
+        buf = ""
+        for piece in re.split(r"(?<=[，,、])", para):
+            if not piece:
+                continue
+            if len(buf) + len(piece) > limit and buf.strip():
+                final.append(buf.strip())
+                buf = ""
+            buf += piece
+        if buf.strip():
+            final.append(buf.strip())
+    # 【2026-12-05 补】仍超长的（整段没有标点可断，ASR 常见）：
+    # 按固定长度硬切。总比一堵 500 字的墙好——ima 会把它当成一行渲染。
+    hard: list[str] = []
+    for para in final:
+        if len(para) <= limit:
+            hard.append(para)
+            continue
+        for i in range(0, len(para), limit):
+            piece = para[i:i + limit]
+            if piece.strip():
+                hard.append(piece.strip())
+    return "\n\n".join(hard)
 
 
 def render_entry(no: str, row: dict, extra: dict) -> str:
     """一条收藏的正文块。有总结先给总结，再给口播原文——顺序影响检索权重。
+
     Q59：no = 领域号-稳定seq（如 12-0417），不再用排序位置。
-    Q91~Q96：目录可点、字段排版不粘连、相关条目带标题、长口播分段、
-    卷头卷尾是读者视角而不是运维口径。"""
+
+    【2026-12-05 排版重做】按 ima 实测结果改写，依据见
+    docs/ima-markdown-rendering.md（探针投进 ima 后读回 chunk 得到）：
+      - 表格 ✅ 保留（含 <br> 换行、空表头）→ 元信息改用表格
+      - 引用块 ✅ 保留（多行都在）→ 提示用引用块
+      - **粗体** ❌ 标记被剥掉 → 原来的「**讲了什么**：」全是无效强调
+      - `- 列表` ❌ 符号消失 → 并列内容改用「· 」前缀的独立段落
+      - 图片按容器宽度铺满 → 竖长原图内嵌会变成细长条，改成限宽/给链接
+    """
     title = (row["title"].strip() or "（无标题）")
-    lines = [f"### {no}｜{title}", ""]
+    lines = [f"### {no}｜{entry_format.short_title(title)}", ""]
 
     images = extra.get("images") or []
     ocr = (extra.get("ocr") or "").strip()
-    meta = [f"作者：{row.get('author') or '未知'}"]
+
+    # ---- 元信息表（实测 ima 渲染表格）----
+    meta_rows: list[tuple[str, str]] = [
+        ("作者", (row.get("author") or "未知")[:40]),
+    ]
     if row.get("collected"):
-        meta.append(f"收录于 {row['collected']}")
-    if extra.get("chars"):
-        meta.append(f"口播 {extra['chars']} 字")
-    if extra.get("media_kind") == "image":
-        meta.append(f"图文 {len(images)} 张（无口播，知识在画面里）")
-    elif ocr:
-        meta.append(f"画面文字 {len(ocr)} 字")
-    if not extra.get("chars") and not ocr:
-        meta.append("仅标题与链接")
-    # Q93：分隔符用普通「 · 」，不用全角竖线——全角竖线在等宽字体里
-    # 像表格线，窄屏还会换行错位。
-    lines.append("- " + " · ".join(meta))
+        meta_rows.append(("收录", str(row["collected"])[:10]))
     if extra.get("source_url"):
-        lines.append(f"- 原链接：{extra['source_url']}")
+        meta_rows.append(("来源", extra["source_url"]))
+    if extra.get("chars"):
+        meta_rows.append(("口播", f"{extra['chars']} 字"))
+    if extra.get("media_kind") == "image":
+        meta_rows.append(("形态", f"图文 {len(images)} 张（无口播，知识在画面里）"))
+    elif ocr:
+        meta_rows.append(("形态", f"视频，画面文字 {len(ocr)} 字"))
+    if not extra.get("chars") and not ocr:
+        meta_rows.append(("形态", "仅标题与链接"))
     if extra.get("suspect_reason"):
         # Q92：正文里不写内部状态词（keep_status / transcripts / faith_status），
         # 读者只需要知道「这条待复核」，具体原因在控制台与库里查。
-        lines.append("- ⚑ 待复核")
+        meta_rows.append(("状态", "⚑ 待复核（内容待人工确认）"))
+    table = md_design.meta_table(meta_rows)
+    if table:
+        lines += table + [""]
 
-    # 视频封面：只给「没有口播全文」的条目（Q95）。
+    # ---- 视频封面：只给「没有口播全文」的条目（Q95）----
     # 有口播的条目正文已经说清一切，再插一张封面是纯冗余；
     # 而没有口播的条目，封面是唯一的视觉线索。
     # 全部 3000 多个封面都塞进卷会让导入下载几千张图（几十分钟），
     # 按「无正文才配图」收敛到几百张。
     cover = extra.get("cover_url") or ""
     if cover and not extra.get("text"):
-        lines += ["", f"![{title[:24]} 封面]({cover})"]
+        lines += ["", md_design.embed_image(cover, f"{title[:24]} 封面")]
 
+    # ---- 摘要区 ----
     # 「可能问什么」放在最前：ima 按文本召回，用户提问的措辞先出现在正文里
     # 才能命中。这是 RAGFlow auto-question 的做法，顺序影响权重。
-    if extra.get("questions"):
-        lines += ["", "**可能问到**："] + [f"- {q.strip()}" for q in extra["questions"] if q.strip()]
+    #
+    # 但它是给检索用的，不是给人读的——三个问题各占一段太占版面，
+    # 压成一行（实测 ima 会把换行拆开，同段内多个问句更紧凑）。
+    compact_q = entry_format.compact_questions(extra.get("questions") or [])
+    if compact_q:
+        lines += ["", f"可能问到：{compact_q}"]
+
     if extra.get("summary"):
-        lines += ["", f"**讲了什么**：{extra['summary']}"]
-        points = [p for p in (extra.get("points") or "").split("|") if p.strip()]
-        if points:
-            lines += ["", "**要点**："] + [f"- {p.strip()}" for p in points]
-        if extra.get("concepts"):
-            rendered_c = "；".join(
-                f"{c.get('term')}：{c.get('def')}" if c.get("def") else str(c.get("term"))
-                for c in extra["concepts"]
-                if isinstance(c, dict) and c.get("term")
-            )
-            if rendered_c:
-                # Q93：概念改成无序列表。原来用「；」拼，定义自带句号，
-                # 渲染出来是「…可控。；全局交互原则…」这种断句。
-                lines += ["", "**概念**："] + [
-                    f"- {c.get('term')}：{c.get('def')}"
-                    for c in extra["concepts"]
-                    if isinstance(c, dict) and c.get("term") and c.get("def")
-                ] or [f"- {rendered_c}"]
-        if extra.get("value"):
-            lines += ["", f"**适合谁**：{extra['value']}"]
-        if extra.get("tools"):
-            rendered = "、".join(
-                f"{t.get('name')}（{t.get('use')}）" if t.get("use") else str(t.get("name"))
-                for t in extra["tools"]
-                if isinstance(t, dict) and t.get("name")
-            )
-            if rendered:
-                # Q93：每个字段前统一留空行，否则「适合谁」会和下一行粘连
-                lines += ["", f"**提到的工具**：{rendered}"]
+        lines += ["", "讲了什么", "", extra["summary"]]
+
+    points = [p for p in (extra.get("points") or "").split("|") if p.strip()]
+
+    # 步骤：教程类内容的要点常自带顺序标记（「方法一：…」「第一步…」），
+    # 单列成表格比混在要点里好读。用户明确要求「步骤等等关键信息要显示」。
+    steps = entry_format.extract_steps(points)
+    if steps:
+        lines += ["", "步骤", ""] + entry_format.steps_table(steps)
+        # 已经单列成步骤的要点，不再在「要点」里重复一遍
+        rest_points = [p for p in points if not entry_format._STEP_PREFIX.match(p)]
+        if rest_points:
+            lines += ["", "要点"] + md_design.bullet_list(rest_points)
+    elif points:
+        lines += ["", "要点"] + md_design.bullet_list(points)
+
+    if extra.get("concepts"):
+        pairs = [
+            f"{c.get('term')}：{c.get('def')}"
+            for c in extra["concepts"]
+            if isinstance(c, dict) and c.get("term") and c.get("def")
+        ]
+        if pairs:
+            lines += ["", "概念"] + md_design.bullet_list(pairs)
+    if extra.get("value"):
+        lines += ["", "适合谁", "", extra["value"]]
+    if extra.get("tools"):
+        # 工具表：工具名 + 在这条里用它做什么。挤成一句话时工具一多就成了一坨。
+        tool_rows = entry_format.tools_table(extra["tools"])
+        if tool_rows:
+            lines += ["", "提到的工具", ""] + tool_rows
 
     tags = row.get("tags") or []
     if tags:
-        lines += ["", f"**标签**：{'、'.join(tags)}"]
+        lines += ["", "标签", "", "、".join(tags)]
     if extra.get("evidence"):
-        lines += ["", f"*依据：{extra['evidence']}，以上摘要为模型归纳，核对请看口播原文。*"]
+        # 「以上摘要为模型归纳，核对请看口播原文」每条都写太长，
+        # 压成一句；标签已经说明了来源类型。
+        lines += ["", f"（{extra['evidence']}，摘要有出入以口播原文为准）"]
         if extra.get("related"):
             # Q94：相关条目带标题，读者不看正文也知道那是什么。
             # 纯编号（#0527）等于让读者猜。
-            lines += ["", "**相关条目**："]
-            for rel in extra["related"]:
-                lines.append(f"- [{rel['title']}](#{rel['slug']})　{rel['no']}")
+            lines += ["", "相关条目"] + md_design.bullet_list(
+                [f"{rel['title']}　{rel['no']}" for rel in extra["related"]])
 
     if extra.get("text"):
         body = extra["text"].strip()
@@ -532,7 +606,10 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
         if truncated:
             body = body[:MAX_TRANSCRIPT]
         # Q95：长口播分段，不再一整段
-        lines += ["", "**口播原文**：", "", split_paragraphs(body)]
+        # clean_body：ASR 转录里偶尔带 `- ` / `**` / `---`，
+        # 而实测 ima 会剥掉这些标记（列表符号消失、强调变纯文本、
+        # 分隔线变空行）。只清排版符号，不改字——转录的价值在于它是原话。
+        lines += ["", "口播原文", "", split_paragraphs(entry_format.clean_body(body))]
         if truncated:
             lines += ["", f"（原文共 {extra['chars']} 字，此处截断至 {MAX_TRANSCRIPT} 字）"]
 
@@ -541,30 +618,57 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
     # 在 ima 里既搜不到也读不到，等于没收录。
     if ocr:
         is_image = extra.get("media_kind") == "image"
-        body = ocr
+        # 2026-12-05：图形化内容（吉他谱/指板图/图表）不能原样灌进正文。
+        # OCR 把二维结构压成一列单字符，读者看到的是无法解读的乱码，
+        # 而且这些乱码会污染 ima 的语义检索。识别出来后只保留可读的
+        # 元信息头部（曲名/调弦/速度/制谱人），符号流换成「看原图」的标注。
+        body, graphic_hint = render_ocr(ocr, len(images))
         truncated = len(body) > MAX_OCR
         if truncated:
             body = body[:MAX_OCR]
         if is_image:
-            head = f"**画面文字**（图文 OCR，{len(images)} 张图，共 {len(ocr)} 字"
+            head = f"画面文字（图文 OCR，{len(images)} 张图，共 {len(ocr)} 字"
         else:
-            head = f"**关键帧画面文字**（补充信息，共 {len(ocr)} 字"
+            head = f"关键帧画面文字（补充信息，共 {len(ocr)} 字"
         if truncated:
             head += f"，此处截断至 {MAX_OCR} 字"
-        head += "）："
-        lines += ["", head, "", body]
+        head += "）"
+        lines += ["", head, ""]
+        if graphic_hint:
+            # 引用块：实测 ima 保留引用块，用来放提示最合适
+            lines += [f"> {graphic_hint}", ""]
+        # 关键帧的模板格式（「画面」/「文字」）是给模型看的，
+        # 改写成读者能扫的形式：画面 N + 描述 + 画面上的文字。
+        lines += [entry_format.humanize_keyframes(entry_format.clean_body(body))]
 
     # 原图：**内嵌**成 markdown 图片（Q91 之外的补充——用户明确要求图片出现在
     # md 里）。以前只给链接，ima 打开是一串网址，图片不会显示。
     if images:
-        shown = images[:MAX_IMAGE_LINKS]
-        # 张数说明永远有内容，避免出现「**原图**（）：」这种空括号
-        note = f"共 {len(images)} 张"
-        if len(images) > len(shown):
-            note += f"，此处列前 {len(shown)} 张"
-        lines += ["", f"**原图**（{note}）："]
-        for index, url in enumerate(shown, 1):
-            lines.append(f"![图 {index}]({url})")
+        # 【2026-12-05 图片尺寸设计】用户要求「图片的大小也要合理设计」。
+        #
+        # 实测：ima 的图片按容器宽度铺满（<img src=...> 不带 width 也是
+        # 铺满）。抖音原图常是 1440×2560 的竖长图，铺满后是一条占满
+        # 宽度的细长条，一屏放不下。
+        #
+        # 策略：**一律限宽内嵌**（width=560）。竖图限宽后是 560×996，
+        # 可读可滚；横图 560×315，也舒服。不靠猜竖横（URL 里的
+        # `1844:1440` 是服务器处理规格、不是原图宽高，猜不可靠）。
+        # 一条最多内嵌 3 张——再多的图会把这一条撑得比整卷还长，
+        # 剩下的给链接，想看的人自己点。
+        embed = images[:md_design.MAX_EMBED]
+        rest = images[md_design.MAX_EMBED:]
+
+        lines += ["", "原图"]
+        if embed:
+            lines += [""]
+            for index, url in enumerate(embed, 1):
+                lines.append(md_design.embed_image(url, f"图 {index}"))
+                lines.append("")
+        if rest:
+            lines += ["", f"其余 {len(rest)} 张原图链接：", ""]
+            for index, url in enumerate(rest, len(embed) + 1):
+                lines.append(f"· 图 {index}：{url}")
+                lines.append("")
 
     lines.append("")
     return "\n".join(lines)
@@ -999,7 +1103,8 @@ def overview_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
         item_title = (row["title"].strip() or "（无标题）")
         short = item_title[:40] + ("…" if len(item_title) > 40 else "")
         head.append(f"- {no}　{short}")
-    head += ["", "---", "",
+    # 【2026-12-05】`---` 分隔线在 ima 里会变成空行（实测），所以不用。
+    head += ["",
              f"共 {len(blocks)} 条 · 生成于 {now:%Y-%m-%d %H:%M} · 源：抖音收藏", ""]
     return "\n".join(head)
 
@@ -1025,19 +1130,28 @@ def volume_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
     # 现在改成：**卷头只放标题 + 概要 + 分节速览（≤8 行）**，
     # 全量索引挪到卷尾——索引本来就该在末尾，翻到底还能当检索表用。
     #
-    # 元信息不用 markdown 表格：没有证据表明 ima 会渲染表格，
-    # 万一不渲染，卷头第一眼就是一堆竖线。引用块（`>`）是实测能渲染的。
+    # 卷头：标题 + 概要 + 规模表 + 分节速览。
+    #
+    # 【2026-12-05 排版重做】依据 docs/ima-markdown-rendering.md 的实测：
+    # - 表格 ✅ 保留（含空表头）→ 规模信息用表格，比挤在引用块里整齐
+    # - `**粗体**` ❌ 标记被剥掉 → 不能用来强调
+    # - `- 列表` ❌ 符号消失 → 分节速览用「· 」前缀的独立段落
+    # - `---` ❌ 变空行 → 分段只能靠标题
     head = [
         f"# {vol_title(folder, vol, total_vols)}",
         "",
         f"> {folder.desc}",
-        f"> 本卷 {len(vol['blocks'])} 条"
-        + (f" · 有口播全文 {body_count} 条" if body_count else "")
-        + (f" · 以画面文字为主体 {ocr_count} 条" if ocr_count else "")
-        + f" · 更新于 {now:%Y-%m-%d}",
-        f"> 来源：抖音收藏 · 分类 {folder.title}",
         "",
     ]
+
+    stat_rows = [("条目数", f"{len(vol['blocks'])} 条")]
+    if body_count:
+        stat_rows.append(("有口播全文", f"{body_count} 条"))
+    if ocr_count:
+        stat_rows.append(("以画面文字为主体", f"{ocr_count} 条"))
+    stat_rows.append(("更新于", f"{now:%Y-%m-%d}"))
+    stat_rows.append(("分类", folder.title))
+    head += md_design.meta_table(stat_rows) + [""]
 
     # 分节速览：短到一眼扫完，告诉读者这卷里有什么
     sections: list[tuple[str, int]] = []
@@ -1052,10 +1166,8 @@ def volume_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
         head.append("## 分节速览")
         head.append("")
         for idx, (label, n) in enumerate(sections):
-            head.append(f"- {'一二三四五六七八九十'[min(idx, 9)]}、{label}　{n} 条")
+            head.append(f"· {'一二三四五六七八九十'[min(idx, 9)]}、{label}　{n} 条")
         head.append("")
-
-    head += ["---", ""]
 
     parts = ["\n".join(head)]
     current = None
@@ -1073,21 +1185,25 @@ def volume_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
     # ---------------------------------------------------------------- 卷尾索引
     # 放末尾有两个好处：卷头干净（ima 笔记开头就是标题与概要），
     # 翻到底还能当「这一卷有什么」的检索表用。
-    # 每条单独成行（`- ` 列表项），不要写成不带空行的裸行——
-    # 裸行在 Markdown 里是同一个段落，正是旧版布局崩掉的原因。
-    index = ["\n---\n", "## 全卷索引", ""]
+    #
+    # 【2026-12-05 排版重做】实测 ima 会剥掉 `- ` 的列表符号，
+    # 所以一整列 `- [标题](#锚点)` 渲染出来是一堵没有层次的 URL 墙；
+    # 而 `---` 分隔线会变成空行（无效）。
+    # 改成**表格**：编号 / 标题 / 形态三列，一眼能扫，且实测表格保留。
+    index = ["\n## 全卷索引\n", ""]
+    index.append("| 编号 | 标题 | 形态 |")
+    index.append("|---|---|---|")
     for row, extra, no, _ in vol["blocks"]:
         if extra.get("text"):
-            mark = "〔全文〕"
+            mark = "全文"
         elif extra.get("ocr"):
-            mark = "〔图文〕" if extra.get("media_kind") == "image" else "〔画面〕"
+            mark = "图文" if extra.get("media_kind") == "image" else "画面"
         else:
-            mark = ""
+            mark = "仅标题"
         title = (row["title"].strip() or "（无标题）")
         # Q91：截断到 40 字并补省略号（原来 [:56] 无省略号，句子断在半截）
         short = title[:40] + ("…" if len(title) > 40 else "")
-        index.append(f"- [{short}](#{md_slug(f'{no}｜{title}')})　{no}"
-                     + (f" · {mark}" if mark else ""))
+        index.append(f"| {no} | {short.replace('|', '｜')} | {mark} |")
     parts.append("\n".join(index))
 
     # Q96：卷尾给一行统计与生成时间，翻到末尾能看到卷的规模

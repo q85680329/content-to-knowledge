@@ -448,6 +448,83 @@ def check_quality_rules() -> None:
           and not is_refusal("详细讲解了安装步骤"))
 
 
+def check_layout_rules() -> None:
+    """排版规则（2026-12-05）：按 ima 实测固化，防以后改坏。
+
+    实测依据在 docs/ima-markdown-rendering.md——把探针笔记投进 ima
+    再用语义检索读回 chunk 得到的结论。这里守的是**最容易踩的四个**：
+
+    1. `**粗体**` 会被 ima 剥掉 → 正文里不该再有粗体标记
+    2. `- 列表` 的符号会消失 → 并列项用「· 」前缀的独立段落
+    3. `---` 分隔线会变空行 → 分段只能靠标题
+    4. 表格 ✅ 保留 → 元信息/工具/步骤应该用表格
+    """
+    import re
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+    idx = ROOT / "ima-export"
+    if not idx.exists():
+        check("H1 卷目录存在", False, "ima-export/ 不存在")
+        return
+
+    files = [p for p in idx.glob("*.md") if not p.name.startswith("10-")]
+    if not files:
+        check("H1 卷目录存在", False, "没有卷文件")
+        return
+
+    # 1) 正文里不该有粗体标记（卷头卷尾也查）
+    bold_hits = []
+    for p in files:
+        text = p.read_text(encoding="utf-8")
+        # 只查正文区（第一个 "## " 之后），卷头的引用块不算
+        body = text.split("## ", 1)[-1]
+        for m in re.finditer(r"\*\*[^*]{1,40}\*\*", body):
+            bold_hits.append(f"{p.name}: {m.group(0)[:24]}")
+            break
+    check("H2 正文不用粗体（ima 会剥掉标记）", not bold_hits,
+          f"{len(bold_hits)} 处：{bold_hits[:3]}")
+
+    # 2) 并列项用「· 」而不是 "- "
+    dash_hits = []
+    for p in files:
+        for line in p.read_text(encoding="utf-8").split("\n"):
+            if line.startswith("- ") and not line.startswith("- ["):
+                dash_hits.append(f"{p.name}: {line[:24]}")
+                break
+    check("H3 并列项不用减号列表（符号会消失）", not dash_hits,
+          f"{len(dash_hits)} 处：{dash_hits[:3]}")
+
+    # 3) 不用 --- 分隔线（会变空行）
+    sep_hits = [p.name for p in files
+                if any(ln.strip() == "---" for ln in p.read_text(encoding="utf-8").split("\n"))]
+    check("H4 不用 --- 分隔线（会变空行）", not sep_hits, f"{sep_hits[:3]}")
+
+    # 4) 元信息用表格
+    from build_kb import Folder  # noqa: F401  确认可导入
+    sample = files[0].read_text(encoding="utf-8")
+    has_meta_table = "|作者|" in sample.replace(" ", "") or "| 作者 |" in sample
+    check("H5 元信息用表格（实测 ima 保留表格）", has_meta_table)
+
+    # 5) 没有超长内容行（整段是一堵墙）
+    #
+    # 判据要排除两种**合理**的超长行：
+    # - 图片链接行（URL 本身几百字，是正常的）
+    # - 主题综述正文（LLM 写的导览，本来就是一段长文）
+    # 剩下的才是「内容被压成一行」的病：实测最典型的就是关键帧 OCR
+    # 里的排行榜被压成一行 527 字——渲染出来是一堵墙。
+    long_line = []
+    for p in files:
+        text = p.read_text(encoding="utf-8")
+        # 去掉综述正文段（## 主题综述 到下一个 ## 之间）
+        text = re.sub(r"## 主题综述\n\n.*?(?=\n## )", "", text, flags=re.S)
+        for line in text.split("\n"):
+            if len(line) > 400 and "![" not in line:
+                long_line.append(f"{p.name}: {len(line)} 字")
+                break
+    check("H6 无超长内容行（内容被压成一行）", not long_line,
+          f"{long_line[:3]}")
+
+
 def check_protected_folders() -> None:
     """禁碰保护（2026-12-05）：用户自有资料夹不能被脚本写。
 
@@ -622,6 +699,8 @@ def main() -> int:
         print("\n[G] 质检判定与投递保护")
         check_quality_rules()
         check_protected_folders()
+        print("\n[H] 排版规则（按 ima 实测）")
+        check_layout_rules()
         check_delivery_state(conn)
     finally:
         conn.close()

@@ -231,27 +231,14 @@ def build() -> int:
                 "src": str(src),
             })
 
+    # 2026-12-05：图文卡片这一层去掉了。
+    # 原来同一批图文内容会在两个地方各出现一次（正文卷一份 + 卡片一份），
+    # 逐字重复。用户明确指出「不要同样内容两处，太乱」。
+    # 正文卷里的图文条目本来就已经包含完整的逐图 OCR + 内嵌原图，
+    # 卡片没有提供任何额外信息——去掉它内容一点不丢。
     card_items: list[dict] = []
-    seen_c: set[str] = set()
-    for p in sorted(CARD_DIR.rglob("*.md")):
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        first = next((ln[2:].strip() for ln in text.split("\n")
-                      if ln.startswith("# ")), p.stem)
-        rel = p.relative_to(CARD_DIR)
-        fname = safe_name(first) + ".html"
-        n = 2
-        while fname in seen_c:
-            fname = safe_name(first, 55) + f" {n}.html"
-            n += 1
-        seen_c.add(fname)
-        write_doc(PREVIEW_DIR / "c" / fname, first, md_to_html(text))
-        card_items.append({
-            "group": rel.parent.name, "title": first,
-            "file": "c/" + fname,
-            "count": 0, "size": p.stat().st_size, "src": str(p),
-        })
 
-    total = sum(i["size"] for i in vol_items + card_items)
+    total = sum(i["size"] for i in vol_items)
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     def group_html(items: list[dict], key: str) -> str:
@@ -293,8 +280,7 @@ iframe{{width:100%;height:100%;border:0;background:var(--bg);
 <header>
   <h1>抖音知识库 · 本地预览</h1>
   <div class="meta">
-    卷 {len(vol_items)} 个 · 图文卡片 {len(card_items)} 张 ·
-    合计 {total/1048576:.1f} MB · 生成于 {now} ·
+    卷 {len(vol_items)} 个 · 合计 {total/1048576:.1f} MB · 生成于 {now} ·
     <b style="color:var(--warn)">未投递 ima</b>
   </div>
 </header>
@@ -302,8 +288,7 @@ iframe{{width:100%;height:100%;border:0;background:var(--bg);
   <aside>
     <h2>正文卷（{len(vol_items)}）</h2>
     {group_html(vol_items, "v")}
-    <h2>图文卡片（{len(card_items)}）</h2>
-    {group_html(card_items, "c")}
+
   </aside>
   <div id="pane"><iframe id="f" src="about:blank"></iframe></div>
 </main>
@@ -323,7 +308,7 @@ document.querySelectorAll('.links a').forEach(a=>{{
 
     size = (PREVIEW_DIR / "index.html").stat().st_size
     print(f"预览页已生成 → {PREVIEW_DIR / 'index.html'}")
-    print(f"  卷 {len(vol_items)} 个 · 卡片 {len(card_items)} 张 · "
+    print(f"  卷 {len(vol_items)} 个 · "
           f"内容 {total/1048576:.1f} MB · 索引页 {size/1024:.0f} KB")
     return 0
 

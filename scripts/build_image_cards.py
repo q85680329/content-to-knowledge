@@ -32,6 +32,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import ima_openapi as ima  # noqa: E402
 from build_kb import GROUP_SLOT, GROUP_TITLE, SLOT_BUY_TOOL, NAME_BUY_TOOL  # noqa: E402
 from core.ima_target import kb_id as resolve_kb_id  # noqa: E402  Q90：kb_id 单一来源
+from core.ocr_shape import render_ocr  # noqa: E402  图形化 OCR 的识别与标注
 from core.textutil import ocr_lead as textutil_ocr_lead  # noqa: E402
 from core.upload_gate import require_confirm  # noqa: E402
 from plan_structure import DOMAIN_GROUP, classify_item  # noqa: E402
@@ -144,7 +145,13 @@ def card_markdown(item: dict) -> str:
     if item.get("summary"):
         lines += ["**讲了什么**：", "", item["summary"], ""]
     if ocr:
-        lines += ["**画面文字**（逐图 OCR）：", "", ocr, ""]
+        # 2026-12-05：图形化内容（吉他谱/指板图/图表）不原样灌进卡片。
+        # OCR 把二维结构压成一列单字符，卡片里就是一串无法解读的乱码，
+        # 还会污染 ima 的语义检索。识别后只留可读元信息头部 + 看原图标注。
+        ocr_body, graphic_hint = render_ocr(ocr, len(images))
+        if graphic_hint:
+            lines += [f"> {graphic_hint}", ""]
+        lines += ["**画面文字**（逐图 OCR）：", "", ocr_body, ""]
     if images:
         lines += ["**原图**：", ""]
         for index, url in enumerate(images[:MAX_IMAGES], 1):
@@ -236,77 +243,62 @@ def ensure_tree(kb_id: str, slots: dict[int, str]) -> dict[int, str]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="图文卡片生成与投递")
-    parser.add_argument("--apply", action="store_true", help="真投递（不加只出卡片与清单）")
+    """图文卡片生成与投递。
+
+    ⛔ **2026-12-05 起本脚本不再用于投递**——用户明确要求
+    「只要在正文卷里有就行，不要同样内容两处」。
+
+    原来同一批图文内容会在两个地方各出现一次：正文卷里一份
+    （逐图 OCR + 内嵌原图），再单独生成一张卡片 md 一份（内容逐字重复）。
+    这不是两种交付形态，是**同一份内容重复了两遍**——预览页里两处都能点开，
+    ima 里也会投两遍（ima 不可删，重复是永久污染）。
+
+    正文卷里的图文条目本来就包含完整的逐图 OCR 与内嵌原图，
+    去掉卡片**内容一点不丢**。
+
+    脚本保留下来只为两点：
+    1. 存量 `ima-export-cards/` 的对照（改动前后的内容差异）；
+    2. 将来若要改成交付形态（例如「图文单独成卷」），从这里改。
+    """
+    parser = argparse.ArgumentParser(
+        description="图文卡片生成与投递（已弃用投递：内容只在正文卷里）")
+    parser.add_argument("--apply", action="store_true",
+                        help="已弃用：本脚本不再投递。加了会被拒绝")
     parser.add_argument("--confirm-upload", action="store_true",
-                        help="确认本地卡片已人工检查过。与 --apply 同时给才会真投递")
-    parser.add_argument("--limit", type=int, default=0, help="本次最多投多少张卡")
+                        help="已弃用")
+    parser.add_argument("--limit", type=int, default=0, help="本次最多生成多少张卡")
     args = parser.parse_args()
+
+    if args.apply:
+        print("⛔ 本脚本已弃用投递：图文内容已在正文卷里，"
+              "再投一遍会在 ima 里造成重复（ima 没有删除接口）。")
+        print("  投递请用：python scripts/build_kb.py --apply --confirm-upload")
+        return 3
 
     kb_id = resolve_kb_id()
     plan = build_cards()
     print(f"生成卡片 {len(plan)} 张 → {CARD_DIR}")
+    print("（仅供对照，不投递）")
     if not plan:
         return 0
 
     state = load_state()
     pending = [c for c in plan if c["uid"] not in state["cards"]]
-    print(f"待投递 {len(pending)} 张（已投 {len(state['cards'])} 张）")
+    print(f"已投 {len(state['cards'])} 张（历史台账，不再新增）")
 
     manifest = ROOT / "config" / "state" / "ima_cards_manifest.md"
-    lines = ["# 图文卡片投递清单（待确认）", "",
-             f"共 {len(plan)} 张卡片，待投递 {len(pending)} 张。", "",
-             "每张卡片 = 一条图文收藏，含标题、作者、来源、元信息表、"
-             "逐图 OCR 全文与内嵌原图（ima 会自动把图存进自己的库并做 OCR）。", "",
+    lines = ["# 图文卡片清单（已弃用投递）", "",
+             "> 2026-12-05 起：图文内容只在正文卷里交付，"
+             "本清单仅供对照，不再据此投递。", "",
+             f"共 {len(plan)} 张卡片（历史已投 {len(state['cards'])} 张）。", "",
              "---", ""]
     for c in plan:
-        mark = "✓ 已投" if c["uid"] in state["cards"] else "· 待投"
+        mark = "✓ 历史已投" if c["uid"] in state["cards"] else "· 未投"
         lines.append(f"- [{mark}] {c['slot']:02d} {c['cat']} / {c['title']}"
                      f"（{c['images']} 张图）")
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text("\n".join(lines), encoding="utf-8")
     print(f"清单：{manifest}")
-
-    if not args.apply:
-        print("未指定 --apply，只生成本地卡片不投递。")
-        print("确认后执行：python scripts/build_image_cards.py --apply --confirm-upload")
-        return 0
-
-    # 投递闸门：--apply 只是意图，还得确认「本地卡片已人工检查过」。
-    if not require_confirm("build_image_cards.py", args.apply, args.confirm_upload):
-        return 3
-
-    slots = {c["slot"]: c["cat"] for c in plan}
-    folders = ensure_tree(kb_id, slots)
-    done = failed = 0
-    for c in pending:
-        folder_id = folders.get(c["slot"])
-        if not folder_id:
-            continue
-        try:
-            media_id = ima.upload_markdown(
-                kb_id, c["path"], folder_id=folder_id, title=c["title"], dedupe=False
-            )
-        except ima.ImaError as exc:
-            failed += 1
-            print(f"  ✗ {c['title'][:40]} → {exc}")
-            continue
-        if not media_id:
-            failed += 1
-            print(f"  ✗ {c['title'][:40]} → 未返回 media_id")
-            continue
-        state["cards"][c["uid"]] = {
-            "media_id": media_id, "title": c["title"],
-            "folder": f"{c['slot']:02d} {c['cat']}/{SUB_FOLDER}",
-            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        save_state(state)
-        done += 1
-        print(f"  ✓ [{c['slot']:02d} {c['cat']}] {c['title'][:50]}")
-        if args.limit and done >= args.limit:
-            print(f"\n到达 --limit {args.limit}，停止。")
-            return 0
-    print(f"\n完成：成功 {done}，失败 {failed}")
     return 0
 
 
