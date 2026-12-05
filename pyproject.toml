@@ -1,0 +1,74 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "content-to-knowledge"
+version = "0.12.0"
+description = "抖音收藏 → 本地知识库 → ima 笔记库（可检索、可溯源、有上下文）"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "content-to-knowledge contributors" }]
+keywords = ["douyin", "knowledge-base", "ima", "llm", "rag", "whisper"]
+
+# 运行时依赖与 requirements.txt 保持一致（这里只列「直接用到的」，
+# 完整清单见 requirements.txt —— 那份按实测环境锁了版本，更适合复现）。
+dependencies = [
+    "playwright>=1.40",
+    "faster-whisper>=1.0",
+    "numpy>=1.24",
+    "opencv-python>=4.8",
+    "pillow>=10.0",
+    "rapidocr-onnxruntime>=1.3",
+    "openpyxl>=3.1",
+    "pdfplumber>=0.11",
+    "markdownify>=0.13",
+    "beautifulsoup4>=4.12",
+    "python-docx>=1.1",
+    "pypinyin>=0.51",
+    "yt-dlp>=2024.1.0",
+    # Q45：向量检索（sqlite-vec 替代 numpy，余弦检索不需要 numpy）
+    "sqlite-vec>=0.1.6",
+    # Q55：等写锁重试
+    "tenacity>=8.2",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "nvidia-cublas-cu12>=12.9",
+    "nvidia-cudnn-cu12>=9.29",
+    "nvidia-cuda-nvrtc-cu12>=12.9",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+# 常用入口装成命令（等价于 python scripts/xxx.py）
+dkb-build = "scripts.build_kb:main"
+dkb-review = "scripts.ima_review:main"
+dkb-search = "scripts.semantic_search:main"
+dkb-console = "scripts.console_server:main"
+
+[project.urls]
+Homepage = "https://github.com/q85680329/content-to-knowledge"
+Repository = "https://github.com/q85680329/content-to-knowledge"
+
+[tool.setuptools]
+packages = ["core", "config", "scripts"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# 这个项目的代码里有大量「先看现状再决定」的中文注释，
+# 不用 pydocstyle 之类的规则去卡它们。
+select = ["E", "F", "W"]
+ignore = ["E501"]

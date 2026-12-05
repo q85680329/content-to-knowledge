@@ -1,0 +1,264 @@
+"""关键判定的回归测试。
+
+这些不是「测覆盖率」，是**测那些一旦改错就毁数据的判定**：
+- 价值过滤的阈值与拒答识别（错 → 内容被误杀或误放）
+- 游戏内容的排除（错 → 攻略混进知识库）
+- 图形化 OCR 的识别（错 → 乱码灌进知识库）
+- 失败三分类（错 → 坏数据无限重试 / 队列排不空）
+- ima 排版规则（错 → 笔记里是一堆竖线或没有层次的行）
+- 失败三分类的退避时长
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+
+# ---------------------------------------------------------------- Q65 价值过滤
+
+def test_quality_threshold_applies_to_all_kinds():
+    from quality_filter import decide
+
+    assert decide(None, {"type": "knowledge", "score": 1, "reason": "低"})[0] == "drop"
+    assert decide(None, {"type": "knowledge", "score": 8, "reason": "高"})[0] == "keep"
+    assert decide(None, {"type": "low", "score": 2, "reason": "x"})[0] == "drop"
+
+
+def test_quality_threshold_boundary():
+    """阈值本身含等于：score == 阈值 保留。"""
+    from quality_filter import decide
+
+    assert decide(None, {"type": "knowledge", "score": 5, "reason": "刚好"})[0] == "keep"
+    assert decide(None, {"type": "knowledge", "score": 4, "reason": "差一点"})[0] == "drop"
+
+
+def test_quality_refusal_not_killed():
+    """模型拒答时给的 0 分是「没判断」，不是「没价值」。"""
+    from quality_filter import decide, is_refusal
+
+    assert is_refusal("无法确定该内容的具体信息，需要更多上下文")
+    assert is_refusal("does not provide enough information")
+    assert not is_refusal("详细讲解了安装步骤")
+    assert decide(None, {
+        "type": "knowledge", "score": 0,
+        "reason": "无法确定该内容的具体信息",
+    })[0] == "keep"
+
+
+def test_quality_no_output_keeps():
+    """LLM 没输出时保留（宁可漏杀）。"""
+    from quality_filter import decide
+
+    assert decide(None, None)[0] == "keep"
+
+
+# ---------------------------------------------------------------- 游戏内容
+
+def test_strategy_game_detected_without_title_work_name():
+    """标题里没有游戏名、游戏名只在 OCR/正文里，也要判成游戏内容。
+
+    这就是「王者万象棋还是被收录了」那条漏网的成因。
+    """
+    from core.game_filter import strategy_game_reason
+
+    title = "禁阵营别慌！5大阵营各5套强势阵容。每局开局随机禁一个阵营"
+    body = "日落海、大河流域、三分之地、河洛、逐鹿，各给出5套强势阵容。棋子 阵容 开局 天赋 保底"
+    reason = strategy_game_reason(title, [], body)
+    assert reason, "应该判成游戏内容"
+    assert "游戏内容" in reason
+
+
+def test_strategy_game_no_false_positive_on_ai_video():
+    """AI 视频教程里的「抽卡支出」不是游戏抽卡，不能误判。"""
+    from core.game_filter import strategy_game_reason
+
+    title = "用AI做电影级大师镜头，炸裂玩法大全 我总结了7个技巧"
+    body = "总结 7 个 AI 制作电影镜头的玩法和技巧。可以用前后大幅变化的视角"
+    assert strategy_game_reason(title, [], body) == ""
+
+
+def test_game_filter_keeps_hardware_content():
+    """讲硬件/驱动的必须保留。"""
+    from core.game_filter import game_content_reason
+
+    title = "N卡DLSS4.5终极设置教程来了 释放显卡性能"
+    body = "显卡 DLSS 光追 显示器 驱动"
+    assert game_content_reason(title, [], body) == ""
+
+
+# ---------------------------------------------------------------- 图形化 OCR
+
+def test_graphic_ocr_detected():
+    """吉他谱被压成一列单字符时，要判成图形内容。"""
+    from core.ocr_shape import detect_graphic_ocr
+
+    text = "\n".join(["西湖水", "前奏超好听简单指弹", "Standard tuning",
+                      "= 120", "制谱：ABCC吉他", "6", "8", "B", "6", "8",
+                      "6", "8", "6", "9", "9", "8", "8", "H", "9", "-7",
+                      "7—9-11", "8", "8"])
+    shape = detect_graphic_ocr(text)
+    assert shape.is_graphic, "应该判成图形内容"
+
+
+def test_graphic_ocr_normal_text_kept():
+    """普通段落不能误判成图形。"""
+    from core.ocr_shape import detect_graphic_ocr
+
+    text = "这是关于知识库搭建的一段普通文字，讲述如何用向量数据库做检索。"
+    shape = detect_graphic_ocr(text)
+    assert not shape.is_graphic
+
+
+def test_graphic_ocr_mixed_segments():
+    """混合：一段是文字、一段是图形。只有图形段被替换。"""
+    from core.ocr_shape import render_ocr
+
+    text = ("[关键帧] 1) 「画面」：一个清晰的界面截图。\n"
+            "「文字」：某个工具的名称\n"
+            "[关键帧] 2) 「画面」：谱面\n"
+            "「文字」：\n- 6\n- 8\n- B\n- 6\n- 8\n- 6\n- 9\n- 9\n- 8\n- H")
+    body, note = render_ocr(text, 2)
+    assert note, "应该有提示"
+    assert "某个工具的名称" in body, "文字段应保留"
+    assert "图形" in body or "请看原图" in body
+
+
+# ---------------------------------------------------------------- 失败三分类
+
+def test_failure_classification():
+    from core.failure_class import classify_failure
+
+    assert classify_failure("取地址失败（风控限流或接口异常，可重试）") == "throttled"
+    assert classify_failure("HTTPError: 429 Too Many Requests") == "throttled"
+    assert classify_failure("下载失败（含补取重试，可重试）") == "transient"
+    assert classify_failure("TimeoutError: timed out") == "transient"
+    assert classify_failure("转录为 ASR 重复退化，摘要失去依据") == "terminal"
+    assert classify_failure("视频文件不存在") == "terminal"
+
+
+def test_terminal_failure_not_retried():
+    """终态失败重试无意义——再试一万次还是这个结果。"""
+    from core.failure_class import should_retry
+
+    assert not should_retry("视频文件不存在", 0)
+    assert should_retry("取地址失败（风控限流）", 0)
+    assert not should_retry("取地址失败（风控限流）", 3)
+
+
+def test_backoff_grows_for_throttle():
+    from core.failure_class import backoff_seconds
+
+    a = backoff_seconds("throttled", 1)
+    b = backoff_seconds("throttled", 3)
+    assert b > a, "限流退避应该指数增长"
+    assert backoff_seconds("terminal", 1) == 0.0
+
+
+# ---------------------------------------------------------------- 禁碰保护
+
+def test_protected_folders_blocked():
+    from core.ima_target import ProtectedFolderError, assert_not_protected
+
+    for name in ("工作", "工作 / 图片素材", "图片素材", "个人证件与资料"):
+        try:
+            assert_not_protected(name)
+            raise AssertionError(f"{name} 应该被拦住")
+        except ProtectedFolderError:
+            pass
+
+
+def test_our_folders_allowed():
+    from core.ima_target import assert_not_protected
+
+    for name in ("抖音", "11 AI 与效率", "12 音乐与乐器", "08 工具清单"):
+        assert_not_protected(name)
+
+
+# ---------------------------------------------------------------- 排版规则
+
+def test_md_helpers():
+    from core.md_design import bullet_list, meta_table
+
+    # 表格（ima 保留）
+    rows = meta_table([("作者", "abc"), ("来源", "http://x")])
+    assert rows[0] == "| | |"
+    assert any("作者" in r for r in rows)
+
+    # 并列项用「· 」而不是 "- "（ima 会剥掉列表符号）
+    items = bullet_list(["第一条", "第二条"])
+    assert items[0] == "· 第一条"
+
+
+def test_entry_format_helpers():
+    from core.entry_format import compact_questions, split_step_title
+
+    assert split_step_title("第一步创意裂变：用 nanobanana 将一张图裂变") == (
+        "创意裂变", "用 nanobanana 将一张图裂变")
+    assert split_step_title("第三步利用 Remotion 进行视频包装")[1].startswith("利用 Remotion")
+    q = compact_questions(["问题一？", "问题二？", "问题三？", "问题四？"])
+    assert q.count("？") == 3, "最多取 3 个"
+
+
+def test_step_extraction():
+    from core.entry_format import extract_steps
+
+    points = ["原 AI 配音缺乏情绪", "方法一：先做视频再配音", "方法二：先做配音再做视频"]
+    steps = extract_steps(points)
+    assert len(steps) == 2
+    assert "先做视频再配音" in steps[0]
+
+
+# ---------------------------------------------------------------- 关键帧人话化
+
+def test_keyframe_humanize_two_formats():
+    """关键帧 OCR 有两种格式，都要认。"""
+    from core.entry_format import humanize_keyframes
+
+    fmt_a = ("[关键帧] 1) 「画面」：界面截图\n"
+             "「文字」：工具名\n"
+             "[关键帧] 2) 「画面」：另一张\n"
+             "「文字」：无")
+    fmt_b = ("[关键帧] 画面：界面截图\n"
+             "文字：工具名\n"
+             "[关键帧] 画面：另一张\n"
+             "文字：无")
+    for text in (fmt_a, fmt_b):
+        out = humanize_keyframes(text)
+        assert "画面 1" in out
+        assert "工具名" in out
+        assert "画面 2" in out
+
+
+def test_clean_body_strips_ima_unfriendly_marks():
+    """粗体、列表符号、分隔线在 ima 里会被剥掉——正文里不该有。"""
+    from core.entry_format import clean_body
+
+    out = clean_body("- **Role**：设定角色\n---\n*斜体*")
+    assert "**" not in out
+    assert not out.strip().startswith("-")
+    assert "---" not in out
+
+
+# ---------------------------------------------------------------- 拆分与截断
+
+def test_short_title_truncates():
+    from core.entry_format import short_title
+
+    long_title = "x" * 200
+    out = short_title(long_title)
+    assert len(out) <= 81 and out.endswith("…")
+    assert short_title("短标题") == "短标题"
+
+
+def test_split_paragraphs_breaks_long_text():
+    """长口播不能是一整段。"""
+    from build_kb import split_paragraphs
+
+    text = "这是一句话。" * 200
+    out = split_paragraphs(text)
+    assert len(out.split("\n\n")) > 1, "应该分段"

@@ -1,0 +1,73 @@
+name: 自检
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  selfcheck:
+    # Windows：项目在 Windows 上开发与实测（路径、SIGBREAK、
+    # 进程创建标志等都依赖 Windows 行为）。Linux 上跑核心自检也可以，
+    # 但不是本项目的主战场。
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # 只装自检需要的最小依赖：自检不碰 GPU、不碰 ollama、
+      # 不碰浏览器（采集相关脚本不在自检路径上）。
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest pypinyin sqlite-vec tenacity
+
+      - name: 语法检查（全部脚本）
+        run: |
+          python -c "
+          import ast, pathlib, sys
+          bad = 0
+          for p in list(pathlib.Path('scripts').glob('*.py')) + \
+                   list(pathlib.Path('core').glob('*.py')):
+              try:
+                  ast.parse(p.read_text(encoding='utf-8'))
+              except SyntaxError as e:
+                  print(f'✗ {p}: {e}'); bad += 1
+          sys.exit(1 if bad else 0)
+          "
+
+      # 自检需要一个空库：它检查的是「口径一致性」而不是「数据对不对」，
+      # 所以用空库跑得通就说明逻辑没写错。
+      - name: 跑自检
+        run: |
+          python -c "
+          import pathlib, sys
+          sys.path.insert(0, '.')
+          from core import store
+          tmp = pathlib.Path('config/tmp/ci-test.sqlite3')
+          tmp.parent.mkdir(parents=True, exist_ok=True)
+          with store.connect(tmp) as c:
+              print('新库 user_version =', c.execute('pragma user_version').fetchone()[0])
+          tmp.unlink(missing_ok=True)
+          print('✓ 建库通过')
+          "
+          python scripts/selfcheck.py
+
+      - name: 单元测试
+        run: python -m pytest -q
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install ruff
+      - name: ruff
+        run: ruff check .

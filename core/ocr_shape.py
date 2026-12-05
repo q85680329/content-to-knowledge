@@ -260,23 +260,59 @@ def _classify_lines(lines: list[str]) -> tuple[bool, str, str, float]:
     return graphic, kind, confidence, avg
 
 
-def split_by_figure(text: str) -> list[tuple[str, str]]:
-    """按「[图 NN.jpg]」把 OCR 文本切成 (图注, 该图文本) 段。
+# 关键帧格式：`[关键帧] 1) 「画面」：…` / `[关键帧] 画面：…`
+# （两种都实测存在，见 core/entry_format.py 的人话化逻辑）
+_KEYFRAME_SPLIT = re.compile(r"\[关键帧\]\s*(\d+)?\s*\)?")
 
-    没有图注时整段作为一节（图注为空串）。
+
+def split_by_figure(text: str) -> list[tuple[str, str]]:
+    """把 OCR 文本切成 (图注, 该图文本) 段。
+
+    **两种切分都要认**：
+    1. 图文条目：`[图 01.jpg]` —— 一张图一段；
+    2. 视频关键帧：`[关键帧] 1) 「画面」：…` —— 一帧一段。
+
+    只认第 1 种的话，**视频关键帧的图形识别从来没生效过**
+    （吉他谱/雷达图的关键帧会被原样灌进知识库）。这正是实测发现的：
+    `render_ocr` 对关键帧文本返回空提示。
+
+    两种格式同时出现时，按位置顺序切（先遇到哪个用哪个）。
     """
     text = text or ""
-    if not _FIG_SPLIT.search(text):
+    has_fig = bool(_FIG_SPLIT.search(text))
+    has_kf = bool(_KEYFRAME_SPLIT.search(text))
+    if not has_fig and not has_kf:
         return [("", text)]
-    parts = _FIG_SPLIT.split(text)
+
+    # 统一成一个切分模式：两种图注都是「行首的 [xxx]」
+    marker = re.compile(
+        r"^\s*(?:\[图\s*\d+\s*\.\s*[a-zA-Z0-9]+\]|\[关键帧\][^\n]*)",
+        re.M)
+    parts = marker.split(text)
+    if len(parts) < 3:
+        # 只有一个图注（没有分隔成多段）→ 整段算一节
+        return [("", text)]
     # parts = [前导, 图注1, 内容1, 图注2, 内容2, ...]
+    #
+    # **图注行必须留在内容里**（不能丢）：关键帧的「画面：…」「文字：…」
+    # 就在图注那一行上，丢了就解析不出画面描述。
+    # 图文条目的 `[图 01.jpg]` 是纯标记，丢掉没关系——但保留也无害。
     out: list[tuple[str, str]] = []
     pending_label = ""
     for part in parts:
         if not part:
             continue
-        if _FIG_SPLIT.fullmatch(part.strip()):
-            pending_label = part.strip()
+        stripped = part.strip()
+        is_marker = (
+            (stripped.startswith("[图 ") and stripped.endswith("]"))
+            or stripped.startswith("[关键帧]")
+        )
+        if is_marker:
+            pending_label = stripped
+            # 关键帧：图注行本身就是「画面：…」的开头，要留在内容里
+            if stripped.startswith("[关键帧]"):
+                out.append((pending_label, part))
+                pending_label = ""
             continue
         out.append((pending_label, part))
         pending_label = ""
