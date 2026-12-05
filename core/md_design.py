@@ -91,3 +91,32 @@ def bullet_list(items: list[str]) -> list[str]:
         out.append(f"· {text}")
         out.append("")
     return out
+
+# ---------------------------------------------------------------- 折叠
+
+def collapsible(summary: str, body: str) -> str:
+    """把一段内容做成折叠块（口播原文用）。
+
+    **实测结论**（docs/ima-markdown-rendering.md，探针 3）：
+    ima 的转换器会把 `<details>` / `<summary>` **标签剥掉**，但**内容完整保留**
+    （语义检索能搜到折叠块里的文字）。
+
+    所以：
+    - 最好情况：ima 渲染时保留 details → 真折叠，默认收起；
+    - 最坏情况：标签被剥 → 内容直接铺开 = 现状，**不会丢内容**。
+
+    风险是不对称的（内容丢失 vs 只是没折叠），所以可以放心用。
+
+    注意：折叠块**里的空行分段会被合并**（转换器把 details 当成普通段落
+    容器）。所以里面放「一整段」比放「很多段」更合适——反正默认是收起的。
+    """
+    body = (body or "").strip()
+    if not body:
+        return ""
+    summary = (summary or "展开").replace(">", "＞")
+    return (
+        "<details>\n"
+        f"<summary>{summary}</summary>\n\n"
+        f"{body}\n\n"
+        "</details>"
+    )

@@ -44,6 +44,7 @@ from core import schema_llm  # noqa: E402  Q46：JSON Schema 约束解码
 from core.game_filter import (  # noqa: E402
     game_content_reason,
     in_game_scope,
+    strategy_game_reason,
 )
 from core.textutil import extract_tags  # noqa: E402
 from douyin_favorites_knowledge.shopping_filter import classify_reason  # noqa: E402
@@ -283,6 +284,15 @@ def game_rule_reason(row) -> str:
 
     只在「游戏」是首选领域时才生效：分类器把 domains[0] 判成 ai / hardware
     的条目主体讲的是别的领域，不该被这条规则误伤。
+
+    【2026-12-05 补】**策略/棋类游戏共现判据独立于 in_game_scope**。
+    用户反馈「王者万象棋还是被收录了」，查出来 seq=2943/2949 的标题里
+    **没有游戏名**（写的是「禁阵营别慌！5大阵营各5套强势阵容」、
+    「安琪拉模块教学」），游戏名只在 OCR 与正文里 → 作品名匹配（只看标题）
+    匹配不上 → in_game_scope 为假 → 整条规则被跳过。
+
+    所以这里加一条独立判据：**多个游戏专有词共现 + 零技术锚点**。
+    它不看分类器、不看作品名，只看词——正好补上这个漏网路径。
     """
     title = row["title"] or ""
     tags = extract_tags(title)
@@ -290,8 +300,17 @@ def game_rule_reason(row) -> str:
     if (row["media_kind"] or "") == "image":
         body = row["ocr"] or ""
     else:
-        body = row["summary"] or ""
+        # 视频条目：body 用**摘要 + OCR**，不只用摘要。
+        # 【2026-12-05 实测】seq=2949「安琪拉模块教学」的 OCR 里明确写着
+        # 「这是一个关于游戏《万象棋》中角色安琪拉模块选择的教程视频截图」，
+        # 但只喂摘要时这条判不出来——摘要里没有游戏名。
+        body = (row["summary"] or "") + " " + (row["ocr"] or "")
     body = body[:800]
+    # 第 1 层：策略/棋类共现（不依赖分类器与作品名）
+    reason = strategy_game_reason(title, tags, body)
+    if reason:
+        return reason
+    # 第 2 层：作品名 + 玩法词（需要 in_game_scope）
     if not in_game_scope(cls["domains"], title, tags, body):
         return ""
     return game_content_reason(title, tags, body)

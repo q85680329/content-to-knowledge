@@ -35,6 +35,7 @@ from core import store  # noqa: E402
 from core.game_filter import (  # noqa: E402
     extract_tags,
     game_content_reason,
+    strategy_game_reason,
     in_game_scope,
     score,
 )
@@ -57,22 +58,34 @@ def load_candidates(conn: sqlite3.Connection) -> list[dict]:
     ):
         bodies[row["native_id"]] = ((row["polished"] or "") or (row["text"] or ""))[:800]
 
+    # 摘要：也要参与判定。实测 seq=2949「安琪拉模块教学」的
+    # 游戏名只出现在 OCR 与口播里，标题和摘要都没有。
+    summaries: dict[str, str] = {}
+    for row in conn.execute(
+        "select native_id, summary from summaries where status='ok'"
+    ):
+        summaries[row["native_id"]] = row["summary"] or ""
+
     out: list[dict] = []
     for row in conn.execute(
         "select uid, native_id, seq, title, media_kind, ocr_text, keep_status, keep_reason "
         " from items where keep_status is null or keep_status != 'drop'"
     ):
-        body = ""
+        ocr = (row["ocr_text"] or "")
+        summary = summaries.get(row["native_id"], "")
         if (row["media_kind"] or "") == "image":
-            body = (row["ocr_text"] or "")[:800]
+            # 图文：知识全在画面里 → body = OCR
+            body = ocr
         else:
-            body = bodies.get(row["native_id"], "")[:800]
+            # 视频：摘要 + OCR + 口播，三样都要参与判定
+            # （游戏名常只出现在其中一处，见 seq=2949）
+            body = " ".join([summary, ocr, bodies.get(row["native_id"], "")])
         out.append({
             "uid": row["uid"],
             "seq": row["seq"],
             "title": row["title"] or "",
             "media_kind": row["media_kind"] or "",
-            "body": body,
+            "body": body[:1500],
             "keep_status": row["keep_status"] or "",
             "keep_reason": row["keep_reason"] or "",
         })
@@ -97,11 +110,18 @@ def main() -> None:
     out_of_scope = 0
     for r in rows:
         title = r["title"]
-        cls = classify({"tags": _tags(title), "title": title, "desc": title})
-        if not in_game_scope(cls["domains"], title, _tags(title), r["body"]):
-            out_of_scope += 1
-            continue
-        reason = game_content_reason(title, _tags(title), r["body"])
+        # 【2026-12-05】第 1 层：策略/棋类游戏**共现判据**。
+        # 这一层不依赖分类器、不依赖作品名——用户反馈「王者万象棋还是被
+        # 收录了」查出来的两条（seq=2943/2949）标题里没有游戏名，
+        # 作品名匹配（只看标题）匹配不上 → in_game_scope 为假 → 整条规则
+        # 被跳过。共现判据正好补这个漏网路径。
+        reason = strategy_game_reason(title, _tags(title), r["body"])
+        if not reason:
+            cls = classify({"tags": _tags(title), "title": title, "desc": title})
+            if not in_game_scope(cls["domains"], title, _tags(title), r["body"]):
+                out_of_scope += 1
+                continue
+            reason = game_content_reason(title, _tags(title), r["body"])
         if reason:
             hits.append((r, reason))
         else:

@@ -151,14 +151,63 @@ def extract_steps(points: list[str]) -> list[str]:
     return steps
 
 
+def split_step_title(step: str) -> tuple[str, str]:
+    """把一步拆成「小标题 + 做法」。
+
+    用户要求「步骤的编号与标题给每步起个小标题」。实测现有要点里已经有
+    大量自带小标题的写法：
+        「第一步创意裂变：用 nanobanana 将一张产品图…」
+        「第一步：将资料放入 Workbody，使用老董选题提炼 skill…」
+        「第二步拆分画面：按语义理解内容…」
+    这些直接切出来就是「小标题 + 做法」，不用重跑摘要（重跑 2367 条要几小时）。
+
+    切分点：序号前缀之后，第一个冒号（中英文都算）。没有冒号就
+    「前半句是做法、没小标题」——此时从做法里再找一个短的名词短语当标题。
+
+    返回 (小标题, 做法)。小标题可能为空（此时调用方显示「步骤 N」）。
+    """
+    step = (step or "").strip()
+    if not step:
+        return "", ""
+    # 去掉序号前缀
+    m = _STEP_PREFIX.match(step)
+    if m:
+        step = step[m.end():].strip()
+    # 小标题 = 第一个冒号前的内容（限长，避免把整句当标题）
+    for sep in ("：", ":"):
+        if sep in step:
+            head, tail = step.split(sep, 1)
+            head = head.strip()
+            tail = tail.strip()
+            if head and len(head) <= 14 and tail:
+                return head, tail
+            # 冒号前太长 → 不是小标题，整段当做法
+            break
+    # 没有可用冒号：找第一个「，」前的短片段当标题
+    for sep in ("，", ","):
+        if sep in step:
+            head, tail = step.split(sep, 1)
+            head = head.strip()
+            if head and len(head) <= 14 and tail.strip():
+                return head, tail.strip()
+            break
+    return "", step
+
+
 def steps_table(steps: list[str]) -> list[str]:
-    """步骤表：序号 + 做法。实测 ima 渲染表格。"""
+    """步骤表：小标题 + 做法。实测 ima 渲染表格。
+
+    用户要求每步有小标题。存量要点里已经有一部分自带（「第一步创意裂变：…」），
+    这里拆出来；没有的就用「步骤 N」当标题，不硬编。
+    """
     if not steps:
         return []
-    lines = ["| 步骤 | 做法 |", "|---|---|"]
+    lines = ["| 步骤 | 做什么 | 怎么做 |", "|---|---|---|"]
     for i, step in enumerate(steps, 1):
-        step = step.replace("|", "｜").replace("\n", " ")
-        lines.append(f"| {i} | {step} |")
+        title, detail = split_step_title(step)
+        title = title.replace("|", "｜") or f"步骤 {i}"
+        detail = detail.replace("|", "｜").replace("\n", " ")
+        lines.append(f"| {i} | {title} | {detail} |")
     return lines
 
 

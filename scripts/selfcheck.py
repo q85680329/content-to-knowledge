@@ -500,10 +500,22 @@ def check_layout_rules() -> None:
     check("H4 不用 --- 分隔线（会变空行）", not sep_hits, f"{sep_hits[:3]}")
 
     # 4) 元信息用表格
-    from build_kb import Folder  # noqa: F401  确认可导入
-    sample = files[0].read_text(encoding="utf-8")
-    has_meta_table = "|作者|" in sample.replace(" ", "") or "| 作者 |" in sample
-    check("H5 元信息用表格（实测 ima 保留表格）", has_meta_table)
+    #
+    # 判据要覆盖**所有**条目卷（不是第一个文件）——工具清单卷和综述卷
+    # 结构不同，没有条目元信息表，检查它们会误报。
+    meta_ok = True
+    detail = ""
+    for p in files:
+        text = p.read_text(encoding="utf-8")
+        # 有条目的卷（出现 "### {编号}｜"）就必须有元信息表
+        if "### " not in text:
+            continue
+        compact = text.replace(" ", "")
+        if "|作者|" not in compact and "|来源|" not in compact:
+            meta_ok = False
+            detail = p.name
+            break
+    check("H5 元信息用表格（实测 ima 保留表格）", meta_ok, detail)
 
     # 5) 没有超长内容行（整段是一堵墙）
     #

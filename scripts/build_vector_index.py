@@ -11,19 +11,19 @@
   隔离卷口径一致。whisper 幻觉句（如"请不吝点赞订阅…"）会在几十条纯音乐
   视频里重复出现，进索引会同时污染语义检索和去重报告（实测 33 条组）。
 
-用法（必须用项目 venv，numpy 依赖）：
+用法（Q45 2026-12-05：已去掉 numpy 依赖，默认 python 即可跑）：
   .venv/Scripts/python.exe scripts/build_vector_index.py [--limit 20] [--refresh]
 """
 from __future__ import annotations
 
 import argparse
 import sqlite3
+import struct
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -109,7 +109,7 @@ def main() -> int:
             "insert or replace into vector_index values (?,?,?,?,?,?)",
             [
                 (r["uid"], r["native_id"], DIM, MODEL,
-                 np.asarray(vec, dtype=np.float32).tobytes(), now)
+                 struct.pack(f"<{len(vec)}f", *vec), now)
                 for r, vec in zip(chunk, vecs)
             ],
         )

@@ -119,6 +119,8 @@ SLOT_BUY_TOOL = 17
 SLOT_OTHER = 20            # 装「条数不够单独建夹」的小领域，也留给以后的新平台溢出
 SLOT_REVIEW = 29           # 待复核隔离卷：幻觉/摘要抽检不合格的条目，不混入主卷
 SLOT_OVERVIEW = 10         # 综述与清单：自生长产出的主题综述卷（Q109）
+SLOT_TOOLS = 8             # 工具清单：跨条目聚合的「收藏里提到过的工具」（用户要求）
+SLOT_UNSORTED = 21         # 待归类：领域判不出但内容是干货的条目（用户要求「放一边」）
 
 # 二级分类名（ima 里是「抖音」平台夹下的子夹）。带序号由 Folder.folder_name 拼。
 # 注意：这些夹建出来删不掉，只能改名重用，所以拼写一次定死。
@@ -306,6 +308,8 @@ def load_content() -> dict[str, dict]:
         slot["text"] = body
         slot["chars"] = row["chars"] or 0
         if row["halluc_status"] == "suspect":
+            # 【2026-12-05】幻觉是**最严重**的标记——转录本身可能是编的，
+            # 正文不可信 → 必须隔离，不参与「keep 优先」回主卷。
             slot["suspect_reason"] = "转录疑似幻觉/数字漂移，人工复核后回主卷"
 
     # 摘要必须挂在「有正文」的条目上。2026-12-05 发现：40 条无口播条目的正文
@@ -326,9 +330,19 @@ def load_content() -> dict[str, dict]:
         slot["questions"] = [q for q in (row["questions"] or "").split("|") if q.strip()]
         slot["evidence"] = row["evidence"] or ""
         if row["faith_status"] == "suspect":
-            slot["suspect_reason"] = (
-                slot.get("suspect_reason") or "摘要忠实度抽检不合格，人工复核后回主卷"
-            )
+            # 【2026-12-05 用户决定：「keep 优先」放回主卷】
+            # 忠实度 suspect = 摘要里可能写了原文没有的话，但**正文（口播）本身
+            # 是真的**。所以不再隔离，而是：
+            #   - 条目回主卷（价值过滤已判 keep，内容有价值）
+            #   - 在条目上标「⚑ 摘要待核」，读者知道这段摘要要核对
+            # 依据：全库 660+152 条 keep 且只带忠实度/纠错标记。
+            # 幻觉标记（转录本身可疑）仍然隔离——那是正文不可信，性质不同。
+            slot["summary_warn"] = "摘要忠实度待核（可能写了原文没有的话）"
+            # 转录层已经判过幻觉的话，suspect_reason 还在，保持隔离。
+            # 这里只在「没有幻觉标记」时补一个轻量提示，不覆盖隔离理由。
+            if not slot.get("suspect_reason"):
+                slot["suspect_reason"] = ""
+
         for key in ("tools", "concepts"):
             raw = row[key]
             if raw:
@@ -531,6 +545,10 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
         # Q92：正文里不写内部状态词（keep_status / transcripts / faith_status），
         # 读者只需要知道「这条待复核」，具体原因在控制台与库里查。
         meta_rows.append(("状态", "⚑ 待复核（内容待人工确认）"))
+    elif extra.get("summary_warn"):
+        # 【2026-12-05】「keep 优先」：摘要被判不可信但正文可信的条目回主卷，
+        # 在这里标一句让读者知道这段摘要要核对口播原文。
+        meta_rows.append(("提示", f"⚑ {extra['summary_warn']}"))
     table = md_design.meta_table(meta_rows)
     if table:
         lines += table + [""]
@@ -580,7 +598,11 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
         if pairs:
             lines += ["", "概念"] + md_design.bullet_list(pairs)
     if extra.get("value"):
-        lines += ["", "适合谁", "", extra["value"]]
+        # 用户决定「适合谁」字段保留（2026-12-05）。它是模型对
+        # 「这条对谁有用」的归纳，原文往往不直说——标一句让读者
+        # 知道这是归纳而不是原话。
+        lines += ["", "适合谁", "",
+                  f"{extra['value']}（模型归纳，原文未必直说）"]
     if extra.get("tools"):
         # 工具表：工具名 + 在这条里用它做什么。挤成一句话时工具一多就成了一坨。
         tool_rows = entry_format.tools_table(extra["tools"])
@@ -609,7 +631,14 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
         # clean_body：ASR 转录里偶尔带 `- ` / `**` / `---`，
         # 而实测 ima 会剥掉这些标记（列表符号消失、强调变纯文本、
         # 分隔线变空行）。只清排版符号，不改字——转录的价值在于它是原话。
-        lines += ["", "口播原文", "", split_paragraphs(entry_format.clean_body(body))]
+        #
+        # 【2026-12-05】用户要求「口播原文要折叠」。实测（探针 3）：
+        # ima 会剥掉 details/summary 的**标签**，但**内容完整保留**——
+        # 最坏情况是「折叠不生效」（= 现状），不会丢内容。风险可接受。
+        spoken = split_paragraphs(entry_format.clean_body(body))
+        folded = md_design.collapsible(
+            f"口播原文（{extra['chars']} 字，点击展开）", spoken)
+        lines += ["", folded if folded else "口播原文", ""]
         if truncated:
             lines += ["", f"（原文共 {extra['chars']} 字，此处截断至 {MAX_TRANSCRIPT} 字）"]
 
@@ -815,6 +844,17 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
         for g in GROUP_SLOT
     }
     folders[SLOT_BUY_TOOL] = Folder(SLOT_BUY_TOOL, NAME_BUY_TOOL, DESC_BUY_TOOL)
+    # 待归类卷（2026-12-05 用户要求：「判不出领域的干货先把不确定的放一边」）
+    # 此前这批条目直接进 inbox（只在本地留个清单），不进任何卷 → 内容等于丢了。
+    # 现在给它们一卷：分类器判不出领域，但内容本身是干货（实测 262 条里有
+    # 隐形针法改衣、雨滴插件、遥控器电调、混响插件…），值得进知识库，
+    # 只是分类待定。读者按编号也能找到，等分类器改进后自然会被分走。
+    folders[SLOT_UNSORTED] = Folder(
+        SLOT_UNSORTED, "待归类",
+        "内容是干货但分类器判不出领域的条目。分类待定，但正文与原图完整保留——"
+        "「不确定放一边」不等于「丢掉」。分类器改进后它们会自动迁到对应分类卷。",
+        platform="抖音",
+    )
     # 待复核卷是根级隔离夹，不挂在平台夹下——它跨平台，装在「抖音」里会误导
     folders[SLOT_REVIEW] = Folder(
         SLOT_REVIEW, "待复核",
@@ -846,9 +886,12 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
             folders[SLOT_REVIEW].entries.append((row, extra))
             continue
 
-        # 判据只有一个：领域判得出来吗。领域判不出才进 inbox。
+        # 判据只有一个：领域判得出来吗。领域判不出才进「待归类」。
+        # 【2026-12-05】此前进 inbox（只留本地清单，不进任何卷）→ 内容等于丢。
+        # 用户要求「先把不确定的放一边」——放一卷，不是丢掉。
         if not cls["domains"]:
             inbox.append(row)
+            folders[SLOT_UNSORTED].entries.append((row, extra))
             continue
 
         intent = cls["intent"]
@@ -1051,6 +1094,54 @@ def volume_title(folder: Folder, index: int, total: int, override: str = "") -> 
     if override:
         return override
     return f"{folder.title} · {index}/{max(1, total)}"
+
+
+def tool_index_markdown(conn: sqlite3.Connection, limit: int = 120) -> str:
+    """工具清单卷：跨条目聚合的「我收藏里提到过哪些工具、用来干嘛」。
+
+    用户要求「设计工具也要给显示出来」——单条里的工具表格能看，
+    但「豆包被 55 条提到、都在干嘛」这种**跨条目的汇总**只有聚合才看得到。
+    这是 ima 语义检索之外的另一条路：按工具名也能找到内容。
+
+    口径：summaries.tools 里明确提到的具体工具名，按提及条数排序，
+    同名不同写法已归并（store.tool_index 做的）。
+    """
+    tools = store.tool_index(conn, limit)
+    if not tools:
+        return ("# 工具清单\n\n> 暂无可统计的工具记录"
+                "（摘要里没有提到具体工具名）。\n")
+
+    total = conn.execute(
+        "select count(*) as c from summaries where status='ok'").fetchone()["c"]
+    with_tools = conn.execute(
+        "select count(*) as c from summaries "
+        "where status='ok' and tools not in ('','[]')").fetchone()["c"]
+
+    now = datetime.now()
+    lines = [
+        "# 我收藏里提到的工具清单",
+        "",
+        f"> 已生成摘要的 {total} 条中，{with_tools} 条明确提到了具体工具；"
+        f"下表按「被多少条视频提到」排序，同名不同写法已归并。",
+        f"> 生成于 {now:%Y-%m-%d %H:%M} · 源：抖音收藏",
+        "",
+        "| 工具 | 提及条数 | 主要出现在 | 视频里用来做什么 |",
+        "|---|---|---|---|",
+    ]
+    for entry in tools:
+        name = str(entry.get("name") or "").replace("|", "｜")
+        buckets = "、".join(
+            f"{b}（{n}）"
+            for b, n in sorted((entry.get("buckets") or {}).items(),
+                               key=lambda kv: -kv[1])[:3]
+        ) or "—"
+        uses = "；".join(entry.get("uses") or []) or "—"
+        uses = uses.replace("|", "｜")
+        lines.append(f"| {name} | {entry.get('count', 0)} | {buckets} | {uses} |")
+    lines += ["",
+              f"共 {len(tools)} 个工具 · 生成于 {now:%Y-%m-%d %H:%M} · 源：抖音收藏",
+              ""]
+    return "\n".join(lines)
 
 
 def overview_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
@@ -1596,12 +1687,17 @@ def main() -> int:
     # 老库没迁移到 schema v4 也不该让整条构建挂掉。
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
+    tools_text = ""
     try:
         store.migrate(conn)
         overview = build_overview_folder(folders, conn)
         if overview:
             folders.append(overview)
             folders.sort(key=lambda f: f.slot)
+        # 工具清单卷在这里生成——此时 conn 还活着
+        # （之前放在写出阶段才调，那会儿 conn 已 close，报
+        #  "Cannot operate on a closed database"）
+        tools_text = tool_index_markdown(conn)
     finally:
         conn.close()
 
@@ -1687,6 +1783,17 @@ def main() -> int:
                 path.write_bytes(text.encode("utf-8"))  # 必须保留 LF
                 fresh.add(path.name)
                 written += 1
+
+        # 工具清单卷（08）：跨条目聚合的「提到过哪些工具、用来干嘛」。
+        # 用户要求「设计工具也要给显示出来」——单条里的工具表能看，
+        # 但「豆包被 55 条提到、都在干嘛」这种跨条目汇总只有聚合才看得到。
+        # 它不是条目集合，所以不进 folders 体系，单独写一卷。
+        if not args.only and tools_text:
+            tools_path = OUT_DIR / f"{SLOT_TOOLS:02d}-工具清单.md"
+            tools_path.write_bytes(tools_text.encode("utf-8"))
+            fresh.add(tools_path.name)
+            written += 1
+
         print(f"已写出 {written} 个卷文件到 {OUT_DIR}")
 
         # 过期卷清理：卷数变少时（上一版 16 卷、本版 15 卷），旧卷文件会留在

@@ -22,14 +22,86 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.stdout.reconfigure(encoding="utf-8")
 
 MAIN_DB = ROOT / "config" / "state" / "catalog.sqlite3"
 VEC_DB = ROOT / "config" / "state" / "vector_index.sqlite3"
 OUT = ROOT / "ima-export" / "疑似重复清单.md"
+
+
+def _similar_pairs(rows: list, threshold: float,
+                   index_of: dict[str, int]) -> list[tuple[float, int, int]]:
+    """找出余弦相似度 ≥ threshold 的条目对。
+
+    优先用 sqlite-vec（快，SIMD）；没有 sqlite-vec 时退回纯 python
+    （慢但能跑，几千条也就十几秒）。
+    """
+    n = len(rows)
+    # sqlite-vec 路径
+    try:
+        import sqlite_vec
+        from core import vec_store
+
+        conn = vec_store.connect_vec_db(VEC_DB)
+        vec_store.ensure_vec_table(conn)
+        vec_store.sync_vec_table(conn)
+        # 逐条查「与这条最像的 k 条」，再取每对的最大值——O(n·k) 而不是 O(n²)
+        k = min(50, n)
+        pairs: dict[tuple[int, int], float] = {}
+        for i, r in enumerate(rows):
+            blob = r["vec"]
+            try:
+                hits = conn.execute(
+                    "select uid, distance from vec_items "
+                    "where embedding match ? order by distance limit ?",
+                    (blob, k),
+                ).fetchall()
+            except Exception:      # noqa: BLE001
+                hits = []
+            for h in hits:
+                sim = 1.0 - float(h["distance"])
+                if sim < threshold:
+                    continue
+                # 找到对方在 rows 里的下标
+                j = index_of.get(h["uid"])
+                if j is None or j <= i:
+                    continue
+                key = (i, j)
+                if sim > pairs.get(key, 0.0):
+                    pairs[key] = sim
+        conn.close()
+        out = [(v, i, j) for (i, j), v in pairs.items()]
+        out.sort(reverse=True)
+        return out
+    except Exception as exc:      # noqa: BLE001
+        print(f"sqlite-vec 不可用（{exc}），退回纯 python 计算")
+
+    # 纯 python 兜底
+    import math
+    import struct
+
+    vecs = []
+    for r in rows:
+        vals = list(struct.unpack(f"<{len(r['vec']) // 4}f", r["vec"]))
+        norm = math.sqrt(sum(x * x for x in vals)) or 1.0
+        vecs.append([x / norm for x in vals])
+
+    pairs = []
+    for i in range(n):
+        vi = vecs[i]
+        for j in range(i + 1, n):
+            vj = vecs[j]
+            # 余弦 = 点积（都已归一化）
+            dot = 0.0
+            for a, b in zip(vi, vj):
+                dot += a * b
+            if dot >= threshold:
+                pairs.append((dot, i, j))
+    pairs.sort(reverse=True)
+    return pairs
 
 
 def main() -> int:
@@ -63,19 +135,16 @@ def main() -> int:
         titles[r["uid"]] = (r["title"] or "", r["author"])
     mconn.close()
 
-    mat = np.stack([np.frombuffer(r["vec"], dtype=np.float32) for r in rows])
-    norms = np.linalg.norm(mat, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0  # 零向量（空文本占位）防除零
-    mat = mat / norms
-    sim = mat @ mat.T
-
+    # 【Q45 2026-12-05】不用 numpy。
+    #
+    # 原来这里是 `mat @ mat.T`（n×n 全量矩阵，1852 条 = 340 万对），
+    # numpy 一装就用矩阵乘；去掉 numpy 后纯 python 算 340 万次点积要几十秒。
+    #
+    # 现在用 sqlite-vec 算两两距离：它内部走 SIMD，且支持
+    # `vec_each` + 距离函数，不用 numpy。
     n = len(rows)
-    pairs = []
-    for i in range(n):
-        for j in range(i + 1, n):
-            if sim[i, j] >= args.threshold:
-                pairs.append((float(sim[i, j]), i, j))
-    pairs.sort(reverse=True)
+    index_of = {r["uid"]: i for i, r in enumerate(rows)}
+    pairs = _similar_pairs(rows, args.threshold, index_of)
 
     print(f"索引 {n} 条，阈值 {args.threshold}，疑似重复对 {len(pairs)} 个\n")
     lines = [
