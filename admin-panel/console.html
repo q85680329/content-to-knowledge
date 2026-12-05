@@ -53,6 +53,15 @@
     -webkit-font-smoothing: antialiased;
   }
   button, input, select { font: inherit; color: inherit; }
+  /* Q77 搜索框 */
+  #sq { padding:8px 12px; border-radius:8px; border:1px solid var(--line);
+        background:var(--panel-2, rgba(255,255,255,.04)); outline:none; }
+  #sq:focus { border-color:var(--accent, #4a9eff); }
+  .sqrow { padding:12px 18px; border-bottom:1px solid var(--line, rgba(255,255,255,.08)); }
+  .sqrow .t { font-weight:600; margin-bottom:3px; }
+  .sqrow .m { opacity:.7; font-size:12px; }
+  .sqrow .p { opacity:.75; font-size:13px; margin-top:5px; line-height:1.5; }
+  .sqscore { float:right; font-variant-numeric:tabular-nums; opacity:.6; font-size:12px; }
   button { cursor: pointer; }
   :focus-visible { outline: 2px solid var(--info); outline-offset: 2px; border-radius: 4px; }
   .sr-only {
@@ -441,6 +450,7 @@
 
   <nav class="tabs" role="tablist" aria-label="控制台页签">
     <button class="tab" role="tab" data-tab="overview" aria-selected="true" aria-controls="view-overview">概览</button>
+    <button class="tab" role="tab" data-tab="search" aria-selected="false" aria-controls="view-search">搜索</button>
     <button class="tab" role="tab" data-tab="review" aria-selected="false" aria-controls="view-review">待复核<span class="count" id="tabReviewCount"></span></button>
     <button class="tab" role="tab" data-tab="log" aria-selected="false" aria-controls="view-log">日志</button>
     <button class="tab" role="tab" data-tab="alert" aria-selected="false" aria-controls="view-alert">告警<span class="count" id="tabAlertCount"></span></button>
@@ -463,6 +473,18 @@
 
     <div class="sec-title">每日接入记录</div>
     <div class="card" id="eventsBox"><div class="empty">—</div></div>
+  </section>
+
+  <!-- 搜索（Q77） -->
+  <section id="view-search" role="tabpanel" hidden>
+    <div class="toolbar">
+      <input id="sq" class="input" type="search" placeholder="用自然语言搜：怎么让视频配音更有情绪 / 显卡选购 / 混音压缩" style="flex:1;min-width:260px" />
+      <button class="btn" id="sqGo">搜索</button>
+      <div class="spacer"></div>
+      <span class="hint">语义检索（向量）——标题里没有的词也能搜到</span>
+    </div>
+    <div id="sqInfo" class="hint" style="padding:0 18px 8px"></div>
+    <div id="sqList"><div class="empty">输入问题，按 Enter 搜索</div></div>
   </section>
 
   <!-- 复核 -->
@@ -921,6 +943,34 @@ function renderReview() {
   updateBulkBar();
 }
 
+// ---------------------------------------------------------------- Q77 语义搜索
+async function doSearch() {
+  const q = ($('#sq').value || '').trim();
+  if (!q) { $('#sqList').innerHTML = '<div class="empty">输入问题再搜</div>'; return; }
+  $('#sqList').innerHTML = '<div class="empty">搜索中…（首次要加载模型，稍等）</div>';
+  try {
+    const j = await getJSON('/api/search?q=' + encodeURIComponent(q) + '&top=20', 60000);
+    const rows = j.rows || [];
+    $('#sqInfo').textContent = j.error
+      ? ('检索失败：' + j.error)
+      : (`「${q}」命中 ${j.total} 条`);
+    if (!rows.length) {
+      $('#sqList').innerHTML = '<div class="empty">没有命中。换个说法试试，或先跑 build_vector_index.py 建索引</div>';
+      return;
+    }
+    $('#sqList').innerHTML = rows.map(r => `
+      <div class="sqrow">
+        <span class="sqscore">${Number(r.score).toFixed(3)}</span>
+        <div class="t">${esc(r.title)}</div>
+        <div class="m">${esc(r.author || '')} · 编号 ${esc(String(r.seq || ''))}
+          ${r.keep_status === 'drop' ? ' · 已丢弃' : ''}</div>
+        <div class="p">${esc(r.preview || '')}…</div>
+      </div>`).join('');
+  } catch (e) {
+    $('#sqList').innerHTML = `<div class="err">搜索失败：${esc(e.message)}</div>`;
+  }
+}
+
 async function loadReview(reset) {
   const R = S.review;
   if (R.busy) return;
@@ -1145,6 +1195,10 @@ $('#btnRefresh').addEventListener('click', () => {
   if (S.tab === 'alert') loadAlerts();
   if (S.tab === 'log') loadLogText(true);
 });
+
+// Q77 搜索
+$('#sqGo').addEventListener('click', doSearch);
+$('#sq').addEventListener('keydown', ev => { if (ev.key === 'Enter') doSearch(); });
 
 $('#rvSeg').addEventListener('click', ev => {
   const b = ev.target.closest('button');

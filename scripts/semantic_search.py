@@ -55,6 +55,72 @@ def _search_fallback(rows: list[sqlite3.Row], qvec: list[float],
     return scored[:top]
 
 
+def search_rows(query: str, top: int = 20) -> list[dict]:
+    """语义检索，返回带元信息的命中列表（Q77：给控制台搜索框用）。
+
+    与命令行版共用同一套 sqlite-vec 检索（core/vec_store），不重复实现。
+    每条返回：标题、作者、相似度、编号、原文预览、uid。
+    """
+    query = (query or "").strip()
+    if not query:
+        return []
+    if not VEC_DB.exists():
+        return []
+    vconn = sqlite3.connect(VEC_DB, timeout=30)
+    vconn.row_factory = sqlite3.Row
+    try:
+        qvec = embed_texts([query])[0]
+        hits: list[tuple[str, float]] = []
+        try:
+            vconn.enable_load_extension(True)
+            import sqlite_vec
+            sqlite_vec.load(vconn)
+            vconn.enable_load_extension(False)
+            vec_store.ensure_vec_table(vconn)
+            vec_store.sync_vec_table(vconn)
+            hits = vec_store.search(vconn, qvec, top)
+        except Exception:      # noqa: BLE001
+            rows = vconn.execute(
+                "select uid, native_id, vec, dim from vector_index").fetchall()
+            hits = _search_fallback(rows, qvec, top)
+    finally:
+        vconn.close()
+    if not hits:
+        return []
+
+    mconn = sqlite3.connect(MAIN_DB, timeout=30)
+    mconn.row_factory = sqlite3.Row
+    meta: dict[str, sqlite3.Row] = {}
+    for r in mconn.execute(
+        """
+        select t.uid, i.title, coalesce(i.author,'') as author, i.seq,
+               coalesce(nullif(t.polished,''), t.text) as body,
+               i.keep_status, i.media_kind
+        from transcripts t join items i on i.uid = t.uid
+        """
+    ):
+        meta[r["uid"]] = r
+    mconn.close()
+
+    out: list[dict] = []
+    for uid, sim in hits:
+        m = meta.get(uid)
+        if m is None:
+            continue
+        body = (m["body"] or "").replace("\n", " ")
+        out.append({
+            "uid": uid,
+            "title": (m["title"] or "").strip()[:120],
+            "author": (m["author"] or "")[:30],
+            "seq": m["seq"],
+            "score": round(sim, 4),
+            "preview": body[:160],
+            "keep_status": m["keep_status"] or "",
+            "media_kind": m["media_kind"] or "",
+        })
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="语义检索")
     parser.add_argument("--query", required=True, help="自然语言问题或关键词")

@@ -209,6 +209,27 @@ def review_page(limit: int = 20, offset: int = 0, source: str = "all",
                              tier=tier)
 
 
+def search_page(query: str, top: int = 20) -> dict:
+    """Q77：语义检索入口（控制台搜索框）。
+
+    此前项目有向量索引（9.4MB）但**没有任何读取方**——
+    `vector_index.sqlite3` 建了没人查，等于白建。
+    Q45 之后检索不再依赖 numpy（sqlite-vec），默认 python 就能跑。
+
+    走语义检索而不是 LIKE 匹配：用户想「怎么让视频配音有情绪」，
+    标题里一个「配音」都没有，LIKE 搜不到，向量能搜到。
+    """
+    query = (query or "").strip()
+    if not query:
+        return {"rows": [], "total": 0, "query": query}
+    import semantic_search as ss
+    try:
+        rows = ss.search_rows(query, top=top)
+    except Exception as exc:      # noqa: BLE001  检索失败不该让控制台 500
+        return {"rows": [], "total": 0, "query": query, "error": str(exc)}
+    return {"rows": rows, "total": len(rows), "query": query}
+
+
 def review_detail(uid: str) -> dict | None:
     import upload_review_queue as urq
     return urq.suspect_detail(uid)
@@ -442,6 +463,12 @@ class Handler(BaseHTTPRequestHandler):
         from urllib.parse import parse_qs
         path = self.path.split("?")[0]
         q = parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+
+        def _int(key: str, default: int) -> int:
+            try:
+                return int((q.get(key) or [str(default)])[0])
+            except ValueError:
+                return default
         try:
             if path in ("/", "/index.html"):
                 html = PANEL.read_text(encoding="utf-8")
@@ -469,16 +496,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"rows": alerts()})
                 return
             if path == "/api/review":
-                def _int(key: str, default: int) -> int:
-                    try:
-                        return int((q.get(key) or [str(default)])[0])
-                    except ValueError:
-                        return default
                 self._json(review_page(
                     limit=_int("limit", 20), offset=_int("offset", 0),
                     source=(q.get("source") or ["all"])[0],
                     tier=(q.get("tier") or [""])[0],   # Q69 疑点档位
                 ))
+                return
+            if path == "/api/search":
+                query = (q.get("q") or [""])[0]
+                self._json(search_page(query, top=_int("top", 20)))
                 return
             if path == "/api/review/detail":
                 uid = (q.get("uid") or [""])[0]
