@@ -37,11 +37,25 @@ QUALITY_SCHEMA: dict[str, Any] = {
 }
 
 # 忠实度：摘要里有没有原文支撑不了的说法
+# 【Q52 2026-12-05】加 claims：RAGAS 风格的断言分解。
+# 分数 = 被蕴含的断言数 / 断言总数（faithfulness 口径）。
 FAITHFULNESS_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "faithful": {"type": "boolean"},
         "problems": {"type": "string"},
+        "claims": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "claim": {"type": "string"},
+                    "entailed": {"type": "boolean"},
+                    "evidence": {"type": "string"},
+                },
+                "required": ["claim", "entailed"],
+            },
+        },
     },
     "required": ["faithful", "problems"],
 }

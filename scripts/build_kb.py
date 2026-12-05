@@ -223,7 +223,12 @@ def load_rows() -> list[dict]:
         # 价值过滤判定为 drop 的条目不进卷。漏这一句的后果不是「少几条」，
         # 而是 load_content 拿不到正文、条目仍以空壳身份被 plan 进卷——
         # 2026-12-05 实测导出卷里混进 700 条已 drop 条目（含大量游戏攻略）。
-        " where keep_status is null or keep_status != 'drop'"
+        #
+        # Q68（2026-12-05）：gone_at 非空的条目（用户取消收藏 / 视频被删）
+        # 也不进卷——它们已经不在 ima 里了，继续出现就是「ima 里找不到的条目」。
+        # 库内记录保留（gone_at 只是标记），用户加回收藏会自动恢复。
+        " where (keep_status is null or keep_status != 'drop')"
+        " and (gone_at is null or gone_at = '')"
     ).fetchall()
     conn.close()
 
@@ -267,6 +272,38 @@ def load_rows() -> list[dict]:
 # ---------------------------------------------------------------- 内容装载
 
 
+def _write_intent_source(rows: list[dict]) -> dict[str, int]:
+    """把分类器判出的 intent_source 写回 items 表（Q67）。
+
+    顺带做一次统计并打印——「意图未判」能出数、default 来源占比能单列，
+    这正是 Q67 的验收标准。
+    """
+    import sqlite3 as _sq
+
+    counter: dict[str, int] = {}
+    payload: list[tuple[str, str]] = []
+    for row in rows:
+        src = (row.get("_cls") or {}).get("intent_source") or ""
+        counter[src or "(未标)"] = counter.get(src or "(未标)", 0) + 1
+        payload.append((src, row.get("uid") or ""))
+    if not payload:
+        return counter
+    conn = _sq.connect(DB, timeout=60)
+    try:
+        store.migrate(conn)
+        conn.executemany(
+            "update items set intent_source=? where uid=?", payload)
+        conn.commit()
+    except Exception as exc:      # noqa: BLE001  写不进去不该让构建挂掉
+        print(f"  ! 意图来源写库失败：{exc}")
+    finally:
+        conn.close()
+    if counter:
+        print("意图来源：" + "，".join(f"{k} {v}" for k, v in sorted(
+            counter.items(), key=lambda kv: -kv[1])))
+    return counter
+
+
 def load_content() -> dict[str, dict]:
     """按 native_id 取源链接、口播全文与智能总结。没有就走纯目录条目。"""
     conn = sqlite3.connect(DB, timeout=30)
@@ -276,7 +313,8 @@ def load_content() -> dict[str, dict]:
     for row in conn.execute(
         "select native_id, source_url, author, bucket, media_kind, ocr_text,"
         " image_urls, cover_url from items"
-        " where keep_status is null or keep_status != 'drop'"
+        " where (keep_status is null or keep_status != 'drop')"
+        " and (gone_at is null or gone_at = '')"
     ):
         out[row["native_id"]] = {
             "source_url": row["source_url"] or "",
@@ -1680,6 +1718,11 @@ def main() -> int:
         row["_cls"] = classify(row)
     if stripped:
         print(f"已从 {stripped} 条标题里剥掉采集残留的「版本过低」后缀，条目保留\n")
+
+    # Q67（2026-12-05）：意图来源落库。
+    # 之前 intent_source 只在返回值里，统计不了「意图未判」有多少、
+    # 兜底推断（default）占多少比例。现在写进 items.intent_source。
+    _write_intent_source(rows)
 
     folders, inbox, junk = plan(rows, content)
 

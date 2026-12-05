@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterator
 
-from . import store
+from . import gone, store
 
 PLATFORM_BY_SOURCE = {
     "collection": "douyin",
@@ -126,12 +126,16 @@ def rebuild(db_path: Path, knowledge_dir: Path) -> dict[str, Any]:
             seen.add(item["uid"])
             store.upsert_item(conn, item)
             count += 1
-        # 清理已从知识库消失的条目（作者删帖或人工清理）
+        # 【Q68 2026-12-05】已从知识库消失的条目（作者删帖或人工清理）：
+        # 原来**直接 delete** —— 连同摘要、转录、主题归属全部消失，不可恢复。
+        # 但这个项目的前提是「收藏是资产」：用户取消收藏 ≠ 想要内容被销毁。
+        # 改成打 gone_at 标记（保留记录），建卷时排除；用户加回收藏会自动恢复。
         stale = [
             row["uid"]
             for row in conn.execute("select uid from items")
             if row["uid"] not in seen
         ]
-        for uid in stale:
-            conn.execute("delete from items where uid=?", (uid,))
+        if stale:
+            for uid in stale:            # 逐条打标记（mark_gone 内部会 commit）
+                gone.mark_gone(conn, uid)
     return {"indexed": count, "removed": len(stale)}

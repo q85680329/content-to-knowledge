@@ -283,6 +283,13 @@ def ensure_daemon() -> None:
         log(f"看门狗检查失败（不影响本轮同步）: {type(exc).__name__}")
 
 
+def _offline_env() -> dict[str, str]:
+    """Q64：给子进程用的离线环境变量（统一来源）。"""
+    sys.path.insert(0, str(ROOT))
+    from core.offline import apply_offline
+    return apply_offline()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-items", type=int, default=300)
@@ -303,7 +310,8 @@ def main() -> int:
              "DOUYIN_FAVORITES_CONFIG": str(ROOT / "config" / "config.json"),
              "DOUYIN_FAVORITES_PROFILE_DIR": str(ROOT / "profile"),
              "HF_HUB_CACHE": str(ROOT / "models"),
-             "HF_HUB_OFFLINE": "1",
+             # Q64：离线开关统一到 core.offline（子进程环境变量）
+             **_offline_env(),
              "DOUYIN_SHOPPING_FILTER": "0" if args.include_shopping else "1"},
     )
     tail = (result.stdout or result.stderr or "")[-500:]

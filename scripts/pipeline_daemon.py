@@ -683,7 +683,9 @@ def run(args: argparse.Namespace) -> int:
 
     os.environ.setdefault("DOUYIN_FAVORITES_PROFILE_DIR", str(ROOT / "profile"))
     os.environ.setdefault("HF_HUB_CACHE", str(ROOT / "models"))
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    # Q64：离线开关统一到 core.offline
+    from core.offline import apply_offline
+    apply_offline()
 
     log("=" * 60)
     log("常驻流水线启动")

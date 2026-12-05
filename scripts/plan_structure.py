@@ -220,11 +220,25 @@ def classify(row: dict) -> dict:
         inferred = bool(intent)
 
     needs_review = not domains or not intent
+    # Q67（2026-12-05）：意图来源要能落库、能统计。
+    #   matched   —— 命中性质词（真判出来的）
+    #   default   —— 领域对但性质没判出来，用兜底推断的
+    #   unjudged  —— 连领域都没有，真没判出来
+    #   ''        —— 还没跑分类
+    if not domains:
+        source = "unjudged"
+    elif inferred:
+        source = "default"
+    elif intent:
+        source = "matched"
+    else:
+        source = "unjudged"
     return {
         "intent": intent or "unjudged",
         "domains": domains,
         "needs_review": needs_review,
         "intent_inferred": inferred,
+        "intent_source": source,
         "d_score": top_d[0][1] if top_d else 0,
         "i_score": top_i[0][1] if top_i else 0,
     }

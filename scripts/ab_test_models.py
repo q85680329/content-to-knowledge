@@ -16,7 +16,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 os.environ.setdefault("HF_HUB_CACHE", str(ROOT / "models"))
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
+# Q64：离线开关统一到 core.offline（此前 3 处各写各的，漏一处就可能挂网）
+sys.path.insert(0, str(ROOT))
+from core.offline import apply_offline  # noqa: E402
+
+apply_offline()
 
 OUT_DIR = ROOT / "output"
 

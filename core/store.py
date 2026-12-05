@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from .db_retry import _execute_locked  # noqa: E402  Q55 等写锁重试（tenacity）
+
 SCHEMA = """
 create table if not exists items (
     uid             text primary key,
@@ -200,7 +202,7 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
 # 注意：改表走 VERSIONED（SQLite 无 add column if not exists，同一条
 # alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 # Q79（2026-12-05）：跨进程联动标记。复核裁决（keep/drop/redo）后置位
 # needs_rebuild，守护轮末读到即重建知识库卷，裁决结果 1 小时内进交付卷。
@@ -250,6 +252,15 @@ VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
         "at text not null default '')"),
     (5, "create index if not exists idx_events_kind on events(kind, at)"),
     (5, "create index if not exists idx_events_at on events(at)"),
+    # Q68（2026-12-05）：失效标记。取消收藏/视频被删的条目标 gone_at，
+    # **不删除**——库内记录（含摘要、转录、主题归属）要保留。
+    (6, "alter table items add column gone_at text not null default ''"),
+    # Q67（2026-12-05）：意图来源标记。
+    # 之前 intent_inferred 只在 classify() 的返回值里，没落库 → 统计不了
+    # 「意图未判」有多少条、兜底推断（default）占多少比例。
+    # 取值：'' 未标 / 'matched' 命中性质词 / 'default' 兜底推断 /
+    #       'unjudged' 真的没判出来
+    (7, "alter table items add column intent_source text not null default ''"),
 )
 
 
@@ -344,14 +355,9 @@ def ensure_seq(conn: sqlite3.Connection) -> int:
     nxt = (row[0] or 0) + 1
     changed = 0
     for r in conn.execute("select uid from items where seq is null order by uid").fetchall():
-        for attempt in range(20):
-            try:
-                conn.execute("update items set seq=? where uid=?", (nxt, r["uid"]))
-                break
-            except sqlite3.OperationalError as exc:
-                if "locked" not in str(exc) or attempt == 19:
-                    raise
-                time.sleep(30)
+        # Q55：等写锁的重试统一走 core.db_retry（tenacity）。
+        # 行为不变：只在 locked 时重试、固定 30s、最多 20 次。
+        _execute_locked(conn, "update items set seq=? where uid=?", (nxt, r["uid"]))
         nxt += 1
         changed += 1
     if changed:
@@ -423,24 +429,11 @@ def migrate(conn: sqlite3.Connection) -> None:
             # 每 10 条才 commit，锁窗只在 commit 瞬间出现）。带退避重试：
             # 每 30s 试一次，最多 20 次（约 10 分钟）——总能在某个 commit
             # 窗口挤进去。非锁类错误立即抛出。
-            for attempt in range(20):
-                try:
-                    conn.execute(ddl)
-                    break
-                except sqlite3.OperationalError as exc:
-                    if "locked" not in str(exc) or attempt == 19:
-                        raise
-                    time.sleep(30)
+            # Q55：重试逻辑统一到 core.db_retry（tenacity），行为不变。
+            _execute_locked(conn, ddl)
     for target, ddl in VERSIONED_MIGRATIONS:
         if version < target <= SCHEMA_VERSION:
-            for attempt in range(20):
-                try:
-                    conn.execute(ddl)
-                    break
-                except sqlite3.OperationalError as exc:
-                    if "locked" not in str(exc) or attempt == 19:
-                        raise
-                    time.sleep(30)
+            _execute_locked(conn, ddl)
     if version < SCHEMA_VERSION:
         # pragma user_version 不支持绑定参数；SCHEMA_VERSION 是代码内 int
         # 常量，无注入面。

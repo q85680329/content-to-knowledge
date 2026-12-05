@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT))
 
 from core.llm_json import parse_llm_json  # noqa: E402
 from core import schema_llm  # noqa: E402  Q46：JSON Schema 约束解码
+from core.db_retry import _execute_locked  # noqa: E402  Q55 等写锁重试
 from core.near_match import adjudicate as _rule_adjudicate  # noqa: E402  (Q62 同音/近音归一)
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -71,7 +72,15 @@ PROMPT = """你是摘要质检员。判断下面的「摘要」是否忠实于�
 全都没问题就输出 faithful=true、problems 为空串。
 
 输出 JSON（不要围栏不要解释）：
-{{"faithful": true或false, "problems": "不忠实时列出编造点，忠实则空串"}}"""
+{{"faithful": true或false, "problems": "不忠实时列出编造点，忠实则空串",
+ "claims":[{{"claim":"摘要里的一条具体断言","entailed":true或false,"evidence":"原文里支撑它的片段或「无」"}}]}}
+
+【claims 字段（重要，2026-12-05 Q52 补）】
+- 把摘要拆成 3~8 条**具体断言**（每条是一个可被原文证实或证伪的事实性陈述）。
+- 对每条断言判断原文里有没有支撑（entailed）：有 → true，引用原文片段；没有 → false。
+- 这是 RAGAS 的 faithfulness 口径：分数 = 被蕴含的断言数 / 断言总数。
+- 纯主观表述、连接词、标题不算断言，不要拆。
+- problems 仍然要列出所有编造点（给人看），claims 是给机器算分的。"""
 
 
 def ensure_columns(conn: sqlite3.Connection) -> None:
@@ -155,6 +164,37 @@ def adjudicate_note(source: str, problems: str) -> tuple[str, str]:
     return "suspect", problems
 
 
+def ragas_faithfulness(claims: list) -> float | None:
+    """RAGAS 口径的 faithfulness 分数：被蕴含的断言数 / 断言总数。
+
+    【Q52 2026-12-05】此前只有「忠实/不忠实」两态，报告不能对外。
+    RAGAS 的口径是逐条断言判蕴含再算比例——分数能说明「摘要有 1/5 条
+    编造」和「5/5 条都编造」的区别，前者其实还能用。
+
+    没有 claims（模型没给或解析失败）时返回 None，沿用原来的两态判定。
+    """
+    if not isinstance(claims, list) or not claims:
+        return None
+    entailed = 0
+    total = 0
+    for c in claims:
+        if not isinstance(c, dict):
+            continue
+        if "claim" not in c or "entailed" not in c:
+            continue
+        total += 1
+        if c.get("entailed") is True:
+            entailed += 1
+    if total == 0:
+        return None
+    return entailed / total
+
+
+# RAGAS faithfulness 分数低于这个值判 suspect。
+# 0.8 是 RAGAS 论文里常用的实践阈值（业界一般认为 ≥0.8 可用）。
+FAITHFULNESS_THRESHOLD = 0.8
+
+
 def check_one(source: str, summary: str) -> tuple[str, str]:
     """返回 (faith_status, note)。LLM 异常时默认 ok（宁可漏杀）。
 
@@ -175,6 +215,21 @@ def check_one(source: str, summary: str) -> tuple[str, str]:
     # problems 上限从 300 放宽到 2000：截掉的问题等于没检出来，
     # 人工复核看到的是不完整的证据。
     problems = str(result.get("problems") or "")[:2000]
+
+    # 【Q52】RAGAS 口径：先算分数，再决定是否 suspect。
+    # 分数高的（≥阈值）即便模型说有问题也放行——「1/5 条编造」和
+    # 「5/5 条都编造」不是一回事，前者多半是措辞问题。
+    score = ragas_faithfulness(result.get("claims") or [])
+    if score is not None:
+        note = f"faithfulness={score:.2f}"
+        if problems:
+            note += f"｜{problems}"
+        if score >= FAITHFULNESS_THRESHOLD:
+            return "ok", note
+        # 分数不达标 → 走规则复核层（同音归一可能救回来）
+        status, adj = adjudicate_note(source, problems or "摘要含原文无依据的信息点")
+        return status, f"{note}｜{adj}" if adj else note
+
     if result.get("faithful") is True:
         return "ok", problems
     return adjudicate_note(source, problems or "摘要含原文无依据的信息点")
@@ -231,6 +286,60 @@ def rejudge_rules(conn: sqlite3.Connection, *, apply: bool, limit: int) -> int:
     return 0
 
 
+def rescore_suspect(conn: sqlite3.Connection, *, apply: bool,
+                    limit: int = 0) -> int:
+    """Q52：用 RAGAS 分数口径重判存量 suspect。
+
+    为什么要重判：两态判定（「忠实/不忠实」）太粗——
+    「1/5 条断言编造」和「5/5 条都编造」被判成同一个结果，
+    前者其实还能用。RAGAS 的 faithfulness 分数能分开。
+
+    只重判 suspect（已判 ok 的不重判——它们已经是「没检出问题」的，
+    重判要花 LLM 调用且大概率结论不变）。
+    """
+    sql = """
+        select s.uid, s.summary, s.faith_note,
+               coalesce(nullif(t.polished, ''), t.text) as source,
+               i.title
+        from summaries s
+        join transcripts t on t.uid = s.uid
+        join items i on i.uid = s.uid
+        where s.status = 'ok' and s.faith_status = 'suspect'
+          and coalesce(i.keep_status, '') != 'drop'
+    """
+    if limit > 0:
+        sql += f" limit {int(limit)}"
+    rows = conn.execute(sql).fetchall()
+    print(f"待重判 suspect {len(rows)} 条（RAGAS 分数口径）", flush=True)
+
+    ok = suspect = 0
+    for index, row in enumerate(rows, 1):
+        status, note = check_one(row["source"] or "", row["summary"] or "")
+        if status == "ok":
+            ok += 1
+        else:
+            suspect += 1
+        if apply:
+            # Q55：等写锁重试。守护的审查子进程会持写锁（事务横跨多次
+            # LLM 调用），这里撞上就等它 commit 完再写。
+            # 之前直接写 → 「database is locked」→ 整轮重判白跑。
+            _execute_locked(
+                conn,
+                "update summaries set faith_status=?, faith_note=? where uid=?",
+                (status, note, row["uid"]),
+            )
+            if index % 10 == 0:
+                conn.commit()
+        if index % 5 == 0 or index == len(rows):
+            print(f"  [{index}/{len(rows)}] 放回 {ok} / 维持 suspect {suspect}",
+                  flush=True)
+    if apply:
+        conn.commit()
+    print(f"完成：放回主卷 {ok}，维持 suspect {suspect}"
+          + ("" if apply else "（dry-run，未写库）"))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="摘要忠实度检查（全量）")
     parser.add_argument("--rate", type=float, default=0.1, help="抽样比例（默认 0.1）")
@@ -240,11 +349,19 @@ def main() -> int:
                         help="Q62：对存量 suspect 做同音/近音规则重判（零 LLM，建议配 --limit 0 全量）")
     parser.add_argument("--apply", action="store_true",
                         help="与 --rejudge-rules 连用：真正写库（默认 dry-run）")
+    parser.add_argument("--rescore", action="store_true",
+                        help="Q52：用 RAGAS 分数口径重判存量 suspect"
+                             "（每条都要 LLM 调用，配 --limit 控制批量）")
     args = parser.parse_args()
 
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
     ensure_columns(conn)
+
+    if args.rescore:
+        rc = rescore_suspect(conn, apply=args.apply, limit=args.limit)
+        conn.close()
+        return rc
 
     if args.rejudge_rules:
         rc = rejudge_rules(conn, apply=args.apply, limit=args.limit)
