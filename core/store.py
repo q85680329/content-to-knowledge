@@ -202,7 +202,7 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
 # 注意：改表走 VERSIONED（SQLite 无 add column if not exists，同一条
 # alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 # Q79（2026-12-05）：跨进程联动标记。复核裁决（keep/drop/redo）后置位
 # needs_rebuild，守护轮末读到即重建知识库卷，裁决结果 1 小时内进交付卷。
@@ -282,6 +282,14 @@ VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
     # 旧版本进 summary_versions 历史表。
     (9, "alter table summaries add column version integer not null default 1"),
     (9, "alter table summaries add column prompt_hash text not null default ''"),
+    # Q70（2026-12-05）：质检结果反向约束生成。
+    # 此前 suspect 的摘要只是被隔离，**摘要本身不会重写**——
+    # 同一个错误每轮重复出现：模型用同样的错字写了同样的错摘要，
+    # 再被判一次 suspect，无限循环。
+    # 现在：被隔离时打 needs_rewrite 标记，下一轮用纠错后正文重写一次；
+    # 重写后仍 suspect 才转人工（不再无限重试）。
+    (10, "alter table summaries add column needs_rewrite integer not null default 0"),
+    (10, "alter table summaries add column rewrite_attempts integer not null default 0"),
     (9, "create table if not exists summary_versions ("
         "uid text not null, "
         "version integer not null default 1, "
@@ -880,6 +888,60 @@ def save_summary(
          tool_json, "|".join(questions or []), concept_json, evidence,
          model, source_len, status, error, utc_now(), version, prompt_hash),
     )
+
+
+# ---------------------------------------------------------------- Q70 needs_rewrite
+#
+# 质检结果要**反向约束生成**：摘要被判 suspect 说明它写错了，
+# 下一轮应该用更好的输入（纠错后正文）重写一次，而不是原样再跑一遍
+# 得到同样的错摘要。
+#
+# 重写次数上限：重写后仍 suspect 就转人工，不再无限重试——
+# 无限重试会让「待摘要」永远排不空，队列卡死。
+
+MAX_REWRITE = 2
+
+
+def mark_needs_rewrite(conn: sqlite3.Connection, uid: str) -> None:
+    """质检判 suspect 时打上「需要重写」标记。"""
+    conn.execute(
+        "update summaries set needs_rewrite=1 where uid=?", (uid,))
+    conn.commit()
+
+
+def clear_needs_rewrite(conn: sqlite3.Connection, uid: str) -> None:
+    """重写成功（或者人工确认没问题）时清掉标记。"""
+    conn.execute(
+        "update summaries set needs_rewrite=0, rewrite_attempts=0 where uid=?",
+        (uid,))
+    conn.commit()
+
+
+def claim_rewrites(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
+    """取出待重写的条目（needs_rewrite=1 且没超次数）。
+
+    返回的条目会被 summarize_batch 用**纠错后正文**重写。
+    """
+    rows = conn.execute(
+        "select s.uid, s.native_id, s.summary, s.rewrite_attempts "
+        "from summaries s join transcripts t on t.uid = s.uid "
+        "where s.needs_rewrite = 1 and s.rewrite_attempts < ? "
+        "and t.status = 'ok' and t.chars > 0 "
+        "order by s.rewrite_attempts, s.uid limit ?",
+        (MAX_REWRITE, max(1, int(limit))),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def bump_rewrite_attempts(conn: sqlite3.Connection, uid: str) -> int:
+    """记一次重写尝试。返回重写后的次数。"""
+    conn.execute(
+        "update summaries set rewrite_attempts = coalesce(rewrite_attempts,0)+1 "
+        "where uid=?", (uid,))
+    conn.commit()
+    row = conn.execute(
+        "select rewrite_attempts from summaries where uid=?", (uid,)).fetchone()
+    return int(row[0] if row else 0)
 
 
 def summary_stats(conn: sqlite3.Connection) -> dict[str, Any]:

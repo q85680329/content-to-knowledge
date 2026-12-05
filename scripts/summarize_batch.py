@@ -464,6 +464,28 @@ def pick_rows(conn: sqlite3.Connection, limit: int, force: bool) -> list[dict]:
         item = dict(row)
         item["text"] = (item.get("polished") or "").strip() or item.get("text") or ""
         rows.append(item)
+
+    # ---- Q70：优先重写被判 suspect 的摘要 ----
+    # 质检判 suspect 说明摘要写错了（编造了原文没有的东西）。
+    # 此前这类条目只是被隔离，**摘要本身不会重写**——模型用同样的输入
+    # 再跑一遍还是同样的错摘要，无限循环。
+    # 现在把它们提到最前面重写（输入用纠错后正文），重写后仍 suspect
+    # 才转人工（rewrite_attempts 有上限，不会无限重试）。
+    if not force:
+        try:
+            rewrites = store.claim_rewrites(conn, limit=min(limit, 20))
+        except sqlite3.OperationalError:
+            rewrites = []
+        if rewrites:
+            want = {r["uid"] for r in rewrites}
+            picked = [r for r in rows if r["uid"] in want]
+            rest = [r for r in rows if r["uid"] not in want]
+            # 补足到 limit（重写条目不够时仍取新的）
+            need = limit - len(picked)
+            rows = picked + rest[:need] if need > 0 else picked
+            for r in rows:
+                r["is_rewrite"] = r["uid"] in want
+            log(f"Q70 优先重写 {len(picked)} 条被判 suspect 的摘要")
     return rows
 
 
@@ -588,6 +610,14 @@ def run(args: argparse.Namespace) -> int:
                 platform=row.get("platform") or "douyin",
                 prompt_hash=_PROMPT_HASH,   # Q80：版本化依据
             )
+            # Q70：这是重写 → 记一次尝试次数；重写后的摘要由忠实度检查
+            # 重新判定（ok 就清掉 needs_rewrite，仍 suspect 就等下一轮，
+            # 超过上限就不再自动重写）。
+            if row.get("is_rewrite"):
+                attempts = store.bump_rewrite_attempts(thread_conn, row["uid"])
+                if attempts >= store.MAX_REWRITE:
+                    log(f"  重写 {attempts} 次仍 suspect，转人工："
+                        f"{row['title'][:30]}")
             # 成功后清零重试计数（之前失败过、这次成了）
             thread_conn.execute(
                 "update summaries set attempts=0 where uid=?", (row["uid"],)

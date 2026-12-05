@@ -391,6 +391,16 @@ def main() -> int:
             "update summaries set faith_status=?, faith_note=? where uid=?",
             (status, note, row["uid"]),
         )
+                # Q70：判 suspect → 标记需要重写。下一轮 summarize_batch 会用
+                # 纠错后正文重写一次；重写后仍 suspect 就转人工（不再无限重试）。
+                if status == "suspect":
+                    conn.execute(
+                        "update summaries set needs_rewrite=1 where uid=?",
+                        (row["uid"],))
+                else:
+                    conn.execute(
+                        "update summaries set needs_rewrite=0, "
+                        "rewrite_attempts=0 where uid=?", (row["uid"],))
         conn.commit()
         mark = "✗" if status == "suspect" else "✓"
         print(f"  {mark} [{index}/{len(rows)}] uid={row['uid']}  {note[:70]}", flush=True)
