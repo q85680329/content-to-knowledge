@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT))
 from core import store  # noqa: E402
 from core.llm_json import parse_llm_json  # noqa: E402
 from core.grounding import mask_sensitive, unmask_json  # noqa: E402
+from core.schema_llm import _log_call  # noqa: E402  Q73 成本记账
 
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 DUMP_DIR = ROOT / "pilot30"
@@ -112,7 +113,7 @@ def log(msg: str) -> None:
 
 
 def call_ollama(host: str, model: str, prompt: str, timeout: int = 300,
-                num_predict: int = 1600) -> str:
+                num_predict: int = 1600, task: str = "summarize") -> str:
     payload = {
         "model": model,
         "messages": [
@@ -131,8 +132,22 @@ def call_ollama(host: str, model: str, prompt: str, timeout: int = 300,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        data = json.loads(response.read().decode("utf-8"))
+    # 【2026-12-06】Q73 成本记账：摘要链路是**调用量最大**的一条路径
+    # （每条一次，3000+ 条），此前它不记账 → 成本报告里只看得到质检与
+    # 忠实度两条小路径的用量，摘要这条大头是黑的。口径统一走
+    # core.schema_llm._log_call（写失败不影响主流程）。
+    started = time.time()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:      # noqa: BLE001  记账失败不影响主流程
+        _log_call(model, task, 0, 0, int((time.time() - started) * 1000),
+                  ok=False)
+        raise
+    _log_call(model, task,
+              int(data.get("prompt_eval_count") or 0),
+              int(data.get("eval_count") or 0),
+              int((time.time() - started) * 1000))
     return (data.get("message") or {}).get("content", "") or ""
 
 
@@ -339,7 +354,8 @@ def summarize_long(
             idx=idx, total=len(chunks), title=row["title"],
             chunk=masked.text if masked else chunk,
         )
-        raw = call_ollama(args.host, args.model, prompt, timeout=420)
+        raw = call_ollama(args.host, args.model, prompt, timeout=420,
+                          task="summarize_chunk")
         parsed = parse_json(raw)
         if not parsed:
             raise ValueError(f"第 {idx}/{len(chunks)} 段无法解析: {raw[:120]}")
@@ -385,7 +401,8 @@ def summarize_long(
         chunk_questions=chunk_questions or "（各段未提取问题）",
     )
     try:
-        raw = call_ollama(args.host, args.model, prompt, timeout=420)
+        raw = call_ollama(args.host, args.model, prompt, timeout=420,
+                          task="summarize_merge")
         parsed = parse_json(raw)
         if not parsed or not parsed.get("summary"):
             raise ValueError(raw[:120])
@@ -471,6 +488,14 @@ def pick_rows(conn: sqlite3.Connection, limit: int, force: bool) -> list[dict]:
     # 再跑一遍还是同样的错摘要，无限循环。
     # 现在把它们提到最前面重写（输入用纠错后正文），重写后仍 suspect
     # 才转人工（rewrite_attempts 有上限，不会无限重试）。
+    #
+    # 【2026-12-06 修】原来这里写的是
+    #     picked = [r for r in rows if r["uid"] in want]
+    # 而上面的候选集 `rows` 明确排除了「已有 ok 摘要」的条目
+    # （not exists ... s.status='ok'）。**重写候选恰恰都是已有 ok 摘要的
+    # 条目**——交集恒为空，所以 Q70 这条路径从上线起就没生效过：
+    # 实测 `summarize_batch --limit 3` 输出「Q70 优先重写 0 条」。
+    # 改成：单独按 uid 取重写条目的完整行（字段与主候选集一致）。
     if not force:
         try:
             rewrites = store.claim_rewrites(conn, limit=min(limit, 20))
@@ -478,7 +503,8 @@ def pick_rows(conn: sqlite3.Connection, limit: int, force: bool) -> list[dict]:
             rewrites = []
         if rewrites:
             want = {r["uid"] for r in rewrites}
-            picked = [r for r in rows if r["uid"] in want]
+            picked = _load_rows_by_uid(conn, want)
+            # 主候选集里不可能有重写条目（互斥条件），但保险起见去重
             rest = [r for r in rows if r["uid"] not in want]
             # 补足到 limit（重写条目不够时仍取新的）
             need = limit - len(picked)
@@ -486,6 +512,31 @@ def pick_rows(conn: sqlite3.Connection, limit: int, force: bool) -> list[dict]:
             for r in rows:
                 r["is_rewrite"] = r["uid"] in want
             log(f"Q70 优先重写 {len(picked)} 条被判 suspect 的摘要")
+    return rows
+
+
+def _load_rows_by_uid(conn: sqlite3.Connection, uids: set[str]) -> list[dict]:
+    """按 uid 取待摘要条目的完整行（字段与 pick_rows 主候选集一致）。
+
+    重写路径专用：这些条目已有 ok 摘要，不能走 pick_rows 的
+    「排除已有摘要」过滤，只能按 uid 直接取。
+    """
+    if not uids:
+        return []
+    rows = []
+    marks = ",".join("?" for _ in uids)
+    sql = f"""
+        select t.uid, t.native_id, t.text, t.polished, i.title, i.author,
+               i.bucket, i.platform
+        from transcripts t join items i on i.uid = t.uid
+        where t.uid in ({marks})
+          and t.status = 'ok' and t.chars > 0
+          and coalesce(i.keep_status, '') != 'drop'
+    """
+    for row in conn.execute(sql, tuple(uids)).fetchall():
+        item = dict(row)
+        item["text"] = (item.get("polished") or "").strip() or (item.get("text") or "")
+        rows.append(item)
     return rows
 
 
@@ -560,12 +611,14 @@ def run(args: argparse.Namespace) -> int:
                     title=row["title"], author=row["author"], bucket=row["bucket"],
                     text=masked.text if masked else text,
                 )
-                raw = call_ollama(args.host, args.model, prompt)
+                raw = call_ollama(args.host, args.model, prompt,
+                                  task="summarize")
                 parsed = parse_json(raw)
                 # 截断重试：JSON 明显没写完（模型输出以数组/对象中间态结束），
                 # 用更大的 num_predict 再试一次。只重试一次，避免无限循环。
                 if parsed is None or not parsed.get("summary"):
-                    raw2 = call_ollama(args.host, args.model, prompt, num_predict=3000)
+                    raw2 = call_ollama(args.host, args.model, prompt,
+                                       num_predict=3000, task="summarize_retry")
                     parsed2 = parse_json(raw2)
                     if parsed2 and parsed2.get("summary"):
                         raw, parsed = raw2, parsed2
@@ -613,8 +666,19 @@ def run(args: argparse.Namespace) -> int:
             # Q70：这是重写 → 记一次尝试次数；重写后的摘要由忠实度检查
             # 重新判定（ok 就清掉 needs_rewrite，仍 suspect 就等下一轮，
             # 超过上限就不再自动重写）。
+            #
+            # 【2026-12-06 修】重写后必须把 faith_status 重置为 ''，
+            # 否则质检环节永远不会再看它一眼：faithfulness_check.pick()
+            # 只挑 faith_status 为空的条目，而重写前的旧判定是 'suspect'。
+            # 结果 = 重写完的摘要是新的，但质检结论还挂着**旧摘要**的
+            # suspect，needs_rewrite 也永远清不掉 → 这条会被反复重写，
+            # 直到撞上 MAX_REWRITE 转人工，而它其实早就修好了。
+            # 重置为 '' = 「新摘要待检」，质检下一轮会重新判定它。
             if row.get("is_rewrite"):
                 attempts = store.bump_rewrite_attempts(thread_conn, row["uid"])
+                thread_conn.execute(
+                    "update summaries set faith_status='', faith_note='' "
+                    "where uid=?", (row["uid"],))
                 if attempts >= store.MAX_REWRITE:
                     log(f"  重写 {attempts} 次仍 suspect，转人工："
                         f"{row['title'][:30]}")

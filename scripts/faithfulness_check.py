@@ -195,6 +195,39 @@ def ragas_faithfulness(claims: list) -> float | None:
 FAITHFULNESS_THRESHOLD = 0.8
 
 
+def write_verdict(conn: sqlite3.Connection, uid: str, status: str, note: str) -> None:
+    """写质检结论，并同步维护 Q70 的 needs_rewrite 标记。
+
+    【2026-12-06 修】此前只有「主流程」（逐条 pick 检查）会写
+    needs_rewrite，--rejudge-rules 与 --rescore 两条路径**只写
+    faith_status**。后果：存量 suspect 通过这两条路径重判后，
+    判为 suspect 的条目不会被 summarize_batch 认领去重写——
+    Q70 的「质检结果反向约束生成」闭环实际是断的
+    （实测 385 条可重写 suspect 里只有 1 条带 needs_rewrite 标记）。
+
+    口径统一在这里：判 suspect → 打 needs_rewrite；
+    判 ok → 清 needs_rewrite 与 rewrite_attempts（重写成功或
+    人工确认无误，两种情况都不该再重写）。
+    """
+    _execute_locked(
+        conn,
+        "update summaries set faith_status=?, faith_note=? where uid=?",
+        (status, note, uid),
+    )
+    if status == "suspect":
+        _execute_locked(
+            conn,
+            "update summaries set needs_rewrite=1 where uid=?",
+            (uid,),
+        )
+    else:
+        _execute_locked(
+            conn,
+            "update summaries set needs_rewrite=0, rewrite_attempts=0 where uid=?",
+            (uid,),
+        )
+
+
 def check_one(source: str, summary: str) -> tuple[str, str]:
     """返回 (faith_status, note)。LLM 异常时默认 ok（宁可漏杀）。
 
@@ -263,12 +296,18 @@ def rejudge_rules(conn: sqlite3.Connection, *, apply: bool, limit: int) -> int:
         if all_pass:
             resolved += 1
             if apply:
-                conn.execute(
-                    "update summaries set faith_status='ok', faith_note=? where uid=?",
-                    (f"{basis}｜Q62规则重判 {index}", row["uid"]),
-                )
+                write_verdict(conn, row["uid"], "ok",
+                              f"{basis}｜Q62规则重判 {index}")
         else:
             kept += 1
+            if apply:
+                # 维持 suspect：也要打 needs_rewrite，否则这条永远等不到重写。
+                # 只写标记，不动 faith_status/faith_note（保留原始证据）。
+                _execute_locked(
+                    conn,
+                    "update summaries set needs_rewrite=1 where uid=?",
+                    (row["uid"],),
+                )
         if index % 200 == 0:
             print(f"  …已复核 {index}/{len(rows)}（放行 {resolved}）", flush=True)
     if apply:
@@ -324,11 +363,8 @@ def rescore_suspect(conn: sqlite3.Connection, *, apply: bool,
             # Q55：等写锁重试。守护的审查子进程会持写锁（事务横跨多次
             # LLM 调用），这里撞上就等它 commit 完再写。
             # 之前直接写 → 「database is locked」→ 整轮重判白跑。
-            _execute_locked(
-                conn,
-                "update summaries set faith_status=?, faith_note=? where uid=?",
-                (status, note, row["uid"]),
-            )
+            # write_verdict 顺带维护 needs_rewrite（Q70 闭环）。
+            write_verdict(conn, row["uid"], status, note)
             if index % 10 == 0:
                 conn.commit()
         if index % 5 == 0 or index == len(rows):
@@ -387,20 +423,10 @@ def main() -> int:
             status, note = "ok", f"LLM异常默认通过:{type(exc).__name__}"
         if status == "suspect":
             suspect += 1
-        conn.execute(
-            "update summaries set faith_status=?, faith_note=? where uid=?",
-            (status, note, row["uid"]),
-        )
-                # Q70：判 suspect → 标记需要重写。下一轮 summarize_batch 会用
-                # 纠错后正文重写一次；重写后仍 suspect 就转人工（不再无限重试）。
-                if status == "suspect":
-                    conn.execute(
-                        "update summaries set needs_rewrite=1 where uid=?",
-                        (row["uid"],))
-                else:
-                    conn.execute(
-                        "update summaries set needs_rewrite=0, "
-                        "rewrite_attempts=0 where uid=?", (row["uid"],))
+        # 统一走 write_verdict：它同时写 faith_status/faith_note 与
+        # needs_rewrite（Q70 闭环）。三条路径共用一个写入口，
+        # 避免以后再出现「某条路径忘了打重写标记」。
+        write_verdict(conn, row["uid"], status, note)
         conn.commit()
         mark = "✗" if status == "suspect" else "✓"
         print(f"  {mark} [{index}/{len(rows)}] uid={row['uid']}  {note[:70]}", flush=True)

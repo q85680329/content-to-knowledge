@@ -29,6 +29,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / "ima-export"
+import sys as _sys  # noqa: E402
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
 CARD_DIR = ROOT / "ima-export-cards"
 PREVIEW_DIR = ROOT / "docs" / "kb-preview"
 
@@ -52,6 +54,7 @@ def md_to_html(text: str) -> str:
     in_list = False
     in_quote = False
     in_code = False
+    in_table = False
     code_buf: list[str] = []
 
     def close_list():
@@ -66,33 +69,60 @@ def md_to_html(text: str) -> str:
             out.append("</blockquote>")
             in_quote = False
 
+    def close_table():
+        nonlocal in_table
+        if in_table:
+            out.append("</tbody></table>")
+            in_table = False
+
+    def close_all():
+        close_list()
+        close_quote()
+        close_table()
+
     for raw in lines:
         line = raw.rstrip()
 
         if line.strip().startswith("```"):
+            close_all()
             if in_code:
                 out.append("<pre><code>" + html.escape("\n".join(code_buf))
                            + "</code></pre>")
                 code_buf = []
                 in_code = False
             else:
-                close_list()
-                close_quote()
                 in_code = True
             continue
         if in_code:
             code_buf.append(raw)
             continue
 
-        if not line.strip():
+        # 【2026-12-06】表格渲染。此前预览页把每行表格当成普通段落，
+        # 竖线原样输出——用户在预览里看不到表格，而 ima 是**保留表格**的
+        # （实测见 docs/ima-markdown-rendering.md）。预览与实际渲染不一致，
+        # 用户就没法在投递前确认表格排版对不对。
+        if line.lstrip().startswith("|"):
             close_list()
             close_quote()
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            # 分隔行（|---|---|）不是数据行，跳过
+            if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+                continue
+            if not in_table:
+                out.append("<table><tbody>")
+                in_table = True
+            out.append("<tr>" + "".join(f"<td>{_inline(c)}</td>" for c in cells)
+                       + "</tr>")
+            continue
+        close_table()
+
+        if not line.strip():
+            close_all()
             continue
 
         m = re.match(r"^(#{1,6})\s+(.*)$", line)
         if m:
-            close_list()
-            close_quote()
+            close_all()
             lvl = len(m.group(1))
             out.append(f"<h{lvl}>{_inline(m.group(2))}</h{lvl}>")
             continue
@@ -122,17 +152,14 @@ def md_to_html(text: str) -> str:
             continue
 
         if re.match(r"^\s*(-{3,}|\*{3,})\s*$", line):
-            close_list()
-            close_quote()
+            close_all()
             out.append("<hr>")
             continue
 
-        close_list()
-        close_quote()
+        close_all()
         out.append(f"<p>{_inline(line)}</p>")
 
-    close_list()
-    close_quote()
+    close_all()
     if in_code:
         out.append("<pre><code>" + html.escape("\n".join(code_buf))
                    + "</code></pre>")
@@ -156,6 +183,9 @@ body{margin:0;background:var(--bg);color:var(--fg);
 .doc h3{font-size:16px;margin:22px 0 8px;color:#cfd6e4}
 .doc h4{font-size:14px;margin:16px 0 6px;color:#b9c2d2}
 .doc p{margin:8px 0}
+.doc table{border-collapse:collapse;margin:10px 0;font-size:13px;width:100%}
+.doc td{border:1px solid var(--line);padding:5px 9px;vertical-align:top}
+.doc tr:first-child td{background:var(--panel2);color:var(--fg);font-weight:600}
 .doc ul{margin:8px 0;padding-left:22px}
 .doc li{margin:3px 0}
 .doc blockquote{margin:10px 0;padding:8px 14px;border-left:3px solid var(--accent);
@@ -237,6 +267,34 @@ def build() -> int:
     # 正文卷里的图文条目本来就已经包含完整的逐图 OCR + 内嵌原图，
     # 卡片没有提供任何额外信息——去掉它内容一点不丢。
     card_items: list[dict] = []
+
+    # 【2026-12-06 补】非 folders 体系的独立卷也要进预览。
+    # 每日简报 / 每周简报 / 知识库画像 / 工具清单是 build_kb 单独写的
+    # 4 个文件，不在 plan.json 的 folders 里——之前预览页看不到它们，
+    # 用户「检查本地无误再进 ima」时正好漏掉这 4 个。
+    # 现在单独归到「独立卷」分组。
+    from build_kb import BRIEFING_FILES  # noqa: E402  同一份常量，不重复定义
+
+    special_names = list(BRIEFING_FILES) + ["08-工具清单.md"]
+    for name in special_names:
+        src = OUT_DIR / name
+        if not src.exists():
+            continue
+        title = src.stem.split("-", 1)[-1] if "-" in src.stem else src.stem
+        fname = safe_name(title) + ".html"
+        n = 2
+        while fname in seen_v:
+            fname = safe_name(title, 55) + f" {n}.html"
+            n += 1
+        seen_v.add(fname)
+        write_doc(PREVIEW_DIR / "v" / fname, title,
+                  md_to_html(src.read_text(encoding="utf-8", errors="ignore")))
+        vol_items.append({
+            "group": "独立卷（简报与工具清单）", "title": title, "file": "v/" + fname,
+            "count": 0,
+            "size": src.stat().st_size,
+            "src": str(src),
+        })
 
     total = sum(i["size"] for i in vol_items)
     now = datetime.now().strftime("%Y-%m-%d %H:%M")

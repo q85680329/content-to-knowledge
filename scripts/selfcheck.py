@@ -575,12 +575,10 @@ def check_delivery_state(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in conn.execute("pragma table_info(ima_items)")}
     check("G6 ima_items 有 uid/content_hash（Q84 追溯断链）",
           {"uid", "content_hash"} <= cols, f"缺：{sorted({'uid', 'content_hash'} - cols)}")
-
     has_events = conn.execute(
         "select count(*) from sqlite_master where type='table' and name='events'"
     ).fetchone()[0]
     check("G7 events 表存在（Q72 时间序列）", bool(has_events))
-
     if has_events:
         # 事件表必须能回答「过去 7 天转了多少条」——这正是它存在的理由。
         n = scalar(conn, "select count(*) from events where at >= datetime('now','-7 days')")
@@ -605,6 +603,86 @@ def check_delivery_state(conn: sqlite3.Connection) -> None:
         check("G9 综述索引不含待复核编号（29 段不进 ima）",
               not bad_prefix, f"{len(bad_prefix)} 个综述卷含 29 段编号")
         check("G10 综述索引有条目", total > 0, f"{total} 条")
+
+
+def check_auto_deliver_gate() -> None:
+    """Q99：守护自动投递必须默认关，且闸门不可被单开关绕过。
+
+    两条要守的规则：
+    1. ``ima.auto_deliver`` 默认 false —— 守护不替用户做「不可逆投递」的授权；
+    2. 任何投递脚本都要过 ``core.upload_gate.require_confirm``——
+       只有 ``--apply`` 没有 ``--confirm-upload`` 时必须被拦下。
+    """
+    sys.path.insert(0, str(ROOT))
+    from config.settings import Settings
+    from core.upload_gate import require_confirm
+
+    default_off = Settings().ima_auto_deliver is False
+    check("G11 守护自动投递默认关闭（Q99）", default_off,
+          f"默认 {Settings().ima_auto_deliver}")
+
+    # require_confirm(script, applied=True, confirmed=False) 必须返回 False
+    blocked = not require_confirm("selfcheck.py", True, False)
+    check("G12 只给 --apply 会被投递闸门拦下", blocked,
+          "闸门未拦住单开关投递" if not blocked else "")
+
+    # 给全了才放行
+    allowed = require_confirm("selfcheck.py", True, True)
+    check("G13 --apply + --confirm-upload 才放行", allowed)
+
+
+def check_q70_rewrite_loop() -> None:
+    """Q70：质检 → 重写 → 再质检的闭环必须真的接得上。
+
+    守的是一个具体的坑：``faithfulness_check.pick()`` 只挑
+    ``faith_status=''`` 的条目，而重写候选**恰恰都有 ok 摘要**——
+    如果重写路径从主候选集里取条目，交集恒为空，闭环从上线起就没生效过
+    （实测 ``summarize_batch --limit 3`` 输出「Q70 优先重写 0 条」）。
+
+    这里用真实库核对三条链：
+    1. 判 suspect 会打 ``needs_rewrite``；
+    2. 重写候选能被 ``claim_rewrites`` 取到（不被主候选集过滤掉）；
+    3. ``pick_rows`` 的重写分支真能选出条目。
+    """
+    sys.path.insert(0, str(ROOT))
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from core import store
+
+    conn = ro()
+    try:
+        n_claimable = int(conn.execute(
+            """
+            select count(*) from summaries s
+            join transcripts t on t.uid = s.uid and t.status = 'ok' and t.chars > 0
+            where s.needs_rewrite = 1 and s.rewrite_attempts < ?
+            """, (store.MAX_REWRITE,)).fetchone()[0])
+        n_flagged = int(conn.execute(
+            "select count(*) from summaries where needs_rewrite = 1").fetchone()[0])
+        # 标了 needs_rewrite 却 claim 不到 = 标记与认领口径不一致
+        check("G14 needs_rewrite 标记与认领口径一致",
+              n_flagged - n_claimable == 0,
+              f"标记 {n_flagged} 条，可认领 {n_claimable} 条，差 {n_flagged - n_claimable}")
+    finally:
+        conn.close()
+
+    # 选一条可认领的，验证 summarize_batch.pick_rows 真的能把它选出来
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "_sb_probe", str(ROOT / "scripts" / "summarize_batch.py"))
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+    except Exception as exc:  # noqa: BLE001
+        check("G15 summarize_batch 可导入", False, f"{type(exc).__name__}: {exc}")
+        return
+    conn = ro()
+    try:
+        rows = mod.pick_rows(conn, 3, False)
+        rewrites = [r for r in rows if r.get("is_rewrite")]
+        check("G15 重写候选能被 pick_rows 选出（Q70 闭环接通）",
+              bool(rewrites), f"选出 {len(rewrites)} 条重写候选（共 {len(rows)} 条）")
+    finally:
+        conn.close()
 
 
 def check_port_semantics() -> None:
@@ -687,6 +765,42 @@ def check_port_semantics() -> None:
           "发现 " + ", ".join(offenders) if offenders else "")
 
 
+def check_syntax() -> None:
+    """所有脚本必须能编译（2026-12-06 新增）。
+
+    为什么加这项：Q70 那个提交（ee5769f）往 `faithfulness_check.py` 里
+    插入 `needs_rewrite` 逻辑时缩进写错，整个模块 `IndentationError`。
+    当时没被发现，因为**跑着的后台进程早就把模块加载进内存了**，
+    改文件不影响它；而自检只查口径/状态机，压根不看语法。
+
+    后果很实：那个脚本在 commit 里是坏的——任何一次重新调用
+    （守护的忠实度检查环节）都会立刻崩，质检链路从这一环断掉。
+
+    这里做的是最朴素也最有效的防线：**逐个 py_compile 全仓 .py**。
+    语法错 = 脚本根本跑不起来 = 链路上的一环是死的。
+    """
+    import py_compile
+    broken: list[str] = []
+    files = sorted(ROOT.glob("core/*.py")) + sorted(ROOT.glob("scripts/*.py"))
+    for path in files:
+        try:
+            py_compile.compile(str(path), doraise=True, cfile=str(path) + ".check.tmp")
+        except py_compile.PyCompileError as exc:
+            msg = str(exc).strip().splitlines()[-1][:120]
+            broken.append(f"{path.relative_to(ROOT).as_posix()}: {msg}")
+        except Exception as exc:  # noqa: BLE001
+            broken.append(f"{path.relative_to(ROOT).as_posix()}: {type(exc).__name__}")
+        finally:
+            tmp = Path(str(path) + ".check.tmp")
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+    check("I1 全部脚本可编译（语法无错）", not broken,
+          "；".join(broken)[:300] if broken else f"{len(files)} 个文件全部通过")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="项目口径与状态机自检")
     ap.add_argument("--verbose", action="store_true", help="打印全部明细")
@@ -718,6 +832,11 @@ def main() -> int:
         print("\n[H] 排版规则（按 ima 实测）")
         check_layout_rules()
         check_delivery_state(conn)
+        print("\n[I] 代码可编译性")
+        check_syntax()
+        print("\n[J] 投递闸门与重写闭环")
+        check_auto_deliver_gate()
+        check_q70_rewrite_loop()
     finally:
         conn.close()
 

@@ -245,6 +245,64 @@ def clear_rebuild_flag() -> None:
         conn.close()
 
 
+def auto_deliver_enabled() -> bool:
+    """Q99：守护是否自动投递到 ima（config/settings.py 的 ima.auto_deliver）。
+
+    默认 false——ima 没有删除接口，投错只能改名不能删。用户明确要求
+    「我要确认本地无误再进 ima」，所以这个开关必须由用户显式打开，
+    守护不替用户做不可逆操作的授权。
+    """
+    try:
+        from config.settings import load_settings
+        return bool(load_settings().ima_auto_deliver)
+    except Exception:  # noqa: BLE001 — 配置读不到就按「不投」处理
+        return False
+
+
+def deliver_to_ima() -> bool:
+    """Q99：卷重建成功后把卷投到 ima。
+
+    只在 ima.auto_deliver=true 时调用。走 build_kb.py 的同一条投递路径
+    （台账、归档旧版、回读校验都在那里），不另开一套逻辑。
+
+    失败不抛异常：投递失败由 build_kb 自己落 deadletter（Q102），
+    这里只把结果返回给调用方决定要不要继续。
+    """
+    if not auto_deliver_enabled():
+        return False
+    log("ima.auto_deliver=true，开始投递到 ima…")
+    # --confirm-upload：守护走的是「已授权自动投递」这条路，
+    # 相当于用户对这一轮内容做了确认（开关本身就是授权）。
+    rc = call("build_kb.py", "--apply", "--confirm-upload")
+    if rc == 0:
+        log("投递完成")
+        _log_deliver_event("daemon", "投递成功", ok=True)
+    else:
+        log(f"⚠ 投递失败（rc={rc}，详见 logs/child-build_kb.log）；"
+            "失败清单已落死信表，控制台可查")
+        _log_deliver_event("daemon", f"投递失败 rc={rc}", ok=False)
+    return rc == 0
+
+
+def _log_deliver_event(ref: str, detail: str, *, ok: bool) -> None:
+    """Q72/Q102：投递事件写 events 表，失败进死信表。"""
+    if not DB.exists():
+        return
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        store_mod.log_event(conn, "deliver", ref, detail, ok=ok)
+        conn.commit()
+        if not ok:
+            store_mod.add_deadletter(
+                conn, uid=ref, platform="douyin", native_id=ref,
+                kind="deliver", detail=detail,
+            )
+    except sqlite3.OperationalError:
+        pass
+    finally:
+        conn.close()
+
+
 def set_rebuild_flag() -> None:
     """置位卷重建标记（app_state.needs_rebuild）。
 
@@ -782,6 +840,8 @@ def run(args: argparse.Namespace) -> int:
             if rc == 0:
                 log("卷重建完成，流水线退出")
                 clear_rebuild_flag()  # Q79：重建已覆盖裁决结果，标记可清
+                # Q99：auto_deliver 打开时才真投；默认关（ima 不可删）。
+                deliver_to_ima()
             else:
                 log("⚠ 卷重建失败（详见 logs/child-build_kb.log），流水线退出；交付前请手动补跑 build_kb --export")
             write_progress_report(round_no)
@@ -926,6 +986,8 @@ def run(args: argparse.Namespace) -> int:
             if rc == 0:
                 clear_rebuild_flag()
                 log("卷重建完成（裁决结果已反映到交付卷）")
+                # Q99：auto_deliver 打开时，裁决结果直接进 ima。
+                deliver_to_ima()
             else:
                 log("⚠ 卷重建失败（详见 logs/child-build_kb.log），标记保留，下轮重试")
 

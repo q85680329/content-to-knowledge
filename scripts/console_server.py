@@ -275,6 +275,40 @@ def deadletter_resolve(uid: str, resolution: str) -> dict:
             "message": "已处理" if changed else "没有匹配的 open 记录"}
 
 
+def ima_reconcile_page(refresh: bool = False) -> dict:
+    """Q100：ima ↔ 本地对账结果（控制台只读展示）。
+
+    默认读上次跑出来的报告（config/state/ima-reconcile-latest.json），
+    不在页面打开时去打 ima 的接口——远端遍历要翻 178 个夹、
+    有频控，页面每次刷新都触发会顶到 200001。
+
+    refresh=True 才现场重跑一次（scripts/ima_reconcile.py 的纯函数）。
+    用户自有资料区（工作 / 个人证件与资料 / 图片素材）在报告里
+    **只统计数量**，不列标题、不进差异清单。
+    """
+    latest = ROOT / "config" / "state" / "ima-reconcile-latest.json"
+    if refresh:
+        sys.path.insert(0, str(SCRIPTS))
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "_ima_reconcile", str(SCRIPTS / "ima_reconcile.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        from core.ima_target import kb_id as target_kb
+        report = mod.reconcile(target_kb(), dry_run=False)
+        latest.parent.mkdir(parents=True, exist_ok=True)
+        latest.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+                          encoding="utf-8")
+        return report
+    if latest.exists():
+        return json.loads(latest.read_text(encoding="utf-8"))
+    return {
+        "status": "no_report",
+        "message": "还没有对账报告。运行 python scripts/ima_reconcile.py "
+                   "或点上方「立即对账」。",
+    }
+
+
 def tail_log(name: str, lines: int = 200) -> str:
     safe = Path(name).name           # 只允许 logs 下的文件名，禁止 ../ 穿越
     path = LOG_DIR / safe
@@ -519,6 +553,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/deadletter":
                 self._json(deadletter_page())
+                return
+            if path == "/api/ima/reconcile":
+                refresh = (q.get("refresh") or ["0"])[0] in ("1", "true")
+                self._json(ima_reconcile_page(refresh=refresh))
                 return
             if path == "/api/logs":
                 files = sorted(

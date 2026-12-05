@@ -59,6 +59,16 @@ class Settings:
     # 原来阈值硬编码在 quality_filter.py 里，且只对 kind='low' 生效。
     # prompt 里写的判据是「信息价值 ≥5 才有价值」，所以默认取 5。
     quality_min_score: int = 5
+    # —— Q99（2026-12-06）：守护是否自动投递到 ima ——
+    # 计划 P2 第 2 步的开关。默认 **false**：守护只重建卷（--export），
+    # 投递仍需人工跑 `build_kb.py --apply --confirm-upload`。
+    # 打开后守护在卷重建成功后自动投递（等价于带上 --confirm-upload）。
+    #
+    # 为什么默认关：ima **没有删除接口**，投错的条目只能改名不能删。
+    # 用户明确要求「我要确认本地无误再进 ima」——这个开关一旦打开，
+    # 等于把「每次都要人工确认」换成「一次性授权、之后自动投」。
+    # 这是不可逆操作的授权开关，必须由用户显式打开，不设默认开。
+    ima_auto_deliver: bool = False
 
     def validate(self) -> list[str]:
         problems: list[str] = []
@@ -106,6 +116,7 @@ _KEY_MAP: dict[str, str] = {
     "enrich.plan_limit": "enrich_plan_limit",
     "ima.kb_id": "ima_kb_id",
     "ima.platform_folder": "ima_platform_folder",
+    "ima.auto_deliver": "ima_auto_deliver",
     "quality.min_score": "quality_min_score",
 }
 
@@ -225,4 +236,7 @@ def _settings_to_raw(s: Settings) -> dict[str, Any]:
                           "whisper_model": s.transcription_whisper_model},
         "sync": {"max_items": s.sync_max_items},
         "enrich": {"plan_limit": s.enrich_plan_limit},
+        "ima": {"kb_id": s.ima_kb_id,
+                "platform_folder": s.ima_platform_folder,
+                "auto_deliver": s.ima_auto_deliver},
     }
