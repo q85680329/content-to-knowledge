@@ -467,7 +467,11 @@ def check_layout_rules() -> None:
         check("H1 卷目录存在", False, "ima-export/ 不存在")
         return
 
-    files = [p for p in idx.glob("*.md") if not p.name.startswith("10-")]
+    # 只查**真正的卷**：文件名是 `{号段}-{名字}[-{序号}].md`。
+    # ima-export 里可能还有别的 .md（如疑似重复清单），那不是卷，
+    # 也不该按卷的排版规则检查。
+    files = [p for p in idx.glob("*.md")
+             if re.match(r"^\d{2}-", p.name) and not p.name.startswith("10-")]
     if not files:
         check("H1 卷目录存在", False, "没有卷文件")
         return

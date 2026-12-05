@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 import sys
 from datetime import datetime
@@ -22,12 +23,107 @@ sys.path.insert(0, str(ROOT))
 
 from core import store  # noqa: E402
 from core.hallucination import detect_text, numeric_drift  # noqa: E402
+from core.selfcheck import check_consistency  # noqa: E402  Q47 采样一致性
 
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 OUT_DIR = ROOT / "ima-export"
 
 
-def rescan(conn: sqlite3.Connection, limit: int = 0) -> int:
+def _extract_flags(note_raw: str) -> list[str]:
+    """从 halluc_note 里取出可疑点列表。
+
+    **note 有两种格式**（实测）：
+    - JSON：`{"flags": [...], "review": [...]}`（transcribe 段级检测写的）
+    - 纯文本：`单字 'x' 连续重复 30 次；命中已知幻觉句「…」`（rescan 写的）
+
+    只认 JSON 的话，纯文本那批（有 62 条 suspect）会被全部跳过——
+    实测第一次跑只检查了 10 条，因为绝大多数 note 的 flags 是空的。
+    """
+    note_raw = (note_raw or "").strip()
+    if not note_raw:
+        return []
+    if note_raw.startswith("{"):
+        try:
+            data = json.loads(note_raw)
+        except json.JSONDecodeError:
+            return []
+        flags = data.get("flags") or []
+        return [f for f in flags if f]
+    # 纯文本：按「；」拆，每段就是一个可疑点
+    parts = [p.strip() for p in note_raw.replace("\n", "；").split("；")]
+    return [p for p in parts if p and len(p) > 3]
+
+
+def _run_selfcheck(conn: sqlite3.Connection, limit: int = 0) -> dict:
+    """Q47：对规则层有 flags 的条目跑采样一致性判定。"""
+    # 【2026-12-05 修】limit 之前作用在 SQL 上（取前 N 条**全部**转录），
+    # 而 2367 条里只有 132 条带可疑点 → limit=200 实际只检查到 15 条。
+    # 现在改成：先筛出「有可疑点」的，再取前 N 条。
+    sql = """
+        select uid, text, halluc_status, halluc_note
+        from transcripts
+        where status = 'ok' and chars > 0
+          and (halluc_note like '%flags%' or halluc_note != '')
+    """
+    rows = conn.execute(sql).fetchall()
+    # 先筛出真正有可疑点的（note 格式两种，见 _extract_flags）
+    rows = [r for r in rows if _extract_flags((r["halluc_note"] or "").strip())]
+    if limit > 0:
+        rows = rows[:int(limit)]
+    checked = suspect = cleared = unstable = 0
+    for i, row in enumerate(rows, 1):
+        note_raw = (row["halluc_note"] or "").strip()
+        flags = _extract_flags(note_raw)
+        checked += 1
+        res = check_consistency(row["text"] or "")
+        try:
+            old_note = json.loads(note_raw) if note_raw.startswith("{") else {}
+        except (json.JSONDecodeError, AttributeError):
+            old_note = {}
+        old_note["selfcheck"] = {
+            "votes": res.votes, "total": res.total, "status": res.status,
+        }
+        if res.note:
+            old_note["selfcheck_note"] = res.note
+
+        old_status = row["halluc_status"]
+        if old_status == "suspect" and res.status == "clean":
+            # 规则误伤：采样一致认为没有编造 → 放回主卷
+            old_note["flags"] = []
+            old_note["review"] = []
+            old_note["cleared_by"] = "SelfCheckGPT 一致判无编造"
+            conn.execute(
+                "update transcripts set halluc_status='clean', halluc_note=? "
+                "where uid=?",
+                (json.dumps(old_note, ensure_ascii=False), row["uid"]),
+            )
+            cleared += 1
+        elif res.status == "suspect":
+            old_note["flags"] = list(old_note.get("flags") or []) + [
+                f"采样一致性：{res.votes}/{res.total} 次认为有编造"]
+            conn.execute(
+                "update transcripts set halluc_status='suspect', halluc_note=? "
+                "where uid=?",
+                (json.dumps(old_note, ensure_ascii=False), row["uid"]),
+            )
+            suspect += 1
+        elif res.status == "unstable":
+            old_note["flags"] = list(old_note.get("flags") or []) + [
+                f"采样不一致：{res.votes}/{res.total}"]
+            conn.execute(
+                "update transcripts set halluc_note=? where uid=?",
+                (json.dumps(old_note, ensure_ascii=False), row["uid"]),
+            )
+            unstable += 1
+        if i % 10 == 0:
+            conn.commit()
+    conn.commit()
+    return {"checked": checked, "suspect": suspect,
+            "cleared": cleared, "unstable": unstable}
+
+
+def rescan(conn: sqlite3.Connection, limit: int = 0,
+           selfcheck: bool = False, selfcheck_limit: int = 0) -> int:
     # 未检的补扫 + clean 的重审（黑名单扩充后老 clean 可能变 suspect）。
     # detect_text/numeric_drift 都是纯规则，无 LLM 调用，重审成本低；
     # limit 只在守护常态接入（Q61）时用于收窄单轮工作量。
@@ -56,6 +152,22 @@ def rescan(conn: sqlite3.Connection, limit: int = 0) -> int:
             conn.commit()
     conn.commit()
     print(f"补扫 {len(rows)} 条：clean {clean}，suspect {suspect}")
+
+    # ---------------------------------------------------------------- Q47
+    # 采样一致性（SelfCheckGPT）：对**规则层已标 flags** 的条目再跑 N 次
+    # LLM 采样，看模型对「这段有没有编造」的判断是否一致。
+    #
+    # 只对有 flags 的条目跑——规则层 clean 的是绝大多数真内容，让 LLM 逐条
+    # 采样 3 次会多花几十倍的钱，而这些条目本来就不该有问题。
+    #
+    # 判定：规则 suspect + 采样多数说有 → 保持 suspect（隔离）
+    #       规则 suspect + 采样都说没有 → 降级 clean（规则误伤，放回主卷）
+    #       规则 clean   + 采样不一致 → 标 unstable（可疑但不放行，写 note）
+    if selfcheck:
+        res = _run_selfcheck(conn, limit=selfcheck_limit)
+        print(f"采样一致性：检查 {res['checked']} 条 → "
+              f"确认幻觉 {res['suspect']}，规则误伤放回 {res['cleared']}，"
+              f"不稳定 {res['unstable']}")
 
     # 纠错数字漂移补扫：纠错脚本上线数字校验前的存量（polish ok）没有这层
     # 检查。已标 suspect 的保留原标记（复合污染优先级更高），clean 才补标。
@@ -135,7 +247,7 @@ def write_review_list(conn: sqlite3.Connection) -> Path | None:
         lines.append(f"- UID：`{row['uid']}`")
         lines.append("")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    path = OUT_DIR / "幻觉待确认清单.md"
+    path = ROOT / "docs" / "幻觉待确认清单.md"
     path.write_text("\n".join(lines), encoding="utf-8")
     print(f"清单已写入 {path}（{len(rows)} 条）")
     return path
@@ -146,6 +258,11 @@ def main() -> int:
     parser.add_argument("--report-only", action="store_true", help="不补扫，只出清单")
     parser.add_argument("--limit", type=int, default=0,
                         help="单轮补扫条数上限，0 为不限（守护常态接入用 200，Q61）")
+    parser.add_argument("--selfcheck", action="store_true",
+                        help="Q47：对规则层有 flags 的条目跑采样一致性判定"
+                             "（SelfCheckGPT，每条采样 3 次问模型）")
+    parser.add_argument("--selfcheck-limit", type=int, default=0,
+                        help="采样一致性的条数上限（每条 3 次 LLM 调用，先小批量试）")
     args = parser.parse_args()
 
     conn = sqlite3.connect(DB, timeout=30)
@@ -153,7 +270,9 @@ def main() -> int:
     store.migrate(conn)
 
     if not args.report_only:
-        rescan(conn, limit=args.limit)
+        rescan(conn, limit=args.limit,
+               selfcheck=args.selfcheck,
+               selfcheck_limit=args.selfcheck_limit)
 
     counts = store.halluc_stats(conn)
     print(f"现状：clean {counts['clean']} / suspect {counts['suspect']} / 未检 {counts['unchecked']}")

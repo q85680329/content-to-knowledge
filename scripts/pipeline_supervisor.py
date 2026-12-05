@@ -32,6 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import proc_flags  # noqa: E402  统一的无窗口启动方式，见 proc_flags.py
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from core.failure_class import classify_failure  # noqa: E402  Q50 失败三分类
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 LOG_FILE = ROOT / "logs" / "supervisor.log"
@@ -143,13 +145,40 @@ def reset_failed_for_retry() -> int:
     'failed' join 就改——filtered 终态条目（历史失败后被过滤掉的）也有 failed
     转录行，会被错误复活成 not_requested+drop 幽灵积压（2026-12-04 20:20
     排障：274 条终态被打碎成 410 条幽灵）。必须保护终态。
+
+    【Q50 2026-12-05】**失败三分类**：终态失败（视频已删、格式不支持、
+    内容不可用）**不再重置**——重试一万次结果一样，而每次重试都要走一遍
+    下载+解码，白白耗时间还让日志被无意义的错误刷满。
+
+    分类口径见 core/failure_class.py：
+      throttled 限流 → 重试（退避后）
+      transient 临时 → 重试（立即）
+      terminal  终态 → **不重试**
     """
     conn = sqlite3.connect(DB, timeout=30)
     try:
+        rows = conn.execute(
+            "select t.uid, t.error from transcripts t "
+            "join items i on i.uid = t.uid "
+            "where t.status='failed' "
+            "and i.transcript_status not in "
+            "    ('ok', 'empty', 'filtered', 'skipped_no_video')"
+        ).fetchall()
+        retryable: list[str] = []
+        terminal = 0
+        for r in rows:
+            if classify_failure(r["error"] or "") == "terminal":
+                terminal += 1
+                continue
+            retryable.append(r["uid"])
+        if terminal:
+            log(f"终态失败 {terminal} 条不再重试（重试无意义）")
+        if not retryable:
+            return 0
         cur = conn.execute(
             "update items set transcript_status='not_requested' "
-            "where uid in (select uid from transcripts where status='failed') "
-            "and transcript_status not in ('ok', 'empty', 'filtered', 'skipped_no_video')"
+            "where uid in (%s)" % ",".join("?" * len(retryable)),
+            retryable,
         )
         conn.commit()
         return int(cur.rowcount)

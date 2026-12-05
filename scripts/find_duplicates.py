@@ -29,7 +29,9 @@ sys.stdout.reconfigure(encoding="utf-8")
 
 MAIN_DB = ROOT / "config" / "state" / "catalog.sqlite3"
 VEC_DB = ROOT / "config" / "state" / "vector_index.sqlite3"
-OUT = ROOT / "ima-export" / "疑似重复清单.md"
+# 输出**不放** ima-export：那里只放要投递的卷，build_kb 的过期卷清理
+# 会把不在 fresh 集合里的 .md 删掉（这份清单会被误删）。
+OUT = ROOT / "docs" / "疑似重复清单.md"
 
 
 def _similar_pairs(rows: list, threshold: float,
