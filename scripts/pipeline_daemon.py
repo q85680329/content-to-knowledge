@@ -194,6 +194,30 @@ def count_pending_faith() -> int:
         conn.close()
 
 
+def count_pending_halluc() -> int:
+    """待幻觉补扫的转录（Q61，2026-12-05 接入）。口径与 detect_hallucination.py
+    rescan 的「未检」分支一致：status ok + 有正文 + halluc_status 为空。
+    clean 的重审不计入（避免守护每轮都认为有活干而空转）。"""
+    if not DB.exists():
+        return 0
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(transcripts)").fetchall()}
+        if "halluc_status" not in cols:
+            return 0
+        return int(conn.execute(
+            """
+            select count(*) from transcripts
+            where status = 'ok' and chars > 0
+              and (halluc_status = '' or halluc_status is null)
+            """
+        ).fetchone()[0])
+    except sqlite3.OperationalError:
+        return 0
+    finally:
+        conn.close()
+
+
 def count_pending_filter() -> int:
     """待知识价值审查的条目（未转录未审 + 已转录未审的存量补审）。"""
     if not DB.exists():
@@ -685,6 +709,21 @@ def run(args: argparse.Namespace) -> int:
                 log(f"转录推进 {before - after} 条，剩余 {after} 条")
             else:
                 log("转录本轮无进展")
+
+        # 幻觉补扫（Q61，2026-12-05 接入）：纯规则判定，零 LLM 开销。
+        # 此前 detect_hallucination.py 无任何调用方，新条目以 halluc_status=''
+        # 落库、build_kb 当 clean 处理——新内容静默免检。放转录之后、
+        # 纠错/摘要之前，suspect 尽早暴露。--limit 200 收窄单轮。
+        to_halluc = count_pending_halluc()
+        if to_halluc > 0:
+            rc = call("detect_hallucination.py", "--limit", "200")
+            any_call_ok = any_call_ok or rc == 0
+            after = count_pending_halluc()
+            if after < to_halluc:
+                progressed = True
+                log(f"幻觉补扫推进 {to_halluc - after} 条，剩余 {after} 条")
+            else:
+                log("幻觉补扫本轮无进展")
 
         # 图片下载 + OCR：轻量，只处理已有图地址的条目。不做完成判定——
         # 图地址靠 backfill_image_urls.py 单独补（要开浏览器，不能与转录并发）。

@@ -189,11 +189,27 @@ def list_knowledge(kb_id: str, folder_id: str = "", limit: int = 50) -> list[dic
 
 
 def check_repeated_names(kb_id: str, names: list[str], folder_id: str = "") -> dict[str, Any]:
-    """上传前查重，避免同名堆积。names 最多 2000 个。"""
-    body: dict[str, Any] = {"knowledge_base_id": kb_id, "params": names[:2000]}
+    """上传前查重，避免同名堆积。names 最多 2000 个。
+
+    2026-12-05 实测修正：params 必须是 ``[{"name": ...}]`` 对象数组——
+    纯字符串数组服务端报 Unmarshal 错误。此前本函数因形状错误一直抛
+    ImaError，且被 upload_markdown 的 try/except 静默吞掉，查重实际
+    从未生效（同类名堆积 27 组的成因之一）。现返回归一化的
+    {"repeat_names": [重复名...]}，并保留原始响应在 "raw"。
+    """
+    body: dict[str, Any] = {
+        "knowledge_base_id": kb_id,
+        "params": [{"name": n} for n in names[:2000]],
+    }
     if folder_id:
         body["folder_id"] = folder_id
-    return call(f"{WIKI}/check_repeated_names", body)
+    data = call(f"{WIKI}/check_repeated_names", body)
+    repeated = [
+        str(r.get("name"))
+        for r in (data.get("results") or [])
+        if r.get("is_repeated")
+    ]
+    return {"repeat_names": repeated, "raw": data}
 
 
 # ---------------------------------------------------------------- 文件夹

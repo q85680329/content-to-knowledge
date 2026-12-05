@@ -549,6 +549,14 @@ def save_transcript(
     下次同步会把「自己加的转录」误判成上游内容变更，触发整批漂移。
     所以正文存这里，笔记里最多由渲染层按需回填。
     """
+    # Q60（2026-12-05）：重转录覆盖正文后，旧纠错产物不再对应新正文——
+    # 若只重置 halluc_* 而留着 polish_status='ok'，suspect 条目重跑后会
+    # 带着旧纠错状态静默免检回主卷，而摘要读的是上一版正文。先取旧正文
+    # 比对，变了才重置纠错三件（调用方重跑同一条不丢已有纠错）。
+    old = conn.execute(
+        "select text from transcripts where uid=?", (uid,)
+    ).fetchone()
+    text_changed = old is None or (old["text"] or "") != text
     conn.execute(
         """
         insert into transcripts (uid, platform, native_id, text, chars, duration,
@@ -565,6 +573,12 @@ def save_transcript(
         (uid, platform, native_id, text, len(text), duration, model, status, error, utc_now(),
          halluc_status, halluc_note, ts_segments),
     )
+    if text_changed and old is not None:
+        conn.execute(
+            "update transcripts set polished='', polish_status='not_requested', "
+            "polish_attempts=0 where uid=?",
+            (uid,),
+        )
     conn.execute(
         "update items set transcript_status=?, transcript_len=? where uid=?",
         (status, len(text), uid),

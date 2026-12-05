@@ -27,6 +27,9 @@ markdownify==1.2.4
 beautifulsoup4==4.15.0
 python-docx==1.2.0
 
+# --- 质检（Q62 忠实度同音归一；缺席时 near_match 降级为非拼音规则）---
+pypinyin==0.55.0
+
 # --- 视频下载 ---
 yt-dlp==2026.11.23
 

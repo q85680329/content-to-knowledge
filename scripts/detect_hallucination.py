@@ -27,18 +27,21 @@ DB = ROOT / "config" / "state" / "catalog.sqlite3"
 OUT_DIR = ROOT / "ima-export"
 
 
-def rescan(conn: sqlite3.Connection) -> int:
-    # 未检的补扫 + clean 的重审（黑名单扩充后老 clean 可能变 suspect）
-    rows = conn.execute(
-        """
+def rescan(conn: sqlite3.Connection, limit: int = 0) -> int:
+    # 未检的补扫 + clean 的重审（黑名单扩充后老 clean 可能变 suspect）。
+    # detect_text/numeric_drift 都是纯规则，无 LLM 调用，重审成本低；
+    # limit 只在守护常态接入（Q61）时用于收窄单轮工作量。
+    sql = """
         select uid, native_id, text, halluc_status from transcripts
         where status = 'ok' and chars > 0
           and halluc_status in ('', 'clean')
-        """
-    ).fetchall()
+    """
+    if limit > 0:
+        sql += f" limit {int(limit)}"
+    rows = conn.execute(sql).fetchall()
     clean = suspect = 0
-    # Q81（2026-12-05）：循环里每条都调 LLM，原先整批一个事务到最后才
-    # commit，写锁窗横跨几十次模型调用。改每 10 条一 commit，锁窗收窄。
+    # Q81（2026-12-05）：每 10 条一 commit 缩短写锁窗口（本脚本为纯规则
+    # 判定无 LLM 调用，事务窗本来就短，此处是与其他审查脚本保持同一节奏）。
     for i, row in enumerate(rows, 1):
         result = detect_text(row["text"] or "")
         conn.execute(
@@ -141,6 +144,8 @@ def write_review_list(conn: sqlite3.Connection) -> Path | None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="补扫幻觉检测 + 出人工确认清单")
     parser.add_argument("--report-only", action="store_true", help="不补扫，只出清单")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="单轮补扫条数上限，0 为不限（守护常态接入用 200，Q61）")
     args = parser.parse_args()
 
     conn = sqlite3.connect(DB, timeout=30)
@@ -148,7 +153,7 @@ def main() -> int:
     store.migrate(conn)
 
     if not args.report_only:
-        rescan(conn)
+        rescan(conn, limit=args.limit)
 
     counts = store.halluc_stats(conn)
     print(f"现状：clean {counts['clean']} / suspect {counts['suspect']} / 未检 {counts['unchecked']}")

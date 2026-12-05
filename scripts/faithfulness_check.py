@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from core.llm_json import parse_llm_json  # noqa: E402
+from core.near_match import adjudicate as _rule_adjudicate  # noqa: E402  (Q62 同音/近音归一)
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -128,6 +129,27 @@ SOURCE_LIMIT = 12000   # 校验原文取多少字（不是 4000：摘要覆盖�
                        # 上限受 num_ctx 16384 约束，中文约 1 字 1 token
 
 
+def adjudicate_note(source: str, problems: str) -> tuple[str, str]:
+    """Q62（2026-12-05）：LLM 判 suspect 后的规则复核层。
+
+    误判机制：摘要模型纠正了 ASR 同音/拼写错误（Claude←Cloud、
+    声卡←生卡），LLM 拿纠正后的摘要对照含错原文，把「原文没有这个词」
+    当成编造。规则层对每个编造点做同音/近音归一（core/near_match.py，
+    保守口径：点的全部候选词都可归一才放行，宁漏放不错放）。
+
+    返回 (faith_status, note)；规则层异常时保留原判不动。
+    """
+    if not problems:
+        return "suspect", problems or "摘要含原文无依据的信息点"
+    try:
+        all_pass, basis = _rule_adjudicate(source, problems)
+    except Exception:  # noqa: BLE001 — 规则层坏了不能误放行
+        return "suspect", problems
+    if all_pass:
+        return "ok", f"{basis}｜Q62规则复核"
+    return "suspect", problems
+
+
 def check_one(source: str, summary: str) -> tuple[str, str]:
     """返回 (faith_status, note)。LLM 异常时默认 ok（宁可漏杀）。"""
     payload = {
@@ -161,18 +183,79 @@ def check_one(source: str, summary: str) -> tuple[str, str]:
     problems = str(result.get("problems") or "")[:2000]
     if result.get("faithful") is True:
         return "ok", problems
-    return "suspect", problems or "摘要含原文无依据的信息点"
+    return adjudicate_note(source, problems or "摘要含原文无依据的信息点")
+
+
+def rejudge_rules(conn: sqlite3.Connection, *, apply: bool, limit: int) -> int:
+    """Q62：对存量 suspect 用同音/近音规则重判。零 LLM 开销——依据是
+    faith_note 里留存的编造点描述 + 当前校验原文（polished 优先）。
+    dry-run 只统计；--apply 才写库。改判的 note 追加规则放行依据留痕。"""
+    sql = """
+        select s.uid, s.faith_note,
+               coalesce(nullif(trim(t.polished), ''), t.text) as source
+        from summaries s
+        join transcripts t on t.uid = s.uid and t.status = 'ok' and t.chars > 0
+        join items i on i.uid = s.uid
+        where s.status = 'ok' and s.faith_status = 'suspect'
+          and coalesce(i.keep_status, '') != 'drop'
+    """
+    params: tuple = ()
+    if limit > 0:
+        sql += " limit ?"
+        params = (limit,)
+    rows = conn.execute(sql, params).fetchall()
+    print(f"存量 suspect {len(rows)} 条，开始规则重判"
+          + ("（dry-run）" if not apply else ""), flush=True)
+
+    resolved = kept = 0
+    for index, row in enumerate(rows, 1):
+        all_pass, basis = _rule_adjudicate(row["source"] or "", row["faith_note"] or "")
+        if all_pass:
+            resolved += 1
+            if apply:
+                conn.execute(
+                    "update summaries set faith_status='ok', faith_note=? where uid=?",
+                    (f"{basis}｜Q62规则重判 {index}", row["uid"]),
+                )
+        else:
+            kept += 1
+        if index % 200 == 0:
+            print(f"  …已复核 {index}/{len(rows)}（放行 {resolved}）", flush=True)
+    if apply:
+        conn.commit()
+    total_suspect = int(conn.execute(
+        "select count(*) from summaries where status='ok' and faith_status='suspect'"
+    ).fetchone()[0])
+    total_ok = int(conn.execute(
+        "select count(*) from summaries where status='ok' and faith_status='ok'"
+    ).fetchone()[0])
+    print(f"\n重判{'完成' if apply else '（dry-run，未写库）'}：放行 {resolved}，"
+          f"保留 suspect {kept}", flush=True)
+    if total_ok + total_suspect:
+        print(f"全库口径：ok {total_ok} / suspect {total_suspect} "
+              f"= suspect 占比 {total_suspect / (total_ok + total_suspect):.1%}", flush=True)
+    return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="摘要忠实度抽检")
     parser.add_argument("--rate", type=float, default=0.1, help="抽样比例（默认 0.1）")
-    parser.add_argument("--limit", type=int, default=20, help="单次上限")
+    parser.add_argument("--limit", type=int, default=20,
+                        help="抽样模式单次上限；--rejudge-rules 模式下 0=全量（默认 20 是抽样口径）")
+    parser.add_argument("--rejudge-rules", action="store_true",
+                        help="Q62：对存量 suspect 做同音/近音规则重判（零 LLM，建议配 --limit 0 全量）")
+    parser.add_argument("--apply", action="store_true",
+                        help="与 --rejudge-rules 连用：真正写库（默认 dry-run）")
     args = parser.parse_args()
 
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
     ensure_columns(conn)
+
+    if args.rejudge_rules:
+        rc = rejudge_rules(conn, apply=args.apply, limit=args.limit)
+        conn.close()
+        return rc
 
     total = pending_count(conn)
     if not total:
