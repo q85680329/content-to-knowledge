@@ -163,7 +163,7 @@ def build_daily(conn: sqlite3.Connection) -> str:
         f"> 统计区间：{since[:16]} 之后　生成于 {now:%Y-%m-%d %H:%M}",
         f"> 基线：{base_day} 首次批量导入 {base_n} 条（不计入「新增」）",
         "",
-        f"## 一、昨天新增 **{len(rows)}** 条",
+        f"## 一、昨天新增 {len(rows)} 条",
         "",
     ]
     if not rows:
@@ -188,7 +188,7 @@ def build_daily(conn: sqlite3.Connection) -> str:
     else:
         lines.append("（无）")
 
-    lines += ["", "---", "",
+    lines += ["",
               "本简报只报增量（新收藏），不重复知识库里已有的内容。", ""]
     return "\n".join(lines)
 
@@ -209,7 +209,7 @@ def build_weekly(conn: sqlite3.Connection) -> str:
         f"> 统计区间：{since[:16]} 之后　生成于 {now:%Y-%m-%d %H:%M}",
         f"> 基线：{base_day} 首次批量导入 {base_n} 条（不计入「新增」）",
         "",
-        f"## 一、本周新增 **{len(rows)}** 条",
+        f"## 一、本周新增 {len(rows)} 条",
         "",
     ]
     if not rows:
@@ -246,7 +246,7 @@ def build_weekly(conn: sqlite3.Connection) -> str:
         arrow = "↑" if delta > 0 else ("↓" if delta < 0 else "→")
         lines.append(f"· {name}　{arrow} {abs(delta) if delta else 0}")
 
-    lines += ["", "---", "",
+    lines += ["",
               "本简报只报增量（新收藏），不重复知识库里已有的内容。", ""]
     return "\n".join(lines)
 
@@ -289,7 +289,7 @@ def build_full(conn: sqlite3.Connection) -> str:
     ]
     for r in topics:
         lines.append(f"| {r['name']} | {r['entry_count']} |")
-    lines += ["", "---", "", "完整索引见各分类卷的「全卷索引」。", ""]
+    lines += ["", "完整索引见各分类卷的「全卷索引」。", ""]
     return "\n".join(lines)
 
 

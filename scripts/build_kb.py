@@ -122,6 +122,9 @@ SLOT_OTHER = 20            # 装「条数不够单独建夹」的小领域，也
 SLOT_REVIEW = 29           # 待复核隔离卷：幻觉/摘要抽检不合格的条目，不混入主卷
 SLOT_OVERVIEW = 10         # 综述与清单：自生长产出的主题综述卷（Q109）
 SLOT_TOOLS = 8             # 工具清单：跨条目聚合的「收藏里提到过的工具」（用户要求）
+# Q110 批次 F：简报文件（由 scripts/build_briefing.py 生成）。
+# 它们不在 folders 体系里（不是条目集合），但要与卷一起投递、一起免于过期清理。
+BRIEFING_FILES = ("01-每日简报.md", "02-每周简报.md", "03-知识库画像.md")
 SLOT_UNSORTED = 21         # 待归类：领域判不出但内容是干货的条目（用户要求「放一边」）
 
 # 二级分类名（ima 里是「抖音」平台夹下的子夹）。带序号由 Folder.folder_name 拼。
@@ -1483,6 +1486,45 @@ def _report_deliver_failure(conn, title: str, error: str) -> None:
         print(f"⚠ 投递失败：{title} —— {error}")
 
 
+def _upload_briefings(kb_id: str, ima, remote: dict[str, str] | None,
+                       conn) -> dict:
+    """Q110：把简报投到「90 简报」夹。
+
+    简报不进 folders 体系（它不是条目集合，是聚合视图），所以
+    sync_volumes 不会碰它——要单独投。
+    """
+    existing = [name for name in BRIEFING_FILES if (OUT_DIR / name).exists()]
+    if not existing:
+        return {"ok": 0, "failed": 0}
+    try:
+        folders = remote if remote is not None else ima.list_folders(kb_id)
+    except ima.ImaError:
+        return {"ok": 0, "failed": len(existing)}
+    target = "90 简报"
+    try:
+        folder_id = folders.get(target) or ima.ensure_folder(kb_id, target, folders)
+    except ima.ImaError as exc:
+        print(f"  ! 简报夹建不了：{exc}")
+        return {"ok": 0, "failed": len(existing)}
+    ok = failed = 0
+    for name in existing:
+        path = OUT_DIR / name
+        try:
+            mid = ima.upload_markdown(
+                kb_id, path, folder_id=folder_id, title=path.stem, dedupe=False)
+            if mid:
+                ok += 1
+                print(f"  ✓ 简报 {name}")
+            else:
+                failed += 1
+                print(f"  ✗ 简报 {name}：未返回 media_id")
+        except ima.ImaError as exc:
+            failed += 1
+            print(f"  ✗ 简报 {name}：{exc}")
+            _report_deliver_failure(conn, path.stem, str(exc))
+    return {"ok": ok, "failed": failed}
+
+
 def sync_volumes(
     folders: list[Folder],
     kb_id: str,
@@ -1882,6 +1924,17 @@ def main() -> int:
             fresh.add(tools_path.name)
             written += 1
 
+        # 简报（Q110 批次 F）：每日/每周/画像。
+        # 必须加进 fresh —— 否则**过期卷清理会把它删掉**
+        # （清理的判据是「不在 fresh 集合里的 .md 一律删」，
+        #  简报不在 folders 体系里，会被当成过期卷清掉）。
+        if not args.only:
+            for name in BRIEFING_FILES:
+                bp = OUT_DIR / name
+                if bp.exists():
+                    fresh.add(bp.name)
+                    written += 1
+
         print(f"已写出 {written} 个卷文件到 {OUT_DIR}")
 
         # 过期卷清理：卷数变少时（上一版 16 卷、本版 15 卷），旧卷文件会留在
@@ -1914,6 +1967,9 @@ def main() -> int:
         result = sync_volumes(
             folders, kb_id, ima, remote, conn, only=args.only, force=args.force
         )
+        # Q110 批次 F：简报单独投到「90 简报」夹。
+        # 简报不是条目集合（不进 folders 体系），所以 sync_volumes 不会碰它。
+        brief_result = _upload_briefings(kb_id, ima, remote, conn)
     finally:
         conn.close()
 
@@ -1924,6 +1980,8 @@ def main() -> int:
         f"内容未变 {len(result['unchanged'])} 个　"
         f"失败 {len(result['failed'])} 个"
     )
+    if brief_result:
+        print(f"简报：上传 {brief_result['ok']}，失败 {brief_result['failed']}")
     for name in result["created"]:
         print(f"  + 新建夹 {name}")
     if result["failed"]:
