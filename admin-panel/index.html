@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>抖音知识库管家</title>
+<style>
+  :root {
+    --bg: #0F172A;
+    --card: rgba(27, 35, 54, 0.82);
+    --fg: #F8FAFC;
+    --muted: #94A3B8;
+    --border: rgba(255, 255, 255, 0.12);
+    --ok: #22C55E;
+    --ok-bg: rgba(34, 197, 94, 0.14);
+    --fail: #EF4444;
+    --fail-bg: rgba(239, 68, 68, 0.14);
+    --warn: #F59E0B;
+    --warn-bg: rgba(245, 158, 11, 0.14);
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background:
+      radial-gradient(1100px 500px at 80% -10%, rgba(34, 197, 94, 0.10), transparent 60%),
+      radial-gradient(900px 420px at -10% 30%, rgba(59, 130, 246, 0.10), transparent 55%),
+      var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+    font-size: 16px;
+    line-height: 1.6;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 640px; margin: 0 auto; padding: 20px 16px calc(28px + env(safe-area-inset-bottom)); }
+  header { display: flex; align-items: baseline; justify-content: space-between; padding: 8px 2px 18px; }
+  h1 { font-size: 22px; font-weight: 700; letter-spacing: 0.5px; }
+  .refresh-info { font-size: 12px; color: var(--muted); }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 16px;
+    margin-bottom: 14px;
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+  }
+  .section-title {
+    font-size: 13px; color: var(--muted); letter-spacing: 2px;
+    margin: 22px 2px 10px; font-weight: 600;
+  }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 12px; font-weight: 600; padding: 3px 10px;
+    border-radius: 999px; white-space: nowrap;
+  }
+  .badge-ok { color: var(--ok); background: var(--ok-bg); }
+  .badge-fail { color: var(--fail); background: var(--fail-bg); }
+  .badge-truncated, .badge-warn { color: var(--warn); background: var(--warn-bg); }
+  .badge svg { width: 12px; height: 12px; }
+  .status-hero { display: flex; flex-direction: column; gap: 8px; }
+  .status-hero .row1 { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .status-hero .time { font-size: 12px; color: var(--muted); }
+  .status-hero .msg { font-size: 15px; line-height: 1.55; }
+  .counts { display: flex; gap: 10px; margin-top: 4px; }
+  .count-chip {
+    flex: 1; background: rgba(255,255,255,0.05); border-radius: 12px;
+    padding: 10px 12px; text-align: center;
+  }
+  .count-chip .num { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .count-chip .label { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .count-chip.ok .num { color: var(--ok); }
+  .count-chip.skip .num { color: var(--muted); }
+  .event-time { font-size: 12px; color: var(--muted); }
+  .event-msg { font-size: 14px; margin-top: 6px; line-height: 1.55; }
+  .head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .new-titles { margin-top: 10px; border-top: 1px dashed var(--border); padding-top: 10px; }
+  .new-titles .cap { font-size: 12px; color: var(--ok); font-weight: 600; margin-bottom: 6px; }
+  .new-titles li {
+    list-style: none; font-size: 13px; color: #CBD5E1; line-height: 1.5;
+    padding: 4px 0 4px 14px; position: relative;
+  }
+  .new-titles li::before {
+    content: ""; position: absolute; left: 2px; top: 12px;
+    width: 5px; height: 5px; border-radius: 50%; background: var(--ok);
+  }
+  details.tech { margin-top: 10px; }
+  details.tech summary {
+    font-size: 12px; color: var(--muted); cursor: pointer; user-select: none;
+    min-height: 28px; display: flex; align-items: center;
+  }
+  details.tech pre {
+    margin-top: 6px; font-size: 11px; color: var(--muted);
+    background: rgba(0,0,0,0.28); border-radius: 8px; padding: 8px 10px;
+    white-space: pre-wrap; word-break: break-all;
+    font-family: "Fira Code", Consolas, monospace;
+  }
+  .state {
+    text-align: center; color: var(--muted); font-size: 14px; padding: 28px 0;
+  }
+  .state.error { color: var(--fail); }
+  .spinner {
+    width: 22px; height: 22px; margin: 0 auto 10px; border-radius: 50%;
+    border: 2px solid var(--border); border-top-color: var(--ok);
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  footer { text-align: center; font-size: 11px; color: var(--muted); margin-top: 26px; }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+  /* 复核页 */
+  .tabs { display: flex; gap: 8px; margin: 4px 2px 18px; }
+  .tab {
+    flex: 1; text-align: center; padding: 9px 4px; border-radius: 10px;
+    font-size: 13px; font-weight: 600; cursor: pointer; user-select: none;
+    background: rgba(255,255,255,0.05); border: 1px solid var(--border); color: var(--muted);
+  }
+  .tab.active { background: var(--ok-bg); border-color: rgba(34,197,94,0.4); color: var(--ok); }
+  .review-card .rv-title { font-size: 15px; font-weight: 600; line-height: 1.5; margin-bottom: 8px; }
+  .review-card .rv-reason {
+    font-size: 13px; color: var(--warn); background: var(--warn-bg);
+    border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; line-height: 1.5;
+  }
+  .review-card .rv-label { font-size: 11px; color: var(--muted); letter-spacing: 1px; margin: 8px 0 3px; }
+  .review-card .rv-text { font-size: 13px; color: #CBD5E1; line-height: 1.55; }
+  .review-card details { margin-top: 8px; }
+  .review-card details summary { font-size: 12px; color: var(--muted); cursor: pointer; min-height: 26px; }
+  .rv-actions { display: flex; gap: 10px; margin-top: 14px; }
+  .rv-btn {
+    flex: 1; padding: 11px 4px; border: none; border-radius: 10px; font-size: 14px;
+    font-weight: 600; cursor: pointer; min-height: 44px; color: #fff;
+  }
+  .rv-btn:disabled { opacity: 0.5; cursor: default; }
+  .rv-keep { background: #16A34A; }
+  .rv-drop { background: #DC2626; }
+  .rv-done { font-size: 12px; color: var(--muted); margin-top: 10px; }
+  .rv-empty { text-align: center; color: var(--muted); font-size: 14px; padding: 24px 0; }
+  .rv-detail { font-size: 11px; color: var(--muted); background: rgba(0,0,0,0.25);
+    border-radius: 8px; padding: 8px; white-space: pre-wrap; word-break: break-word;
+    max-height: 260px; overflow: auto; line-height: 1.6; }
+  /* 纠错后文本用浅色底，和原文区分开，方便左右对照看数字 */
+  .rv-detail-hl { color: #DCE7F5; background: rgba(59,130,246,0.10); }
+  .rv-cmp { display: grid; grid-template-columns: 1fr; gap: 10px; }
+  @media (min-width: 560px) { .rv-cmp { grid-template-columns: 1fr 1fr; } }
+  .rv-cmp-col { min-width: 0; }
+  .rv-cmp-h { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+  .rv-fold { margin-top: 8px; }
+  .rv-fold > summary { font-size: 12px; color: var(--muted); cursor: pointer; min-height: 26px; }
+  .rv-more { margin-top: 6px; padding: 7px 12px; font-size: 12px; color: var(--fg);
+    background: rgba(255,255,255,0.08); border: 1px solid var(--border);
+    border-radius: 8px; cursor: pointer; min-height: 32px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>抖音知识库管家</h1>
+    <span class="refresh-info" id="refreshInfo">加载中…</span>
+  </header>
+
+  <div class="tabs">
+    <div class="tab active" id="tab-status" onclick="switchTab('status')">运行状态</div>
+    <div class="tab" id="tab-progress" onclick="switchTab('progress')">实时进度</div>
+    <div class="tab" id="tab-review" onclick="switchTab('review')">待复核 <span id="reviewCount"></span></div>
+  </div>
+
+  <div id="view-status">
+    <div id="hero" class="card status-hero">
+      <div class="state"><div class="spinner"></div>正在加载状态…</div>
+    </div>
+
+    <div class="section-title">同步记录</div>
+    <div id="syncList"><div class="state"><div class="spinner"></div></div></div>
+
+    <div class="section-title">告警历史</div>
+    <div id="alertList"><div class="state"><div class="spinner"></div></div></div>
+  </div>
+
+  <div id="view-progress" style="display:none">
+    <div id="pgHero" class="card">
+      <div class="state"><div class="spinner"></div>正在加载进度…</div>
+    </div>
+    <div class="section-title">各环节待办</div>
+    <div id="pgCounts" class="card"><div class="state">—</div></div>
+    <div class="section-title">最近一小时速率</div>
+    <div id="pgRates" class="card"><div class="state">—</div></div>
+    <div class="section-title">运行状态</div>
+    <div id="pgHealth" class="card"><div class="state">—</div></div>
+    <div class="section-title">正在执行 / 最新日志</div>
+    <div id="pgLog" class="card"><div class="state">—</div></div>
+  </div>
+
+  <div id="view-review" style="display:none">
+    <div class="section-title">待复核内容 <span id="rvPending" style="color:var(--warn)"></span></div>
+    <div id="reviewList"><div class="state"><div class="spinner"></div></div></div>
+    <div class="section-title">已处理</div>
+    <div id="reviewDone"></div>
+  </div>
+
+  <footer>数据来自本机流水线实时上报 · 每 60 秒自动刷新</footer>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-cloud-sdk@dev/lib/index.global.js"></script>
+<script>
+  const PUBLIC_CONFIG = {
+    endpoint: "https://douyin-kb-admin.app.workbuddy.host",
+    oauthRelayBaseUrl: "https://www.workbuddy.cn/v2/as/genie-baas/oauth",
+    publishableKey: "wbpk_XwqGmW7zA25MSYh9jmIuEK_zimQFJ7oE5vhMn7l2Pnu0M7hPoAHILVs",
+  };
+  const cloud = WorkBuddyCloud.createWorkBuddyCloud(PUBLIC_CONFIG);
+
+  const ICONS = {
+    ok: '<svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.7-9.3a1 1 0 00-1.4-1.4L9 10.6 7.7 9.3a1 1 0 00-1.4 1.4l2 2a1 1 0 001.4 0l4-4z" clip-rule="evenodd"/></svg>',
+    fail: '<svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.7 7.3a1 1 0 00-1.4 1.4L8.6 10l-1.3 1.3a1 1 0 101.4 1.4L10 11.4l1.3 1.3a1 1 0 001.4-1.4L11.4 10l1.3-1.3a1 1 0 00-1.4-1.4L10 8.6 8.7 7.3z" clip-rule="evenodd"/></svg>',
+    warn: '<svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M8.3 2.6a1.9 1.9 0 013.4 0l6.4 11.6a1.9 1.9 0 01-1.7 2.8H3.6a1.9 1.9 0 01-1.7-2.8L8.3 2.6zM10 6a1 1 0 011 1v3a1 1 0 11-2 0V7a1 1 0 011-1zm0 8.5a1.1 1.1 0 100-2.2 1.1 1.1 0 000 2.2z" clip-rule="evenodd"/></svg>',
+  };
+  const BADGE_TEXT = { ok: "成功", failed: "失败", truncated: "部分截断", warn: "告警" };
+
+  function fmtTime(iso) {
+    try {
+      const d = new Date(iso);
+      return `${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+    } catch (e) { return iso || ""; }
+  }
+
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function badge(status) {
+    const key = ICONS[status] ? status : "warn";
+    return `<span class="badge badge-${key}">${ICONS[key]}${BADGE_TEXT[status] || status || "未知"}</span>`;
+  }
+
+  function renderError(container, msg) {
+    container.innerHTML = `<div class="state error">${esc(msg)}</div>`;
+  }
+
+  function parseMeta(row) {
+    try { return JSON.parse(row.meta || "{}") || {}; } catch (e) { return {}; }
+  }
+
+  function syncCard(row, isHero) {
+    const meta = parseMeta(row);
+    const titles = Array.isArray(meta.new_titles) ? meta.new_titles : [];
+    const tech = (row.tech || "").trim();
+    const counts = isHero ? `
+      <div class="counts">
+        <div class="count-chip ok"><div class="num">${Number(row.promoted_count) || 0}</div><div class="label">今日新增接入</div></div>
+        <div class="count-chip skip"><div class="num">${Number(row.skipped_count) || 0}</div><div class="label">跳过（已整理过）</div></div>
+      </div>` : "";
+    const titleBlock = titles.length ? `
+      <div class="new-titles">
+        <div class="cap">本次新增 ${titles.length} 条</div>
+        <ul>${titles.map(t => `<li>${esc(t)}</li>`).join("")}</ul>
+      </div>` : "";
+    const techBlock = tech ? `
+      <details class="tech"><summary>技术细节</summary><pre>${esc(tech)}</pre></details>` : "";
+    return `<div class="card">
+      <div class="head-row">${badge(row.status)}<span class="event-time">${esc(fmtTime(row.created_at))}</span></div>
+      <div class="event-msg">${esc(row.message)}</div>
+      ${counts}${titleBlock}${techBlock}
+    </div>`;
+  }
+
+  function alertCard(row) {
+    const tech = (row.tech || "").trim();
+    const techBlock = tech ? `
+      <details class="tech"><summary>技术细节</summary><pre>${esc(tech)}</pre></details>` : "";
+    return `<div class="card">
+      <div class="head-row">${badge(row.status)}<span class="event-time">${esc(fmtTime(row.created_at))}</span></div>
+      <div class="event-msg">${esc(row.message)}</div>
+      ${techBlock}
+    </div>`;
+  }
+
+  async function load() {
+    const hero = document.getElementById("hero");
+    const syncList = document.getElementById("syncList");
+    const alertList = document.getElementById("alertList");
+    let rows;
+    try {
+      const { data, error } = await cloud.database
+        .from("events")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(80);
+      if (error) throw error;
+      rows = data || [];
+    } catch (e) {
+      renderError(hero, "加载失败，网络或服务暂时不可用，稍后自动重试。");
+      renderError(syncList, "");
+      renderError(alertList, "");
+      return;
+    }
+
+    const syncs = rows.filter(r => r.kind === "sync");
+    const alerts = rows.filter(r => r.kind === "alert");
+    // kind='progress' 的快照不进同步记录列表——它们是实时进度数据，
+    // 由「实时进度」页签单独展示，混进来会把「运行状态」页刷满噪声。
+
+    if (syncs.length) {
+      hero.innerHTML = syncCard(syncs[0], true);
+      syncList.innerHTML = syncs.slice(1, 15).map(r => syncCard(r, false)).join("")
+        || `<div class="state">暂无更多历史记录</div>`;
+    } else {
+      hero.innerHTML = `<div class="state">还没有同步记录，等定时任务跑完第一轮就会出现在这里。</div>`;
+      syncList.innerHTML = `<div class="state">—</div>`;
+    }
+
+    alertList.innerHTML = alerts.length
+      ? alerts.slice(0, 15).map(alertCard).join("")
+      : `<div class="state">一切正常，没有告警 🎉</div>`.replace(" 🎉", "");
+
+    document.getElementById("refreshInfo").textContent =
+      `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+  }
+
+  // ===== 实时进度页 =====
+  // 数据来自本机 publish_progress.py 定时 POST 到云端 events 表的快照
+  // （kind='progress'）。取最新一条即可，15 秒轮询一次。
+  let progressTimer = null;
+  let currentTab = "status";
+
+  function switchTab(tab) {
+    currentTab = tab;
+    document.getElementById("view-status").style.display = tab === "status" ? "" : "none";
+    document.getElementById("view-progress").style.display = tab === "progress" ? "" : "none";
+    document.getElementById("view-review").style.display = tab === "review" ? "" : "none";
+    document.getElementById("tab-status").classList.toggle("active", tab === "status");
+    document.getElementById("tab-progress").classList.toggle("active", tab === "progress");
+    document.getElementById("tab-review").classList.toggle("active", tab === "review");
+    if (tab === "review") loadReview();
+    if (tab === "progress") loadProgress();
+  }
+
+  function pgMetric(label, value, tone) {
+    const color = tone === "ok" ? "var(--ok)" : tone === "warn" ? "var(--warn)" : "var(--muted)";
+    return `<div class="count-chip"><div class="num" style="color:${color}">${esc(value)}</div><div class="label">${esc(label)}</div></div>`;
+  }
+
+  function renderProgress(snap) {
+    const c = snap.counts || {};
+    const h = snap.health || {};
+    const r = snap.rates || {};
+
+    document.getElementById("pgHero").innerHTML = `
+      <div class="head-row">
+        <span class="badge ${h["守护在跑"] ? "badge-ok" : "badge-fail"}">${h["守护在跑"] ? "运行中" : "已停止"}</span>
+        <span class="event-time">${esc(snap.at || "")}</span>
+      </div>
+      <div class="event-msg">${esc(snap.message || "")}</div>
+      <div class="counts">
+        ${pgMetric("已转录", c["已转录"] || 0, "ok")}
+        ${pgMetric("已摘要", c["已摘要"] || 0, "ok")}
+        ${pgMetric("待复核", c["待复核"] || 0, (c["待复核"] || 0) > 0 ? "warn" : "")}
+      </div>`;
+
+    const order = ["待转录", "待纠错", "待摘要", "待忠实度抽检", "待关键帧", "待价值审查"];
+    document.getElementById("pgCounts").innerHTML = `<div class="counts">` +
+      order.map(k => pgMetric(k, c[k] || 0, (c[k] || 0) > 0 ? "warn" : "")).join("") +
+      `</div>` +
+      `<div class="event-time" style="margin-top:10px">价值过滤已剔除 ${esc(c["价值过滤剔除"] || 0)} 条（购物/娱乐/低价值，不进知识库）</div>`;
+
+    document.getElementById("pgRates").innerHTML = `<div class="counts">` +
+      Object.entries(r).map(([k, v]) => pgMetric(k, v, v > 0 ? "ok" : "")).join("") +
+      `</div>`;
+
+    document.getElementById("pgHealth").innerHTML = `<div class="counts">` +
+      pgMetric("磁盘剩余 GB", h["磁盘剩余GB"] ?? "—", (h["磁盘剩余GB"] ?? 99) < 20 ? "warn" : "ok") +
+      pgMetric("ollama", h["ollama可达"] ? "可达" : "不可达", h["ollama可达"] ? "ok" : "fail") +
+      pgMetric("守护进程", h["守护在跑"] ? "在跑" : "已停", h["守护在跑"] ? "ok" : "fail") +
+      `</div>`;
+
+    const active = (snap.latest && snap.latest["进行中"]) || [];
+    const logLines = (snap.latest && snap.latest["流水线日志"]) || [];
+    let html = "";
+    if (active.length) {
+      html += active.map(a => `
+        <div class="event-msg"><b>${esc(a.script)}</b> 正在执行（${esc(a["秒前更新"])} 秒前更新）</div>
+        <details class="tech"><summary>查看输出</summary><pre>${esc((a["尾部"] || []).join("\n"))}</pre></details>`).join("");
+    } else {
+      html += `<div class="state">当前没有正在执行的子任务</div>`;
+    }
+    if (logLines.length) {
+      html += `<details class="tech" open><summary>流水线日志（最后 ${logLines.length} 行）</summary><pre>${esc(logLines.join("\n"))}</pre></details>`;
+    }
+    document.getElementById("pgLog").innerHTML = html || `<div class="state">暂无日志</div>`;
+  }
+
+  async function loadProgress() {
+    try {
+      const { data, error } = await cloud.database
+        .from("events")
+        .select("*")
+        .eq("kind", "progress")
+        .order("created_at", { ascending: false })
+        .limit(1);
+      if (error) throw error;
+      const row = (data || [])[0];
+      if (!row) {
+        document.getElementById("pgHero").innerHTML =
+          `<div class="state">还没有进度快照。<br>本机跑 scripts/publish_progress.py --loop 60 即可。</div>`;
+        return;
+      }
+      let snap = {};
+      try { snap = JSON.parse(row.meta || "{}"); } catch (e) { snap = {}; }
+      renderProgress(snap);
+    } catch (e) {
+      document.getElementById("pgHero").innerHTML =
+        `<div class="state error">进度加载失败，稍后自动重试。</div>`;
+    }
+  }
+
+  // 疑点原因：后端存的是 JSON 数组字符串（如 ["摘要中…", "…"]），
+  // 直接展示会带方括号和引号，这里拆成可读的多行要点。
+  function formatReason(raw) {
+    if (!raw) return "质检标记存疑";
+    let text = String(raw).trim();
+    if (text.startsWith("[")) {
+      try {
+        const arr = JSON.parse(text);
+        if (Array.isArray(arr) && arr.length) {
+          return arr.map(x => String(x)).join("；");
+        }
+      } catch (e) { /* 不是 JSON 就按原样显示 */ }
+    }
+    return text;
+  }
+
+  function reviewCard(row) {
+    const done = row.decision !== "pending";
+    const src = row.source === "faith" ? "摘要抽检" : row.source === "halluc" ? "转录核查" : (row.source || "质检");
+    const raw = (row.raw_text || row.note || "").trim();
+    const polished = (row.polished_text || "").trim();
+    const hasDiff = raw && polished && raw !== polished;
+    const summary = (row.summary || "").trim();
+    return `<div class="card review-card" data-uid="${esc(row.uid)}">
+      <div class="rv-title">${esc(row.title || "（无标题）")}</div>
+      <div class="rv-reason">⚠ ${esc(formatReason(row.reason))}</div>
+      <div class="rv-label">摘要</div>
+      <details class="rv-fold" ${summary && summary.length > 160 ? "" : "open"}>
+        ${summary && summary.length > 160 ? `<summary>展开全文摘要（${summary.length} 字）</summary>` : ""}
+        <div class="rv-text">${esc(summary || "（无摘要）")}</div>
+      </details>
+      ${raw ? `<details class="rv-fold" ${hasDiff ? "" : "open"}>
+        <summary>${hasDiff ? "查看原文与纠错后对照" : "查看原文"}（${raw.length} 字）</summary>
+        <div class="rv-cmp">
+          <div class="rv-cmp-col">
+            <div class="rv-cmp-h">转录原文</div>
+            <div class="rv-detail" id="raw-${esc(row.uid)}">${esc(raw)}</div>
+          </div>
+          ${hasDiff ? `<div class="rv-cmp-col">
+            <div class="rv-cmp-h">纠错后（送进摘要的正文）</div>
+            <div class="rv-detail rv-detail-hl" id="pol-${esc(row.uid)}">${esc(polished)}</div>
+          </div>` : ""}
+        </div>
+        ${raw.length > 400 ? `<button class="rv-more" data-target="raw-${esc(row.uid)}" onclick="toggleMore(this)">展开全部文字</button>` : ""}
+      </details>` : ""}
+      <div class="rv-label">来源：${esc(src)}${row.url ? ` · <a href="${esc(row.url)}" target="_blank" style="color:var(--muted)">打开原视频</a>` : ""}</div>
+      ${done
+        ? `<div class="rv-done">已${row.decision === "keep" ? "通过（回主卷）" : row.decision === "auto_cleared" ? "自动判定为误报，无需处理" : "丢弃（不入库）"} · ${esc(fmtTime(row.decided_at))}</div>`
+        : `<div class="rv-actions">
+            <button class="rv-btn rv-keep" onclick="decide('${esc(row.uid)}','keep',this)">✓ 通过 · 回主卷</button>
+            <button class="rv-btn rv-drop" onclick="decide('${esc(row.uid)}','drop',this)">✗ 丢弃 · 不入库</button>
+          </div>`}
+    </div>`;
+  }
+
+  // 长文折叠：把 .rv-detail 的限高放开（限高 -> 不限高），按钮文案同步切换
+  function toggleMore(btn) {
+    const box = document.getElementById(btn.dataset.target);
+    if (!box) return;
+    const open = box.style.maxHeight === "none";
+    box.style.maxHeight = open ? "" : "none";
+    btn.textContent = open ? "展开全部文字" : "收起";
+  }
+
+  async function decide(uid, decision, btn) {
+    if (!confirm(decision === "keep" ? "确认通过？这条会回到正式知识库。" : "确认丢弃？这条不会进入知识库。")) return;
+    btn.disabled = true;
+    btn.textContent = "提交中…";
+    try {
+      const { data, error } = await cloud.database
+        .from("review_queue")
+        .update({ decision, decided_at: new Date().toISOString() })
+        .eq("uid", uid)
+        .select();
+      if (error) throw error;
+      if (!Array.isArray(data) || data.length === 0) throw new Error("没有更新成功，请刷新后重试");
+      loadReview();
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = decision === "keep" ? "✓ 通过 · 回主卷" : "✗ 丢弃 · 不入库";
+      alert("提交失败：" + (e && e.message ? e.message : "网络异常") + "，稍后重试");
+    }
+  }
+
+  async function loadReview() {
+    const list = document.getElementById("reviewList");
+    const doneBox = document.getElementById("reviewDone");
+    let rows;
+    try {
+      const { data, error } = await cloud.database
+        .from("review_queue")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(120);
+      if (error) throw error;
+      rows = data || [];
+    } catch (e) {
+      renderError(list, "复核列表加载失败，稍后自动重试。");
+      return;
+    }
+    const pending = rows.filter(r => r.decision === "pending");
+    const done = rows.filter(r => r.decision !== "pending");
+    document.getElementById("rvPending").textContent = `(${pending.length} 条待处理)`;
+    document.getElementById("reviewCount").textContent = pending.length ? `(${pending.length})` : "";
+    list.innerHTML = pending.length
+      ? pending.map(reviewCard).join("")
+      : `<div class="rv-empty">全部处理完了，做得好 👍</div>`;
+    doneBox.innerHTML = done.length
+      ? done.slice(0, 10).map(reviewCard).join("")
+      : `<div class="rv-empty">还没有处理记录</div>`;
+  }
+
+  load();
+  setInterval(load, 60000);
+  setInterval(() => { if (currentTab === "review") loadReview(); }, 60000);
+  // 进度页 15 秒刷新一次——本机快照每 60 秒上报一次，
+  // 刷新再快也拿不到新数据，15 秒足够跟得上。
+  setInterval(() => { if (currentTab === "progress") loadProgress(); }, 15000);
+</script>
+</body>
+</html>

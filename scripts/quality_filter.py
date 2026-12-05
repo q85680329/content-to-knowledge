@@ -1,0 +1,260 @@
+#!/usr/bin/env python
+"""知识价值审查：自动识别收藏里"无效/购物/娱乐"内容，标记保留或剔除。
+
+三层设计（沿用项目"宁可漏杀"原则——drop 只在高置信时）：
+1. 规则初筛（零成本）：复用 shopping_filter 的硬信号规则，纯推销直接 drop；
+2. LLM 终审（qwen3.5:9b）：标题/作者/标签判定类型（knowledge/shopping/
+   entertainment/low）+ 信息价值打分 0-10，JSON 输出；
+3. 人工兜底：所有 drop 带原因落库，进度报告可见；复活方式见下。
+
+状态机（2026-12-04 修订）：未转录条目被判 drop 时，transcript_status 同步
+落为终态 'filtered'——否则守护/supervisor/final_report 的 not_requested
+计数永久虚高：守护全清条件永远不满足、转录阶段反复空转、看护停滞误判
+"登录态失效"退出。判 keep 则保持 not_requested 等待转录。
+
+复活一条 drop 条目：把它的 keep_status 改回 'keep' 即可——本脚本下次
+运行会自动发现（pick 含 filtered+keep），直接重置回 not_requested 转
+录，不再复审（人工决定优先于 LLM）。
+
+写入 items.keep_status（''/keep/drop）、keep_score、keep_reason。
+全链路生效：transcribe_batch / build_kb 读取时都排除 drop。
+
+默认审"未转录"条目（省 GPU）+ 已转录但未审的存量（用转录正文做摘要，
+信号比标题强）；--recheck 用摘要复审已入库条目（只影响 kb/投递）。
+
+用法：python scripts/quality_filter.py [--limit 100] [--recheck] [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "douyin-favorites-to-knowledge" / "src"))
+
+from core.llm_json import parse_llm_json  # noqa: E402
+from douyin_favorites_knowledge.shopping_filter import classify_reason  # noqa: E402
+
+sys.stdout.reconfigure(encoding="utf-8")
+
+DB = ROOT / "config" / "state" / "catalog.sqlite3"
+HOST = "http://127.0.0.1:11434"
+
+DROP_TYPES = ("shopping", "entertainment")
+
+PROMPT = """判断这条抖音收藏是否值得进入个人知识库（用户是 AI/编程/音乐/数码爱好者，收藏用于学习参考）。
+
+标题：{title}
+作者：{author}
+标签：{tags}
+内容摘要：{summary}
+
+输出 JSON（不要围栏不要解释）：
+{{"type": "knowledge|shopping|entertainment|low", "score": 0-10, "reason": "一句话"}}
+type 含义：knowledge=教程/测评/技巧/工具/资讯（含菜谱攻略等实用生活知识）；
+shopping=纯推销带货引流；entertainment=搞笑剧情影视剪辑明星八卦；
+low=无信息量的生活随拍/纯风景/情绪宣泄。
+score=信息价值：能学到东西或日后有参考价值就 ≥5。"""
+
+
+def ensure_columns(conn: sqlite3.Connection) -> None:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(items)").fetchall()}
+    if "keep_status" not in cols:
+        conn.execute("ALTER TABLE items ADD COLUMN keep_status TEXT DEFAULT ''")
+    if "keep_score" not in cols:
+        conn.execute("ALTER TABLE items ADD COLUMN keep_score INTEGER DEFAULT -1")
+    if "keep_reason" not in cols:
+        conn.execute("ALTER TABLE items ADD COLUMN keep_reason TEXT DEFAULT ''")
+    conn.commit()
+
+
+def call_llm(row) -> dict | None:
+    payload = {
+        "model": "qwen3.5:9b",
+        "messages": [{
+            "role": "user",
+            "content": PROMPT.format(
+                title=(row["title"] or "")[:80],
+                author=(row["author"] or "")[:30],
+                tags=(row["tags"] or "")[:100] or "（无）",
+                summary=(row["summary"] or "")[:300] or "（未转录，仅凭标题判断）",
+            ),
+        }],
+        "stream": False,
+        "think": False,
+        "format": "json",
+        "options": {"temperature": 0.1, "num_predict": 120, "num_ctx": 2048},
+    }
+    request = urllib.request.Request(
+        f"{HOST}/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=120) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    return parse_llm_json((data.get("message") or {}).get("content", "") or "")
+
+
+def decide(row: sqlite3.Row, result: dict | None) -> tuple[str, int, str]:
+    """返回 (keep_status, score, reason)。宁可漏杀：边界一律 keep。"""
+    if not result:
+        return "keep", -1, "LLM 无有效输出，默认保留"
+    kind = str(result.get("type", "")).strip().lower()
+    try:
+        score = int(result.get("score", -1))
+    except (TypeError, ValueError):
+        score = -1
+    reason = str(result.get("reason", ""))[:120]
+    if kind in DROP_TYPES:
+        return "drop", score, f"{kind}: {reason}"
+    if kind == "low" and 0 <= score < 3:
+        return "drop", score, f"low(信息价值{score}): {reason}"
+    return "keep", score, f"{kind or 'unknown'}({score}): {reason}"
+
+
+def pick(conn: sqlite3.Connection, recheck: bool, limit: int, retry_errors: bool = False) -> list:
+    if retry_errors:
+        # 历史遗留：模型异常时曾落 keep（keep_reason 以「LLM异常」开头），
+        # 而默认 pick 只挑 keep_status 为空的条目，这些条目永远不会再被复审，
+        # 等于永久放行。本分支专门把它们捞回来重判。
+        sql = """
+            select uid, native_id, title, author, keep_status, keep_reason,
+                   transcript_status, '' as tags,
+                   case when transcript_status in ('ok', 'empty') then
+                       coalesce((select substr(tt.text, 1, 400) from transcripts tt
+                                 where tt.uid = items.uid and tt.status = 'ok'), '')
+                   else '' end as summary
+            from items
+            where keep_status = 'keep' and keep_reason like 'LLM异常%'
+            order by uid
+        """
+    elif recheck:
+        sql = """
+            select i.uid, i.native_id, i.title, i.author, i.keep_status,
+                   i.keep_reason, i.transcript_status,
+                   coalesce(s.tags, '') as tags,
+                   coalesce(s.summary, '') as summary
+            from items i
+            left join summaries s on s.uid = i.uid and s.status = 'ok'
+            where i.keep_status in ('', 'keep')
+            order by i.uid
+        """
+    else:
+        sql = """
+            select uid, native_id, title, author, keep_status, keep_reason,
+                   transcript_status,
+                   '' as tags,
+                   case when transcript_status in ('ok', 'empty') then
+                       coalesce((select substr(tt.text, 1, 400) from transcripts tt
+                                 where tt.uid = items.uid and tt.status = 'ok'), '')
+                   else '' end as summary
+            from items
+            where (transcript_status = 'not_requested'
+                   and (keep_status = '' or keep_status is null))
+               or (transcript_status = 'filtered' and keep_status = 'keep')
+               or (transcript_status in ('ok', 'empty')
+                   and (keep_status = '' or keep_status is null))
+            order by case when transcript_status = 'not_requested' then 0 else 1 end,
+                     uid
+        """
+    if limit:
+        sql += f" limit {int(limit)}"
+    return conn.execute(sql).fetchall()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="知识价值审查过滤")
+    parser.add_argument("--limit", type=int, default=0, help="本次最多审多少条（0=全部）")
+    parser.add_argument("--recheck", action="store_true", help="用摘要复审已入库条目")
+    parser.add_argument(
+        "--retry-errors",
+        action="store_true",
+        help="只补判历史上因模型异常被放行的条目（keep_reason 以「LLM异常」开头）",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="只打印判定，不写库")
+    args = parser.parse_args()
+
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.row_factory = sqlite3.Row
+    ensure_columns(conn)
+    rows = pick(conn, args.recheck, args.limit, args.retry_errors)
+    scope = "（补判历史异常放行）" if args.retry_errors else ("（复审已入库）" if args.recheck else "（未转录）")
+    print(f"待审查：{len(rows)} 条{scope}")
+
+    drop = keep = rule_drop = revived = failed = 0
+    for index, row in enumerate(rows, 1):
+        # 人工复活条目（filtered + keep）：不再复审，直接放行回转录队列。
+        # 但「LLM异常」留下的 keep 不是人工复活，必须重判，否则永久通行。
+        legacy_error = str(row["keep_reason"] or "").startswith("LLM异常")
+        if not args.recheck and row["keep_status"] == "keep" and not legacy_error:
+            if not args.dry_run:
+                conn.execute(
+                    "update items set transcript_status='not_requested' where uid=?",
+                    (row["uid"],),
+                )
+            revived += 1
+            print(f"  ↻ [{index}/{len(rows)}] {(row['title'] or '')[:30]} → 人工复活，重置回待转录")
+            continue
+        # 第 1 层：规则初筛（购物硬信号，零成本）
+        rule_reason = classify_reason(row["title"] or "", "", [])
+        if rule_reason:
+            status, score, reason = "drop", 0, f"规则:{rule_reason}"
+            rule_drop += 1
+        else:
+            # 第 2 层：LLM 终审
+            try:
+                status, score, reason = decide(row, call_llm(row))
+            except Exception as exc:  # noqa: BLE001
+                # 默认路径维持旧行为（写 keep），避免模型抖动时整条流水线空转；
+                # 补判路径绝不写 keep——否则又把「没判过」固化成「放行」，
+                # 原样保留旧状态，等下次再补。
+                if args.retry_errors:
+                    status, score, reason = None, -1, f"LLM异常(补判失败):{type(exc).__name__}"
+                else:
+                    status, score, reason = "keep", -1, f"LLM异常默认保留:{type(exc).__name__}"
+        if status is None:
+            failed += 1
+            print(f"  ? [{index}/{len(rows)}] {(row['title'] or '')[:30]} → 补判失败，保持原状")
+            continue
+        if status == "drop":
+            drop += 1
+        else:
+            keep += 1
+        if not args.dry_run:
+            # 未转录条目被判 drop 才落终态 filtered（已转录 ok/empty 条目状态
+            # 不动——它们转录已完结，drop 只影响 kb/投递链路，改终态反而毁账本）
+            if status == "drop" and not args.recheck \
+                    and row["transcript_status"] == "not_requested":
+                # 未转录条目被判 drop：同步落终态 filtered（见模块 docstring
+                # 状态机说明——不落终态会让各环节 not_requested 计数永久虚高）
+                conn.execute(
+                    "update items set keep_status=?, keep_score=?, keep_reason=?, "
+                    "transcript_status='filtered' where uid=?",
+                    (status, score, reason, row["uid"]),
+                )
+            else:
+                conn.execute(
+                    "update items set keep_status=?, keep_score=?, keep_reason=? where uid=?",
+                    (status, score, reason, row["uid"]),
+                )
+            if index % 50 == 0:
+                conn.commit()
+        mark = "✗" if status == "drop" else "✓"
+        print(f"  {mark} [{index}/{len(rows)}] {(row['title'] or '')[:30]} → {reason[:60]}")
+    if not args.dry_run:
+        conn.commit()
+    conn.close()
+    print(f"\n完成：keep {keep}，drop {drop}（其中规则直判 {rule_drop}）"
+          + (f"，复活 {revived}" if revived else "")
+          + (f"，补判失败 {failed}" if failed else "")
+          + ("，dry-run 未写库" if args.dry_run else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

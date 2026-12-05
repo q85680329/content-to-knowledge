@@ -1,0 +1,78 @@
+# 语音识别热词表：中文口播里的英文产品名最容易被听错，这里给 Whisper 一点先验。
+# 每行一个，可用 # 注释。改完下次转录自动生效，不需要改代码。
+ChatGPT
+GPT-4o
+Claude
+Gemini
+Gemma
+DeepSeek
+Grok
+Qwen
+LLaMA
+Mistral
+GLM
+Kimi
+豆包
+通义千问
+文心一言
+智谱
+Ollama
+LM Studio
+SiliconFlow
+Cursor
+Windsurf
+Copilot
+Claude Code
+Codex
+Antigravity
+Vibe Coding
+MCP
+RAG
+Embedding
+Obsidian
+Notion
+Figma
+Canva
+Midjourney
+Stable Diffusion
+ComfyUI
+Flux
+Sora
+Runway
+即梦
+可灵
+剪映
+Premiere
+DaVinci
+After Effects
+Blender
+Cubase
+Logic Pro
+FL Studio
+Studio One
+Ableton
+Kontakt
+Synthesizer V
+Waves
+FabFilter
+NVIDIA
+RTX
+群晖
+极空间
+Coze
+Dify
+n8n
+Zapier
+Telegram
+Lumi
+Obsidian Web Clipper
+Google Docs
+Google Sheets
+Notion AI
+Perplexity
+Suno
+Udio
+ElevenLabs
+HeyGen
+Kling
+Runway ML

@@ -1,0 +1,85 @@
+# ============================================================================
+#  抖音收藏 → 本地知识库
+#  这个 .gitignore 的第一职责是防止个人数据外泄，其次才是控制体积。
+# ============================================================================
+
+# ---- 登录态：绝对禁止提交（等于交出抖音账号）----
+profile/
+*.cookies
+Cookies
+Cookies-journal
+Login Data
+Login Data For Account
+*.storage_state.json
+.ima-state.json
+
+# ---- 个人数据库与账本 ----
+config/state/
+config/tmp/
+config/backup/
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
+# ---- 本机配置（含绝对路径 D:\douyin-knowledge）----
+config/config.json
+config/config.json.bak-*
+config/alert_channels.json
+config.example.json
+
+# ---- 个人内容快照（3356 条收藏的标题/作者/标签）----
+scripts/rows.json
+scripts/rows.json.bak*
+
+# ---- 内部工作台账（含个人知识库统计与决策讨论，不对外）----
+docs/plan-v3-*.md
+docs/*
+!docs/USER-GUIDE.md
+
+# ---- 一次性实验脚本（历史遗留，已无调用方）----
+_proto_fab*.py
+
+# ---- 含本机个人路径的实验脚本（WPS 导入，尚未落地）----
+scripts/build_wps_inventory.py
+scripts/ingest_wps.py
+
+# ---- 体积巨大的运行时数据 ----
+media/
+models/
+pilot30/
+backups/
+douyin-kb/
+output/
+ima-export/
+ima-import/
+local-index/
+review/
+douyin-notes/
+adapters/
+logs/
+tmp/
+
+# ---- 独立仓库：不嵌套提交 ----
+#     采集器需单独 clone，见 README
+douyin-favorites-to-knowledge/
+Douyin_TikTok_Download_API/
+
+# ---- Python ----
+.venv/
+**/.venv/
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/lib/
+
+# ---- 编辑器与工具 ----
+.workbuddy/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

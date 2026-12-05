@@ -1,0 +1,446 @@
+"""knowledge 命令行：统一编目、漂移处理、同步封装。
+
+用法：
+  python -m core.cli status
+  python -m core.cli rebuild
+  python -m core.cli drift list
+  python -m core.cli drift resolve --uid douyin:7575555294013558059 --action accept-new
+  python -m core.cli sync --max-items 300
+  python -m core.cli enrich plan --limit 200
+  python -m core.cli ima ingest --file ima-page1.json
+  python -m core.cli ima search --keyword 混音
+  python -m core.cli ima status
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from . import catalog, store
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = ROOT / "config" / "config.json"
+DB_PATH = ROOT / "config" / "state" / "catalog.sqlite3"
+BACKUP_DIR = ROOT / "config" / "backup"
+PYTHON = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
+SYNC_EXE = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "douyin-favorites-knowledge.exe"
+
+
+def _load_config() -> dict[str, Any]:
+    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def knowledge_dir() -> Path:
+    return Path(_load_config()["knowledge_dir"])
+
+
+def ledger_path() -> Path:
+    return Path(_load_config()["ledger_path"])
+
+
+def _print(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=1))
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    with store.connect(DB_PATH) as conn:
+        total = conn.execute("select count(*) from items").fetchone()[0]
+        platforms = {
+            row["platform"]: row["n"]
+            for row in conn.execute(
+                "select platform, count(*) as n from items group by platform order by n desc"
+            )
+        }
+        transcribed = conn.execute(
+            "select count(*) from items where transcript_len > 0"
+        ).fetchone()[0]
+        dead = len(store.open_deadletters(conn))
+        queue = conn.execute(
+            "select count(*) from enrich_queue where state='pending'"
+        ).fetchone()[0]
+        last_run = conn.execute(
+            "select * from runs order by id desc limit 1"
+        ).fetchone()
+
+    notes_on_disk = len(list(knowledge_dir().glob("*.md")))
+    payload = {
+        "status": "ok",
+        "notes_on_disk": notes_on_disk,
+        "catalog_items": total,
+        "catalog_in_sync": notes_on_disk == total,
+        "platforms": platforms,
+        "with_transcript": transcribed,
+        "transcript_ratio": round(transcribed / total, 4) if total else 0.0,
+        "deadletter_open": dead,
+        "enrich_pending": queue,
+        "last_run": dict(last_run) if last_run else None,
+    }
+    _print(payload)
+    return 0 if payload["catalog_in_sync"] else 1
+
+
+def cmd_rebuild(args: argparse.Namespace) -> int:
+    result = catalog.rebuild(DB_PATH, knowledge_dir())
+    _print({"status": "rebuilt", **result})
+    return 0
+
+
+def cmd_drift_list(args: argparse.Namespace) -> int:
+    with store.connect(DB_PATH) as conn:
+        rows = store.open_deadletters(conn)
+    _print({"status": "ok", "count": len(rows), "items": rows})
+    return 0
+
+
+def _ledger_key(native_id: str) -> str | None:
+    path = ledger_path()
+    if not path.exists():
+        return None
+    with sqlite3.connect(path) as conn:
+        row = conn.execute(
+            "select aweme_id from promotions where aweme_id like ?", (f"%:{native_id}",)
+        ).fetchone()
+    return row[0] if row else None
+
+
+def cmd_drift_resolve(args: argparse.Namespace) -> int:
+    uid = args.uid
+    _, _, native_id = uid.partition(":")
+    if not native_id:
+        _print({"status": "error", "error": "uid 需要形如 douyin:<native_id>"})
+        return 2
+
+    if args.action == "keep-old":
+        with store.connect(DB_PATH) as conn:
+            changed = store.resolve_deadletter(conn, uid, "keep-old")
+        _print({"status": "resolved", "uid": uid, "action": "keep-old", "updated": changed})
+        return 0
+
+    # accept-new：删账本行 + 备份并移除旧笔记，下次同步会按新内容重新入库
+    key = _ledger_key(native_id)
+    if key is None:
+        _print({"status": "error", "error": f"账本里找不到 {native_id}"})
+        return 2
+
+    note = knowledge_dir() / f"{key.split(':')[0]}-{native_id}.md"
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    if note.exists():
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        shutil.copy2(note, BACKUP_DIR / f"{note.stem}.{stamp}.md")
+
+    with sqlite3.connect(ledger_path()) as conn:
+        conn.execute("delete from promotions where aweme_id=?", (key,))
+        conn.commit()
+    if note.exists():
+        note.unlink()
+
+    with store.connect(DB_PATH) as conn:
+        store.resolve_deadletter(conn, uid, "accept-new")
+        conn.execute("delete from items where uid=?", (uid,))
+
+    _print(
+        {
+            "status": "resolved",
+            "uid": uid,
+            "action": "accept-new",
+            "ledger_row_removed": key,
+            "note_removed": note.name,
+            "backup_dir": str(BACKUP_DIR),
+            "next": "运行 knowledge.cmd sync 即可按新内容重新入库",
+        }
+    )
+    return 0
+
+
+def _run_sync(max_items: int, list_drift: bool) -> tuple[dict[str, Any], int]:
+    env = {**os.environ, "DOUYIN_SKIP_PLAY_URL_REFRESH": "1", "DOUYIN_PAGE_DELAY": "2.0"}
+    command = [str(SYNC_EXE), "sync", "--max-items", str(max_items), "--no-login-prompt"]
+    if list_drift:
+        command.append("--list-drift")
+    process = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env)
+    stdout = (process.stdout or "").strip()
+    for line in reversed(stdout.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                return json.loads(line), process.returncode
+            except ValueError:
+                continue
+    return {}, process.returncode
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    if not SYNC_EXE.exists():
+        _print({"status": "error", "error": f"找不到 {SYNC_EXE}"})
+        return 2
+
+    with store.connect(DB_PATH) as conn:
+        run_id = store.start_run(conn, "sync")
+
+    payload, returncode = _run_sync(args.max_items, args.list_drift)
+    if not payload:
+        with store.connect(DB_PATH) as conn:
+            store.finish_run(conn, run_id, status="error", detail="同步未返回可解析 JSON")
+        _print({"status": "error", "error": "同步没有返回可解析的 JSON", "returncode": returncode})
+        return 1
+
+    status = str(payload.get("status", "unknown"))
+    drift = int(payload.get("content_drift_count") or 0)
+
+    # 普通同步只报漂移条数、不给 ID；一旦有漂移，补一次明细查询，
+    # 换取可执行的 uid 列表（只在出问题时多花一次采集时间）。
+    # 明细查询要再开一次浏览器：上一轮 Edge 往往还没退干净，立刻重启会拿不到
+    # profile 锁而秒失败。失败就等于漂移明细永久丢失（drift list 显示 0，误报无漂移），
+    # 所以这里退避重试，仍失败则显式告警，绝不静默。
+    drift_detail_missing = False
+    if drift and not args.list_drift:
+        detailed: dict[str, Any] = {}
+        for delay in (3.0, 8.0):
+            time.sleep(delay)
+            detailed, _ = _run_sync(args.max_items, True)
+            if detailed:
+                break
+        if detailed:
+            payload = {**detailed, "status": status, "promoted_count": payload.get("promoted_count", 0)}
+        else:
+            drift_detail_missing = True
+
+    recorded = 0
+    with store.connect(DB_PATH) as conn:
+        for item in payload.get("drifts") or []:
+            if item.get("kind") != "content":
+                continue
+            native_id = str(item.get("aweme_id", ""))
+            if store.add_deadletter(
+                conn,
+                uid=f"douyin:{native_id}",
+                platform="douyin",
+                native_id=native_id,
+                kind="content",
+                detail=json.dumps(item, ensure_ascii=False),
+            ):
+                recorded += 1
+        store.finish_run(
+            conn,
+            run_id,
+            status=status,
+            input_count=int(payload.get("input_count") or 0),
+            promoted=int(payload.get("promoted_count") or 0),
+            drift=drift,
+            detail=json.dumps(
+                {key: payload[key] for key in ("promoted_count", "skipped_count", "content_drift_hint") if key in payload},
+                ensure_ascii=False,
+            ),
+        )
+
+    index = catalog.rebuild(DB_PATH, knowledge_dir())
+    result = {
+        "status": status,
+        "promoted_count": payload.get("promoted_count", 0),
+        "skipped_count": payload.get("skipped_count", 0),
+        "content_drift_count": drift,
+        "deadletter_recorded": recorded,
+        "catalog": index,
+        "notes_on_disk": len(list(knowledge_dir().glob("*.md"))),
+    }
+    if drift_detail_missing:
+        result["content_drift_detail"] = "unavailable"
+        print(
+            "警告：漂移明细采集失败，drift list 可能为空（不代表无漂移）。"
+            "请稍后手动运行 knowledge.cmd sync --max-items 300 --list-drift",
+            file=sys.stderr,
+        )
+    _print(result)
+    return 0
+
+
+def cmd_enrich_plan(args: argparse.Namespace) -> int:
+    with store.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            """
+            select uid, platform, native_id from items
+            where transcript_len = 0
+              and transcript_status not in ('skipped_image', 'success')
+            order by observed_at desc
+            limit ?
+            """,
+            (args.limit,),
+        ).fetchall()
+        now = store.utc_now()
+        for row in rows:
+            conn.execute(
+                "insert into enrich_queue (uid, platform, native_id, state, updated_at)"
+                " values (?,?,?, 'pending', ?)"
+                " on conflict(uid) do update set state='pending', updated_at=excluded.updated_at",
+                (row["uid"], row["platform"], row["native_id"], now),
+            )
+        pending = conn.execute(
+            "select count(*) from enrich_queue where state='pending'"
+        ).fetchone()[0]
+
+    payload = {
+        "status": "planned",
+        "enqueued": len(rows),
+        "pending_total": pending,
+        "batch": [dict(row) for row in rows[:20]],
+        "next": "第 3 步（批转录）将消费该队列；本步只排队，不做转写",
+    }
+    if args.out:
+        out = Path(args.out)
+        out.write_text(
+            json.dumps([dict(row) for row in rows], ensure_ascii=False, indent=1),
+            encoding="utf-8",
+        )
+        payload["out"] = str(out)
+    _print(payload)
+    return 0
+
+
+def cmd_ima_ingest(args: argparse.Namespace) -> int:
+    """把 agent 会话里 get_knowledge_list 的原始响应灌进本地镜像表。
+
+    MCP 是远程服务、token 由客户端托管，脚本无法直连，所以采集在 agent 里做、
+    落盘成 JSON，再由本命令负责入库。一个文件可含单页响应或响应数组。
+    """
+    path = Path(args.file)
+    if not path.exists():
+        _print({"status": "error", "error": f"找不到 {path}"})
+        return 2
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    pages = payload if isinstance(payload, list) else [payload]
+
+    written = 0
+    alive: set[str] = set()
+    with store.connect(DB_PATH) as conn:
+        for page in pages:
+            if not isinstance(page, dict):
+                continue
+            rows = page.get("knowledge_list") or []
+            written += store.upsert_ima_items(
+                conn, args.kb, rows, folder_id=args.folder_id
+            )
+            for row in rows:
+                if row.get("media_id"):
+                    alive.add(row["media_id"])
+        pruned = (
+            store.prune_ima_items(conn, args.kb, alive) if args.prune and alive else 0
+        )
+        stats = store.ima_stats(conn)
+
+    _print(
+        {
+            "status": "ingested",
+            "pages": len(pages),
+            "rows_written": written,
+            "unique_in_payload": len(alive),
+            "pruned": pruned,
+            "mirror": stats,
+        }
+    )
+    return 0
+
+
+def cmd_ima_search(args: argparse.Namespace) -> int:
+    with store.connect(DB_PATH) as conn:
+        rows = store.search_ima_title(
+            conn, args.keyword, limit=args.limit, kb_id=args.kb
+        )
+    _print(
+        {
+            "status": "ok",
+            "keyword": args.keyword,
+            "count": len(rows),
+            "note": "标题/简介的本地匹配；语义检索请用 search_knowledge_chunk_pro",
+            "items": rows,
+        }
+    )
+    return 0
+
+
+def cmd_ima_status(args: argparse.Namespace) -> int:
+    with store.connect(DB_PATH) as conn:
+        stats = store.ima_stats(conn)
+    _print({"status": "ok", **stats})
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="knowledge", description="抖音知识库统一层")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status", help="查看编目、死信、上次运行")
+    sub.add_parser("rebuild", help="从 Markdown 全量重建编目")
+
+    drift = sub.add_parser("drift", help="漂移死信处理")
+    drift_sub = drift.add_subparsers(dest="drift_command", required=True)
+    drift_sub.add_parser("list", help="列出未处理的漂移")
+    resolve = drift_sub.add_parser("resolve", help="处理一条漂移")
+    resolve.add_argument("--uid", required=True, help="形如 douyin:7575555294013558059")
+    resolve.add_argument(
+        "--action", choices=("accept-new", "keep-old"), default="keep-old"
+    )
+
+    sync = sub.add_parser("sync", help="封装同步并用结果更新编目")
+    sync.add_argument("--max-items", type=int, default=300)
+    sync.add_argument("--list-drift", action="store_true")
+
+    enrich = sub.add_parser("enrich", help="富化队列")
+    enrich_sub = enrich.add_subparsers(dest="enrich_command", required=True)
+    plan = enrich_sub.add_parser("plan", help="把待转录条目加入队列")
+    plan.add_argument("--limit", type=int, default=200)
+    plan.add_argument("--out", default="")
+
+    ima = sub.add_parser("ima", help="ima 知识库本地镜像与标题检索")
+    ima_sub = ima.add_subparsers(dest="ima_command", required=True)
+
+    ingest = ima_sub.add_parser("ingest", help="灌入 get_knowledge_list 的响应 JSON")
+    ingest.add_argument("--file", required=True, help="agent 抓下来的响应文件")
+    ingest.add_argument("--kb", default="ima_kb_TZadH1yS", help="知识库 ID")
+    ingest.add_argument("--folder-id", default="", help="本次遍历所属文件夹")
+    ingest.add_argument("--prune", action="store_true", help="清掉 payload 里已不存在的条目")
+
+    search = ima_sub.add_parser("search", help="按标题/简介检索本地镜像")
+    search.add_argument("--keyword", required=True)
+    search.add_argument("--limit", type=int, default=20)
+    search.add_argument("--kb", default="")
+
+    ima_sub.add_parser("status", help="查看镜像规模")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    sys.stdout.reconfigure(encoding="utf-8")
+    args = build_parser().parse_args(argv)
+    if args.command == "status":
+        return cmd_status(args)
+    if args.command == "rebuild":
+        return cmd_rebuild(args)
+    if args.command == "drift":
+        return cmd_drift_list(args) if args.drift_command == "list" else cmd_drift_resolve(args)
+    if args.command == "sync":
+        return cmd_sync(args)
+    if args.command == "enrich":
+        return cmd_enrich_plan(args)
+    if args.command == "ima":
+        if args.ima_command == "ingest":
+            return cmd_ima_ingest(args)
+        if args.ima_command == "search":
+            return cmd_ima_search(args)
+        return cmd_ima_status(args)
+    raise SystemExit(f"unknown command: {args.command}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

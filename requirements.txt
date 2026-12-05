@@ -1,0 +1,34 @@
+# 抖音收藏 → 本地知识库 · 运行依赖（核心，无需 GPU）
+#
+# 基准环境：Windows + Python 3.11.x（3.12/3.13 未验证，numpy 2.4 与 ctranslate2 4.9 在 3.11 上实测可用）
+# 安装：    python -m pip install -r requirements.txt
+# 有 NVIDIA 显卡：再执行 python -m pip install -r requirements-gpu.txt
+#
+# 版本全部按 2026-12-05 本机实测环境锁定（pip freeze 反推直接依赖），
+# 间接依赖由 pip 自动解析，不要手动固定。
+
+# --- 采集（浏览器驱动，需再执行 playwright install chromium）---
+playwright==1.65.3
+
+# --- 语音转录 ---
+faster-whisper==1.2.1
+ctranslate2==4.9.1
+numpy==2.4.6
+
+# --- 画面 / 图片 / OCR ---
+opencv-python==5.1.0.95
+pillow==13.0.0
+rapidocr-onnxruntime==1.4.4
+
+# --- 文档解析与台账 ---
+openpyxl==3.1.5
+pdfplumber==0.11.11
+markdownify==1.2.4
+beautifulsoup4==4.15.0
+python-docx==1.2.0
+
+# --- 视频下载 ---
+yt-dlp==2026.11.23
+
+# --- 自检与测试 ---
+pytest==9.2.0

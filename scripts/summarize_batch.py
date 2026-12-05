@@ -1,0 +1,780 @@
+#!/usr/bin/env python
+"""用本地模型给已转录的条目写索引卡片（L0 摘要）。
+
+这是「智能总结」的第一层：把一段无标点、有错字的口播转录，压成
+一句话概括 + 要点 + 适读人群 + 主题词。全程本地推理，零成本。
+
+刻意不做的三件事：
+- 不碰 douyin-kb/*.md（还是那条哈希纪律）
+- 不发明内容（prompt 里明确要求只依据转录）
+- 不覆盖已有摘要（除非 --force）
+
+用法
+----
+  python scripts/summarize_batch.py --stats
+  python scripts/summarize_batch.py --limit 5 --dump
+  python scripts/summarize_batch.py --limit 100 --max-minutes 20
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8")
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from core import store  # noqa: E402
+from core.llm_json import parse_llm_json  # noqa: E402
+from core.grounding import mask_sensitive, unmask_json  # noqa: E402
+
+DB = ROOT / "config" / "state" / "catalog.sqlite3"
+DUMP_DIR = ROOT / "pilot30"
+OUT_DIR = ROOT / "ima-export"
+# 占位符保真：默认关闭。
+#
+# 实测（2026-12-04）：同一段 970 字正文，纠错任务（/api/generate）与
+# 摘要任务（/api/chat）都把 12 个占位符丢光了（保留 0 个）。
+# 模型在「整理/提取」时不会照抄 ⟦E1⟧ 这类符号，掩码只起反作用。
+#
+# 数字保真改由三层保障：
+#   1. 上游纠错已把正文数字修对，摘要照抄原文即可
+#   2. scripts/grounding_check.py 做确定性数字校验（数字/年份/引号逐字）
+#   3. core.grounding 的 MISSING 检测（将来若重新开掩码，占位符丢失会报错）
+#
+# --mask 保留为可选项，供换用更听话的模型时对比。
+USE_MASK = False
+
+# 失败重试上限（2026-12-04）：超过就转人工，不再自动重试。
+# 起因是一条 JSON 截断的坏数据永远重试失败，守护每轮看到「无进展」，
+# 3 轮后把整条流水线判成登录态失效并退出。坏数据不该拖停整条管道。
+MAX_ATTEMPTS = 3
+
+SYSTEM = "你是知识库编辑，负责给用户收藏的短视频写索引卡片。只输出 JSON，不要任何解释或代码块标记。"
+
+TEMPLATE = """下面是一条视频的口播转录，来自语音识别，可能没有标点、有同音错字。
+
+标题：{title}
+作者：{author}
+分类：{bucket}
+
+转录正文：
+{text}
+
+请严格依据上面的转录内容输出 JSON，不要添加转录里没有的信息。若发现明显的同音错字（如把「起止时间」识别成「旗帜时间」），按上下文纠正后再理解。
+
+关于 tools 字段（重要）：
+- 只收视频里真实提到、能被读者直接去找来用的具体名字：软件、App、网站、模型、插件、硬件、书籍。
+- 品牌名不算工具，除非视频讲了怎么用它。「抖音」「微信」这种只是载体的一律不收。
+- 泛称不收：AI、大模型、提示词、编程、剪辑软件、声卡。
+- 同一个工具在一条里只说一次；名字保持视频里的原样，不要翻译、不要补全版本号。
+- 视频没提任何具体工具时，给空数组 []，不要为了填满而编。
+
+关于 questions 字段（重要）：
+- 写 3 个「用户可能会怎样提问」的自然问题，用来对齐检索时的提问措辞。
+- 必须是有人真的会这么问的口吻，例如「怎么把 Gemini 接入 WPS？」「Few-shot 和 CoT 有什么区别？」，
+  不要写成标题、命令或关键词堆砌，也不要照抄要点。
+- 每个问题必须能由这条内容回答；答案在转录里找不到的不要编。
+
+关于 concepts 字段（重要）：
+- 只收这条里**解释了是什么/怎么用**的术语，每个给一句不超过 40 字的大白话解释。
+- 例如 {{"term":"RAG","def":"先检索资料再把结果交给大模型生成答案，解决资料过期和乱编。"}}
+- 只是顺口提到、没解释的名词不收；最多 5 个，没有给 []。
+
+输出格式：
+{{"summary":"一到两句话说明这条内容具体讲了什么，不超过80字","points":["要点1","要点2","要点3"],"value":"一句话说明它适合谁、能解决什么问题","tags":["主题词","主题词","主题词"],"tools":[{{"name":"工具名","use":"这条视频里用它做了什么"}}],"questions":["用户可能会怎么问1","用户可能会怎么问2","用户可能会怎么问3"],"concepts":[{{"term":"术语","def":"大白话解释"}}]}}"""
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def call_ollama(host: str, model: str, prompt: str, timeout: int = 300,
+                num_predict: int = 1600) -> str:
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": prompt},
+        ],
+        "stream": False,
+        "think": False,
+        # num_predict 1600：1100 曾是 JSON 截断的主要源头（工具列表一多就断尾）。
+        # 但 1600 仍不够：实测一条 314 字的转录输出到 points 数组中间被截断，
+        # 修完 JSON 能用，却已经浪费了一次模型调用。给到 3000 留足余量。
+        "options": {"temperature": 0.2, "num_predict": num_predict, "num_ctx": 8192},
+    }
+    request = urllib.request.Request(
+        f"{host}/api/chat",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    return (data.get("message") or {}).get("content", "") or ""
+
+
+def parse_json(raw: str) -> dict | None:
+    """模型偶尔会套 ```json 围栏或前后加话，这里逐层剥；截断则自动修复。
+
+    重要：core.llm_json.parse_llm_json 已经能修复被 num_predict 截断的 JSON
+    （补齐未闭合的字符串/括号、裁掉残缺尾部），它返回 None 只在彻底修不好时。
+    原实现把它的异常吞成 None，等于白扔了修复能力——实测一条 314 字的转录
+    被截断在 points 数组中间，修复后能完整取出 summary 和 points，
+    却因为这里抛异常被判 failed。
+
+    连锁后果比这条本身严重得多：待摘要队列只剩这一条时，它失败 → 守护认为
+    「本轮无进展」→ 连续 3 轮 → 判定登录态失效 → 整个流水线退出。
+    """
+    if not raw or not raw.strip():
+        return None
+    try:
+        result = parse_llm_json(raw)
+    except Exception as exc:  # noqa: BLE001
+        log(f"      JSON 解析异常：{type(exc).__name__}: {exc}")
+        return None
+    return result if isinstance(result, dict) else None
+
+
+PLATFORMS = store.PLATFORM_NAMES
+
+
+def normalize_tools(raw) -> list[dict[str, str]]:
+    """模型偶尔给字符串数组，或 name 里带括号注释，这里统一成 [{"name","use"}]。
+
+    顺带挡掉平台名：聊「用小红书找灵感」时模型爱把小红书当工具收进来，
+    但它不是你能「打开使用的工具」，混进清单只会稀释排序。
+    """
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, str):
+            name, use = item.strip(), ""
+        elif isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            use = str(item.get("use") or "").strip()
+        else:
+            continue
+        name = name.strip("《》\"' ")
+        if not name or len(name) > 40:
+            continue
+        if name.lower().replace(" ", "") in PLATFORMS:
+            continue
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"name": name, "use": use[:60]})
+        if len(out) >= 8:
+            break
+    return out
+
+
+def _key(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
+def verify_tools(tools: list[dict[str, str]], source: str) -> tuple[list[dict[str, str]], int]:
+    """工具名必须在转录里真实出现，否则视为模型脑补，直接丢弃。
+
+    语音识别会把英文读成碎片（Gemini 被识别成 Jamina），模型会顺势编出
+    「Jamina 4 Nihang」这种听起来很像的产品名。这里用原文反查兜底：
+    整名对不上就逐词截短（Synthesizer V Studio → Synthesizer V），
+    截到单词还找不到就判定为编造。
+    """
+    text_key = _key(source)
+    kept: list[dict[str, str]] = []
+    seen: set[str] = set()
+    dropped = 0
+    for tool in tools:
+        words = tool["name"].split()
+        matched = ""
+        for cut in range(len(words), 0, -1):
+            candidate = " ".join(words[:cut])
+            key = _key(candidate)
+            if len(key) >= 2 and key in text_key:
+                matched = candidate
+                break
+        if not matched:
+            dropped += 1
+            continue
+        key = _key(matched)
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append({"name": matched, "use": tool.get("use", "")})
+    return kept, dropped
+
+
+def normalize_concepts(raw) -> list[dict[str, str]]:
+    """概念卡统一成 [{"term","def"}]，术语必须在原文里出现过，挡掉脑补。"""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, str):
+            term, definition = item.strip(), ""
+        elif isinstance(item, dict):
+            term = str(item.get("term") or item.get("name") or "").strip()
+            definition = str(item.get("def") or item.get("meaning") or "").strip()
+        else:
+            continue
+        if not term or term in seen or len(term) > 40:
+            continue
+        seen.add(term)
+        out.append({"term": term, "def": definition[:120]})
+        if len(out) >= 5:
+            break
+    return out
+
+
+def verify_concepts(concepts: list[dict[str, str]], source: str) -> tuple[list[dict[str, str]], int]:
+    """术语在原文里查不到就丢——和工具同理，防模型凭空造概念。"""
+    text_key = _key(source)
+    kept: list[dict[str, str]] = []
+    dropped = 0
+    for concept in concepts:
+        key = _key(concept["term"])
+        if len(key) >= 2 and key in text_key:
+            kept.append(concept)
+        else:
+            dropped += 1
+    return kept, dropped
+
+
+CHUNK_TEMPLATE = """下面是一篇长转录的第 {idx}/{total} 段（按顺序），来自语音识别，可能有错字。
+
+标题：{title}
+
+本段内容：
+{chunk}
+
+只依据本段内容输出 JSON，不要添加没有的信息：
+{{"summary":"这一段讲了什么，不超过50字","points":["要点1","要点2"],"tags":["主题词"],"tools":[{{"name":"工具名","use":"用来做什么"}}],"questions":["用户可能会怎么问"],"concepts":[{{"term":"术语","def":"大白话解释"}}]}}
+- points 最多 8 条，优先保留别人没有的独特判断
+- tools 规则同前：只收具体名字，泛称和平台名不收，没有给 []
+- questions/concepts 规则同前：问句是用户真实口吻，概念必须有解释，没有给 []"""
+
+MERGE_TEMPLATE = """一篇长转录已经按段读完了，下面是各段的小结和要点。请把它们合并成一张总索引卡片。
+
+标题：{title}
+共 {n} 段。
+
+各段小结：
+{chunk_summaries}
+
+各段要点：
+{chunk_points}
+
+各段的用户问题：
+{chunk_questions}
+
+只依据上面的材料输出 JSON：
+{{"summary":"整篇讲了什么，不超过80字","points":["要点1","要点2"],"value":"适合谁、解决什么问题","tags":["主题词"],"questions":["用户可能会怎么问1","用户可能会怎么问2","用户可能会怎么问3"],"concepts":[{{"term":"术语","def":"大白话解释"}}]}}
+- points 最多 12 条：合并重复、去掉各段都一样的泛泛之谈，优先保留独特的判断
+- value 从各段小结里推断，不要编造
+- tags 合并各段的，最多 6 个
+- questions 合并去重后最多 5 个，保留最像真实提问的；concepts 合并去重最多 5 个"""
+
+SENTENCE_SPLIT = re.compile(r"(?<=[。！？；!?;\n])")
+
+
+def split_chunks(text: str, size: int) -> list[str]:
+    """按句子边界切段，尽量均匀。硬切会把一个论点劈成两半。"""
+    sentences = [s for s in SENTENCE_SPLIT.split(text) if s]
+    chunks: list[str] = []
+    current = ""
+    for sentence in sentences:
+        if current and len(current) + len(sentence) > size:
+            chunks.append(current)
+            current = ""
+        current += sentence
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def summarize_long(
+    row: dict, text: str, args: argparse.Namespace, conn: sqlite3.Connection
+) -> dict:
+    """超长转录：分段抽要点 → 段结果落库 → 合并。
+
+    段结果每次都先查库：改了合并规则或上次中断，已有段落不用重跑模型。
+    """
+    chunks = split_chunks(text, args.chunk_chars)
+    cached = {c["idx"]: c for c in store.load_summary_chunks(conn, row["uid"])}
+
+    for idx, chunk in enumerate(chunks, 1):
+        if idx in cached and not args.redo_chunks:
+            continue
+        # 占位符编号必须带块号前缀：各块若都从 E1 计数，回填会张冠李戴，
+        # 段 1 的 ⟦E1⟧ 会被填成段 2 的专名。
+        masked = mask_sensitive(chunk, key_prefix=f"{idx}_") if USE_MASK else None
+        prompt = CHUNK_TEMPLATE.format(
+            idx=idx, total=len(chunks), title=row["title"],
+            chunk=masked.text if masked else chunk,
+        )
+        raw = call_ollama(args.host, args.model, prompt, timeout=420)
+        parsed = parse_json(raw)
+        if not parsed:
+            raise ValueError(f"第 {idx}/{len(chunks)} 段无法解析: {raw[:120]}")
+        if masked:
+            parsed, problems = unmask_json(parsed, masked)
+            if problems:
+                # 占位符被改写或丢失：前者会填错专名，后者会静默丢掉数字。
+                # 摘要层的代价只是丢掉这一段的专名/数字，比填错更可接受，
+                # 所以这里只记日志不重试，但把问题显式落库便于排查。
+                log(f"      段 {idx} 有 {len(problems)} 个占位符异常：{problems[:3]}")
+        store.save_summary_chunk(
+            conn, uid=row["uid"], idx=idx, source_len=len(chunk),
+            summary=str(parsed.get("summary") or ""),
+            points=[str(p) for p in (parsed.get("points") or [])][:8],
+            tags=[str(t) for t in (parsed.get("tags") or [])][:6],
+            tools=normalize_tools(parsed.get("tools")),
+            questions=[str(q) for q in (parsed.get("questions") or [])][:5],
+            concepts=normalize_concepts(parsed.get("concepts")),
+            model=args.model,
+        )
+        conn.commit()
+        log(f"      段 {idx}/{len(chunks)} 完成（{len(chunk)} 字）")
+
+    stored = store.load_summary_chunks(conn, row["uid"])
+    if len(stored) != len(chunks):
+        # 段数对不上（切法变了等），旧结果作废重来
+        conn.execute("delete from summary_chunks where uid=?", (row["uid"],))
+        return summarize_long(row, text, args, conn)
+
+    # ---- 合并：段小结 + 段要点喂给模型出总卡片 ----
+    chunk_summaries = "\n".join(
+        f"第{i + 1}段：{c['summary']}" for i, c in enumerate(stored)
+    )
+    chunk_points = "\n".join(
+        f"第{i + 1}段：{'；'.join(c['points'])}" for i, c in enumerate(stored) if c["points"]
+    )
+    chunk_questions = "\n".join(
+        f"第{i + 1}段：{'；'.join(c['questions'])}" for i, c in enumerate(stored) if c["questions"]
+    )
+    prompt = MERGE_TEMPLATE.format(
+        title=row["title"], n=len(stored),
+        chunk_summaries=chunk_summaries, chunk_points=chunk_points,
+        chunk_questions=chunk_questions or "（各段未提取问题）",
+    )
+    try:
+        raw = call_ollama(args.host, args.model, prompt, timeout=420)
+        parsed = parse_json(raw)
+        if not parsed or not parsed.get("summary"):
+            raise ValueError(raw[:120])
+    except (urllib.error.URLError, ValueError, TimeoutError):
+        # 合并失败不整体失败：程序化兜底
+        parsed = {
+            "summary": "；".join(c["summary"] for c in stored if c["summary"])[:80],
+            "points": [p for c in stored for p in c["points"]][:12],
+            "value": "",
+            "tags": [t for c in stored for t in c["tags"]][:6],
+            "questions": [q for c in stored for q in c["questions"]][:5],
+            "concepts": [k for c in stored for k in c["concepts"]][:5],
+        }
+        log("      合并模型调用失败，已程序化兜底")
+
+    # 工具合并程序化做：全段去重，再对全文反查防脑补
+    raw_tools: list[dict] = []
+    for c in stored:
+        raw_tools.extend(c["tools"])
+    merged_tools: list[dict] = []
+    seen: set[str] = set()
+    for tool in raw_tools:
+        key = tool["name"].lower()
+        if key not in seen:
+            seen.add(key)
+            merged_tools.append(tool)
+    tools, dropped = verify_tools(merged_tools, text)
+    if dropped:
+        log(f"      丢弃 {dropped} 个原文查不到的工具名")
+
+    questions = [str(q) for q in (parsed.get("questions") or [])][:5]
+    concepts = normalize_concepts(parsed.get("concepts"))
+    concepts, dropped_c = verify_concepts(concepts, text)
+    if dropped_c:
+        log(f"      丢弃 {dropped_c} 个原文查不到的概念（疑似脑补）")
+    return {
+        "summary": str(parsed["summary"]),
+        "points": [str(p) for p in (parsed.get("points") or [])][:12],
+        "value": str(parsed.get("value") or ""),
+        "tags": [str(t) for t in (parsed.get("tags") or [])][:6],
+        "tools": tools,
+        "questions": questions,
+        "concepts": concepts,
+    }
+
+
+def pick_rows(conn: sqlite3.Connection, limit: int, force: bool) -> list[dict]:
+    # 优先用纠错后的文本：原始 ASR 里「LamaObska」「具费逃侃」这类错字会直接
+    # 污染摘要和工具名，纠错是总结的前置条件。polished 为空才退回原始 text。
+    #
+    # attempts >= MAX_ATTEMPTS 的条目不再自动重试：它们是「怎么试都不行」的
+    # 坏数据（模型输出始终无法解析/越闸门）。继续重试只会让守护永远看到
+    # 「本阶段无进展」，把整条流水线拖停。这类条目转人工处理。
+    sql = """
+        select t.uid, t.native_id, t.text, t.polished, i.title, i.author, i.bucket, i.platform
+        from transcripts t join items i on i.uid = t.uid
+        where t.status = 'ok' and t.chars > 0
+          and coalesce(i.keep_status, '') != 'drop'
+    """
+    if not force:
+        sql += ("""
+            and not exists (select 1 from summaries s
+                            where s.uid = t.uid and s.status = 'ok')
+            and not exists (select 1 from summaries s
+                            where s.uid = t.uid and s.status = 'failed'
+                              and s.attempts >= ?)
+        """)
+    sql += " order by t.chars desc limit ?"
+    rows = []
+    params: list = []
+    if not force:
+        params.append(MAX_ATTEMPTS)
+    params.append(limit)
+    for row in conn.execute(sql, params).fetchall():
+        item = dict(row)
+        item["text"] = (item.get("polished") or "").strip() or item.get("text") or ""
+        rows.append(item)
+    return rows
+
+
+def run(args: argparse.Namespace) -> int:
+    global USE_MASK
+    if getattr(args, "no_mask", False):
+        USE_MASK = False
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(store.SCHEMA)
+    store.migrate(conn)
+
+    if args.stats:
+        progress = store.summary_stats(conn)
+        with_tools = conn.execute(
+            "select count(*) as c from summaries where status='ok' and tools not in ('','[]')"
+        ).fetchone()["c"]
+        log(f"已摘要 {progress['summarized']} 条，失败 {progress['failed']} 条，待摘要 {progress['pending']} 条")
+        log(f"其中带工具记录 {with_tools} 条")
+        conn.close()
+        return 0
+
+    if args.tool_index:
+        write_tool_index(conn, args.tool_limit)
+        conn.close()
+        return 0
+
+    rows = pick_rows(conn, args.limit, args.force)
+    if not rows:
+        log("没有待摘要的条目")
+        conn.close()
+        return 0
+
+    log(f"选中 {len(rows)} 条（平均 {sum(len(r['text']) for r in rows) / len(rows):.0f} 字原文）")
+    if args.dry_run:
+        for row in rows:
+            log(f"  [{row['bucket']}] {row['title'][:40]}")
+        if args.dump:
+            dump_markdown(conn)
+        conn.close()
+        return 0
+
+    started = time.time()
+    done = failed = 0
+    consecutive_failures = 0
+
+    def process_row(row: dict, args: argparse.Namespace) -> tuple:
+        """单条处理：用自己的连接，多线程并发时不互相踩锁。"""
+        thread_conn = sqlite3.connect(DB, timeout=30)
+        thread_conn.row_factory = sqlite3.Row
+        thread_conn.execute("pragma busy_timeout=30000")
+        tick = time.time()
+        text = row["text"]
+        try:
+            # 超长走分段（段结果落库、合并可单独重跑）；不再静默截断——
+            # 154 分钟播客只读前 27 分钟的教训就是这条 truncation。
+            if len(text) > args.max_chars:
+                result = summarize_long(row, text, args, thread_conn)
+                summary = result["summary"]
+                points = result["points"]
+                value = result["value"]
+                tags = result["tags"]
+                tools = result["tools"]
+                questions = result["questions"]
+                concepts = result["concepts"]
+                evidence = "口播转录（分段合并）"
+            else:
+                masked = mask_sensitive(text) if USE_MASK else None
+                prompt = TEMPLATE.format(
+                    title=row["title"], author=row["author"], bucket=row["bucket"],
+                    text=masked.text if masked else text,
+                )
+                raw = call_ollama(args.host, args.model, prompt)
+                parsed = parse_json(raw)
+                # 截断重试：JSON 明显没写完（模型输出以数组/对象中间态结束），
+                # 用更大的 num_predict 再试一次。只重试一次，避免无限循环。
+                if parsed is None or not parsed.get("summary"):
+                    raw2 = call_ollama(args.host, args.model, prompt, num_predict=3000)
+                    parsed2 = parse_json(raw2)
+                    if parsed2 and parsed2.get("summary"):
+                        raw, parsed = raw2, parsed2
+                if not parsed or not parsed.get("summary"):
+                    raise ValueError(f"无法解析模型输出: {raw[:120]}")
+                if masked:
+                    parsed, unknown = unmask_json(parsed, masked)
+                    if unknown:
+                        log(f"      摘要有 {len(unknown)} 个占位符被改写：{unknown[:3]}")
+                points = [str(p) for p in (parsed.get("points") or [])][:5]
+                tags = [str(t) for t in (parsed.get("tags") or [])][:6]
+                tools = normalize_tools(parsed.get("tools"))
+                tools, dropped = verify_tools(tools, text)
+                if dropped:
+                    log(f"      丢弃 {dropped} 个原文中查不到的工具名（疑似脑补）")
+                summary = str(parsed["summary"])
+                value = str(parsed.get("value") or "")
+                questions = [str(q) for q in (parsed.get("questions") or [])][:5]
+                concepts = normalize_concepts(parsed.get("concepts"))
+                concepts, dropped_c = verify_concepts(concepts, text)
+                if dropped_c:
+                    log(f"      丢弃 {dropped_c} 个原文中查不到的概念（疑似脑补）")
+                if (row.get("platform") or "douyin") == "douyin":
+                    evidence = "口播转录（已纠错）" if (row.get("polished") or "").strip() else "口播转录（原始）"
+                else:
+                    evidence = "通用入口原文"
+
+            store.save_summary(
+                thread_conn,
+                uid=row["uid"],
+                native_id=row["native_id"],
+                summary=summary,
+                points=points,
+                value=value,
+                tags=tags,
+                tools=tools,
+                questions=questions,
+                concepts=concepts,
+                evidence=evidence,
+                model=args.model,
+                source_len=len(text),
+                platform=row.get("platform") or "douyin",
+            )
+            # 成功后清零重试计数（之前失败过、这次成了）
+            thread_conn.execute(
+                "update summaries set attempts=0 where uid=?", (row["uid"],)
+            )
+            thread_conn.commit()
+            thread_conn.close()
+            return ("ok", row, summary, tools, time.time() - tick, "")
+        except (urllib.error.URLError, ValueError, KeyError, TimeoutError, OSError) as exc:
+            # 失败：累加重试计数。超上限后落 'gave_up' 终态，转人工，
+            # 不再自动重试——否则这条会永远占着待摘要队列，
+            # 让守护每轮都判「无进展」，最终把整条流水线拖停。
+            err = f"{type(exc).__name__}: {exc}"
+            try:
+                thread_conn.execute(
+                    "update summaries set attempts = coalesce(attempts, 0) + 1 where uid=?",
+                    (row["uid"],),
+                )
+                thread_conn.commit()
+                attempts = int(thread_conn.execute(
+                    "select attempts from summaries where uid=?", (row["uid"],)
+                ).fetchone()[0])
+                final_status = "gave_up" if attempts >= MAX_ATTEMPTS else "failed"
+                store.save_summary(
+                    thread_conn,
+                    uid=row["uid"],
+                    native_id=row["native_id"],
+                    summary="", points=[], value="", tags=[], tools=[],
+                    questions=[], concepts=[], evidence="",
+                    model=args.model, source_len=len(text),
+                    status=final_status, error=err,
+                    platform=row.get("platform") or "douyin",
+                )
+                thread_conn.commit()
+            except Exception:
+                pass
+            thread_conn.close()
+            return ("failed", row, "", [], time.time() - tick, err)
+
+    workers = max(1, args.workers)
+    stopped_early = False
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(process_row, row, args): row for row in rows}
+        for fut in as_completed(futures):
+            if (args.max_minutes and (time.time() - started) / 60 > args.max_minutes
+                    and not stopped_early):
+                left = sum(1 for f in futures if not f.done())
+                log(f"  达到时间上限，停止（剩约 {left} 条下次继续）")
+                stopped_early = True
+                pool.shutdown(wait=False, cancel_futures=True)
+                break
+            status, row, summary, tools, took, err = fut.result()
+            if status == "ok":
+                done += 1
+                consecutive_failures = 0
+                extra = "｜工具：" + "、".join(t["name"] for t in tools) if tools else ""
+                log(f"  [{done + failed}/{len(rows)}] {took:.0f}s {summary[:50]}{extra}")
+            else:
+                failed += 1
+                consecutive_failures += 1
+                log(f"  [{done + failed}/{len(rows)}] 失败 {err[:80]}")
+                if consecutive_failures >= 3 and done == 0:
+                    log("  连续失败且无成功，检查 ollama 是否在运行（ollama serve）")
+                    stopped_early = True
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    break
+        conn.commit()
+
+    progress = store.summary_stats(conn)
+    if args.dump:
+        dump_markdown(conn)
+    conn.close()
+
+    if not args.dry_run:
+        log(f"\n本批完成 {done} 条，失败 {failed} 条，用时 {(time.time() - started) / 60:.1f} 分钟")
+    log(f"累计：已摘要 {progress['summarized']} 条 / 待摘要 {progress['pending']} 条")
+    return 0
+
+
+def _lexicon() -> set[str]:
+    path = ROOT / "config" / "hotwords.txt"
+    if not path.exists():
+        return set()
+    return {
+        _key(line.strip())
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    }
+
+
+def write_tool_index(conn: sqlite3.Connection, limit: int) -> Path:
+    """把「收藏里被反复提到的工具」渲染成一份清单，可上传 ima 当成卷 08。"""
+    tools = store.tool_index(conn, limit)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    path = OUT_DIR / "08-工具清单.md"
+
+    if not tools:
+        path.write_text("# 工具清单\n\n暂无可统计的工具记录。\n", encoding="utf-8")
+        log(f"工具清单为空，已写入 {path}")
+        return path
+
+    total = conn.execute("select count(*) as c from summaries where status='ok'").fetchone()["c"]
+    with_tools = conn.execute(
+        "select count(*) as c from summaries where status='ok' and tools not in ('','[]')"
+    ).fetchone()["c"]
+
+    lines = [
+        "# 我收藏里提到的工具清单",
+        "",
+        f"统计口径：已生成摘要的 {total} 条中，{with_tools} 条明确提到了具体工具；"
+        f"下表按「被多少条视频提到」排序，同名不同写法已归并。",
+        "",
+        "| 工具 | 提及条数 | 主要出现在 | 视频里用来做什么 |",
+        "| --- | --- | --- | --- |",
+    ]
+    lexicon = _lexicon()
+
+    def known(name: str) -> bool:
+        # 只认精确命中：组合出来的名字（Anti Gravity Chinese Localization）要能被标出来
+        return _key(name) in lexicon
+
+    for tool in tools:
+        bucket = max(tool["buckets"].items(), key=lambda kv: kv[1])[0] if tool["buckets"] else ""
+        use = "；".join(tool["uses"][:2]) or "—"
+        name = tool["name"]
+        # 热词表里查不到的英文名，多半是语音识别听错的碎片，标出来别当准数用
+        if any(ch.isascii() and ch.isalpha() for ch in name) and not known(name):
+            name += "（名称待确认）"
+        lines.append(f"| {name} | {tool['count']} | {bucket} | {use} |")
+
+    lines += [
+        "",
+        "## 怎么读这份清单",
+        "",
+        "- 只在一条视频里出现过的工具，说明你还没形成系统性使用，别急着当成结论。",
+        "- 标「名称待确认」的，是语音识别可能听错的英文名，去视频里核对一下再采用。",
+        "- 同一个工具在一条视频里说多次只算一次，排的是「覆盖了多少条收藏」，不是提及频次。",
+        "",
+    ]
+
+    path.write_text("\n".join(lines), encoding="utf-8")
+    log(f"工具清单已写入 {path}（{len(tools)} 个工具，{with_tools} 条有工具记录）")
+    return path
+
+
+def dump_markdown(conn: sqlite3.Connection) -> None:
+    """把库里所有摘要渲染成一份可读小样，便于人工抽查质量。"""
+    rows = conn.execute(
+        """
+        select s.summary, s.points, s.value, s.tags, s.tools, i.title, i.author, i.bucket
+        from summaries s join items i on i.uid = s.uid
+        where s.status = 'ok'
+        order by i.bucket, i.title
+        """
+    ).fetchall()
+    if not rows:
+        return
+    chunks = [
+        "# 单条摘要小样（本地 qwen3.5:9b 生成）\n",
+        f"共 {len(rows)} 条，全部由转录正文压缩而来，未添加原文之外的信息。\n",
+    ]
+    for row in rows:
+        chunks.append(f"### {row['title'][:52]}\n")
+        chunks.append(f"- 作者：{row['author']}　分类：{row['bucket']}")
+        chunks.append(f"- 概括：{row['summary']}")
+        if row["points"]:
+            chunks.append("- 要点：" + "；".join(row["points"].split("|")))
+        if row["value"]:
+            chunks.append(f"- 价值：{row['value']}")
+        if row["tags"]:
+            chunks.append("- 标签：" + "、".join(row["tags"].split("|")))
+        tools = json.loads(row["tools"]) if row["tools"] else []
+        if isinstance(tools, list) and tools:
+            names = [
+                t["name"] if isinstance(t, dict) else str(t)
+                for t in tools
+            ]
+            chunks.append("- 工具：" + "、".join(n for n in names if n))
+        chunks.append("")
+    DUMP_DIR.mkdir(parents=True, exist_ok=True)
+    path = DUMP_DIR / "摘要小样.md"
+    path.write_text("\n".join(chunks), encoding="utf-8")
+    log(f"小样已写入 {path}（{len(rows)} 条）")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="本地模型批量生成单条摘要")
+    parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--model", default="qwen3.5:9b")
+    parser.add_argument("--host", default="http://localhost:11434")
+    parser.add_argument("--max-chars", type=int, default=6000, help="超过则走分段摘要")
+    parser.add_argument("--chunk-chars", type=int, default=4500, help="分段模式下每段的目标长度")
+    parser.add_argument("--redo-chunks", action="store_true", help="忽略已存的段结果，全部重跑")
+    parser.add_argument("--max-minutes", type=float, default=0)
+    parser.add_argument("--workers", type=int, default=2,
+                        help="并发数，需要 ollama 的 OLLAMA_NUM_PARALLEL 不小于此值")
+    parser.add_argument("--force", action="store_true", help="重做已有摘要")
+    parser.add_argument("--no-mask", action="store_true", help="关闭数字/专名占位符（仅调试 A/B 用）")
+    parser.add_argument("--dump", action="store_true", help="把结果写成 markdown 小样")
+    parser.add_argument("--tool-index", action="store_true", help="生成 08-工具清单.md")
+    parser.add_argument("--tool-limit", type=int, default=120)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--stats", action="store_true")
+    return parser
+
+
+if __name__ == "__main__":
+    raise SystemExit(run(build_parser().parse_args()))

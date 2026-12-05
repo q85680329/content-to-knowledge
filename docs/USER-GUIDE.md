@@ -1,0 +1,237 @@
+# 使用手册 · 抖音收藏转本地知识库
+
+把你自己抖音账号里的收藏，抓下来、转成文字、整理成一套本地可搜索的 Markdown 知识库。
+
+全程跑在你自己的电脑上。不上传，不联网（除登录和首次下载模型）。
+
+---
+
+## 一、你需要准备什么
+
+| 项 | 必需 | 说明 |
+|---|---|---|
+| Windows 10/11 | ✓ | 目前只在 Windows 上验证过 |
+| **Python 3.11** | ✓ | **不要用 3.12 / 3.13**，numpy 2.4 与 ctranslate2 4.9 在这里装不上 |
+| **ffmpeg** | ✓ | 下载视频、抽关键帧要用。`winget install Gyan.FFmpeg` |
+| Git | ✓ | 拉取代码用 |
+| NVIDIA 显卡 | 可选 | 有的话转录快 8 倍。没有也能跑，只是慢 |
+| ollama | 可选 | 要本地大模型写摘要才需要，建议 8GB 以上显存 |
+| 抖音 App | ✓ | 扫码登录用 |
+
+**磁盘**：视频缓存很占地方。1000 条收藏预留 20GB 起。
+
+---
+
+## 二、三步开始
+
+### 第 1 步：拿到代码
+
+本工具由两部分组成，缺一不可：
+
+```bat
+:: ① 主项目（编目 / 知识库 / 质检）
+git clone <主项目地址> douyin-knowledge
+cd douyin-knowledge
+
+:: ② 采集器（登录抖音、读收藏列表）
+git clone https://gitee.com/tars123/douyin-favorites-to-knowledge.git douyin-favorites-to-knowledge
+```
+
+> 采集器的目录名必须是 `douyin-favorites-to-knowledge`，且与主项目同级（在主项目里面）。
+
+### 第 2 步：装环境（自动，中途停 1 次）
+
+```bat
+setup.cmd
+```
+
+它会自动做 8 件事：检查 Python → 检查 ffmpeg → 检查采集器 → 建虚拟环境 → 装依赖 → **问你有没有显卡** → 下浏览器驱动 → 建目录。
+
+**这是第 1 个停点**，只有一道题：
+
+```
+[6/8] GPU acceleration - YOUR CHOICE
+  Do you have an NVIDIA graphics card?
+    Y = install CUDA runtime (transcription ~82x realtime)
+    N = CPU only (transcription ~10x realtime, int8)
+  Your choice [Y/N]:
+```
+
+选错了不要紧：装完后再跑一次 `python -m pip install -r requirements-gpu.txt` 就能补上，转录会自动检测。
+
+想先看看环境够不够，不装任何东西：
+
+```bat
+setup.cmd --check
+```
+
+### 第 3 步：首次配置 + 扫码（停 2 次）
+
+`setup.cmd` 末尾会问 `Start first-time setup now? [Y/N]`，答 Y 就继续。也可以随时手动跑：
+
+```bat
+douyin.cmd setup --knowledge-dir "%CD%\douyin-kb"
+```
+
+**这是第 2 个停点，两道题：**
+
+**① 选转录方式**
+
+```
+选择转录方案：
+  1. SiliconFlow 云端（推荐，需 SILICONFLOW_API_KEY）
+  2. 百炼 URL-ASR（可选，需 DASHSCOPE_API_KEY）
+  3. 本地 Whisper（无 API 费用；首次约下载 500 MB 模型，需要 ffmpeg）
+  4. 暂不转录（只保存标题、描述与链接）
+
+选择 [1/2/3/4，默认 1]:
+```
+
+- 想**完全离线、不花钱** → 选 **3**（本手册默认）
+- 有 SiliconFlow 账号、想省本地算力 → 选 **1**
+- 只想先看标题 → 选 **4**，以后可改
+
+**② 扫码**
+
+选完会自动弹出浏览器，显示抖音登录页。**用手机抖音 App 扫码**，扫完等页面跳转到收藏页，程序会自动保存登录态并关闭浏览器。
+
+> 登录态存在 `profile/` 目录，只在你本机有效。**不要把它发给任何人**，那等于把你的抖音账号交出去。
+
+看到下面这样的输出就成功了：
+
+```json
+{"status": "ready", "login": "ok", "transcription": "local"}
+```
+
+### 第 4 步：验证
+
+```bat
+knowledge.cmd status
+python scripts\check_toolchain.py
+```
+
+`status` 返回 `"status": "ok"` 即正常。`check_toolchain` 会逐项报告 ollama / 显存 / ffmpeg / 浏览器驱动是否就绪。
+
+---
+
+## 三、日常怎么用
+
+### 拉新收藏
+
+```bat
+knowledge.cmd sync --max-items 300
+```
+
+首次运行会**下载 Whisper 模型**（`large-v3`，约 3GB，只在第一次），之后离线。嫌大可以换小模型：
+
+```bat
+python scripts\transcribe_batch.py --model small
+```
+
+### 只要标题不要正文（最快）
+
+```bat
+douyin.cmd sync
+```
+
+只抓列表存成 Markdown，不转录。后面想补转录再跑 `knowledge.cmd enrich`。
+
+### 看进度
+
+```bat
+knowledge.cmd status
+```
+
+### 登录过期了
+
+抖音登录态大约几个月失效。症状：同步报 `login_required`。
+
+```bat
+douyin.cmd login
+```
+
+重新扫码即可，**知识库和已转录内容都不受影响**。
+
+---
+
+## 四、跑完你会得到什么
+
+```
+douyin-kb/                      每条收藏一个 .md 文件
+  ├── collection-7xxxx.md           标题 / 作者 / 标签 / 链接
+  │                                 口播原文（转录）
+  │                                 摘要 / 要点
+  └── ...
+config/state/catalog.sqlite3     编目库（标题、状态、质检结果）
+media/                           下载的视频与图片
+output/                          整理好的长卷（每卷几十条，适合通读）
+```
+
+随手打开一个 `.md` 就能读，也能直接丢进 Obsidian、VS Code、任何支持 Markdown 的笔记软件。
+
+---
+
+## 五、几个常见问题
+
+**Q：转录很慢怎么办？**
+看 `check_toolchain.py` 输出。如果是 CPU 模式，1 小时视频约 6 分钟。想快就装 GPU 依赖（`requirements-gpu.txt`），能到 45 秒。
+
+**Q：能不能只存不转录？**
+能。`douyin.cmd sync` 或者 setup 时选 4。之后想补：`knowledge.cmd enrich plan` 再跑转录脚本。
+
+**Q：我的收藏太多，第一次要跑多久？**
+300 条大约 1-2 小时（含转录）。建议先 `--max-items 30` 试跑，确认没问题再全量。
+
+**Q：会封号吗？**
+工具走的是你已登录浏览器的正常页面，带随机延迟（默认 2 秒/条）。但**任何自动化都有风险**，建议不要高频跑，一天一次足够。
+
+**Q：能同步点赞吗？**
+可以，登录时加 `--source like`：
+
+```bat
+douyin.cmd login --source like
+```
+
+**Q：换电脑了怎么办？**
+三样东西必须带走：`config/state/catalog.sqlite3`、`config/config.json`、`douyin-kb/` 目录。`media/`、`models/`、`profile/`、`.venv/` 全部不用带（可重建）。新机器上重新 `setup.cmd` + `douyin.cmd login` 扫码即可。
+
+---
+
+## 六、进阶（可选）
+
+### 本地大模型写摘要
+
+需要先装 [ollama](https://ollama.com)，然后：
+
+```bat
+ollama pull qwen3.5:9b
+```
+
+再跑 `scripts/build_summary.py`。没有 ollama 也能用，只是没有摘要，只有口播原文。
+
+显存建议 8GB 以上。本项目全部脚本默认就用 `qwen3.5:9b`（纠错 / 摘要 / 质检 / 关键帧四处都用它）。
+
+### 生成通读长卷
+
+```bat
+python scripts\build_kb.py
+```
+
+把几百条同主题的收藏合并成一个 `.md` 长卷，方便一次读完。
+
+---
+
+## 七、出问题了
+
+```bat
+python scripts\check_toolchain.py --verbose
+```
+
+按提示逐项排查。常见三类：
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `pip install` 报 numpy / ctranslate2 编译失败 | Python 版本不对 | 必须 3.11，重装 |
+| 同步报 `login_required` | 登录态过期 | `douyin.cmd login` 重扫 |
+| 转录报模型下载失败 | 网络 / 磁盘 | 检查 `models/` 空间，或设 `HF_ENDPOINT=https://hf-mirror.com` |
+| 关键帧抽不出来 | 没有 ffmpeg | `winget install Gyan.FFmpeg` 后重开终端 |

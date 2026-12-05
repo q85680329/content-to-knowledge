@@ -1,0 +1,962 @@
+#!/usr/bin/env python
+"""知识库构建器：把分类结果落成「文件夹 + 卷」，默认只规划不上传。
+
+为什么要单独一个 builder
+----------------------
+ima 有三条硬约束，决定了「先规划、后上传」是唯一安全的顺序：
+
+1. 没有 delete。夹建错了删不掉。
+2. 只有一级文件夹，且 move_knowledge 对文件夹无效。
+   文件归属只能在上传那一刻用 folder_id 决定，传完就改不了。
+3. 没有「更新文件内容」，只能改名，然后重新上传一份新的。
+
+所以每次上传都是一次不可逆的写入。这里把「判类 → 分卷 → 建夹 → 上传」
+拆成 dry-run 与 --apply 两段，dry-run 出来的计划先给人看，看对了再动手。
+
+结构
+----
+文件夹按「平台 + 用途 + 领域」命名，号段写死保证稳定（ima 改不了名）：
+
+    00-总览与综述        L1 综述、工具清单、正文样本
+    11-抖音-知识-音乐乐器  按领域分夹，只放「学知识」类
+    12-抖音-知识-AI与效率
+    13-抖音-知识-数码与工具
+    14-抖音-知识-设计与影像
+    15-抖音-知识-生活与形象
+    16-抖音-知识-户外与出行
+    17-抖音-购物与工具     按用途分夹，跨领域
+    18-抖音-灵感与娱乐
+    19-抖音-其他知识       小众领域合并区，将来长到 MIN_GROUP 会自动独立
+
+「智能生成」体现在：某个领域条数不够就不建夹，什么时候够了什么时候自动出现。
+号段不压缩，所以新夹出现不会让老夹的号变。
+
+接第二个平台时改哪里、号段怎么排、长文档为什么不能攒卷，见
+`docs/platform-bands.md`。当前脚本只处理抖音，十位号段写死在 GROUP_SLOT。
+
+用法
+----
+  python scripts/build_kb.py                 # dry-run，只出计划
+  python scripts/build_kb.py --remote         # 顺带查一次远端已有文件夹
+  python scripts/build_kb.py --apply          # 真建夹 + 真上传
+  python scripts/build_kb.py --apply --only 11-抖音-知识-音乐乐器
+  python scripts/build_kb.py --export         # 把卷写到 ima-export/ 但不联网
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import re
+import sqlite3
+import sys
+from collections import Counter, defaultdict
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.stdout.reconfigure(encoding="utf-8")
+
+from plan_structure import (  # noqa: E402
+    DOMAIN_CN,
+    DOMAIN_GROUP,
+    INTENT_CN,
+    classify,
+)
+
+# 用途只决定卷内分节顺序，不决定进不进 ima。
+# 旧写法要求「领域 + 用途」都判出来才收，结果 770 条领域判对的被误丢
+# （典型：「电脑必做的五个系统优化」领域=数码，用途判不出）。
+INTENT_SECTIONS = ("learn", "tool", "make", "buy", "unjudged", "inspire", "watch", "log")
+INTENT_SECTION_CN = {**INTENT_CN, "unjudged": "未标注用途"}
+
+ROOT = Path(__file__).resolve().parents[1]
+ROWS = ROOT / "scripts" / "rows.json"
+DB = ROOT / "config" / "state" / "catalog.sqlite3"
+OUT_DIR = ROOT / "ima-export"
+PLAN_FILE = OUT_DIR / "plan.json"
+# 上传台账：记每卷的内容指纹与远端 media_id，是「断点续传」和「内容更新」的唯一依据。
+# 不落这个文件，重跑就只能靠标题猜，猜错就是重复文件（ima 删不掉）。
+STATE_FILE = OUT_DIR / "upload-state.json"
+
+sys.path.insert(0, str(ROOT))
+from core import store  # noqa: E402
+
+# ---------------------------------------------------------------- 切卷参数
+MAX_ENTRIES = 600          # 单卷条数上限：ima 的检索在大文件上会变钝，600 条是实测可用的量级
+MAX_BYTES = 300_000        # 单卷字节上限：纯目录约 250 字节/条，600 条约 150KB；
+                           # 带正文的条目会迅速顶到这里，所以两个上限都要看
+MIN_GROUP = 25             # 一个领域不足这个数就不单独建夹，并进 19-其他知识
+MAX_TRANSCRIPT = 12_000    # 单条口播上限，超长转录截断，避免一条吃掉半卷
+
+# ---------------------------------------------------------------- 固定号段
+# 号段按远端实测状态写死（2026-12-03 核对）：
+#   11-AI与效率 / 12-音乐与乐器 / 13-数码与工具 / 17-购物与种草 已存在。
+# ima 没有删除，一个夹建错就永久占位，所以号只增不改、不压缩——
+# 漏掉的号空着，比让老夹换号安全。
+FOLDER_TOTAL = (0, "00-总览与综述")
+GROUP_SLOT = {
+    "AI与效率": 11,
+    "音乐乐器": 12,
+    "数码与工具": 13,
+    "设计与影像": 14,
+    "生活与形象": 15,
+    "户外与出行": 16,
+    "影视与读书": 18,
+    "体育与竞技": 19,
+}
+SLOT_BUY_TOOL = 17
+SLOT_OTHER = 20            # 装「条数不够单独建夹」的小领域，也留给以后的新平台溢出
+SLOT_REVIEW = 29           # 待复核隔离卷：幻觉/摘要抽检不合格的条目，不混入主卷
+
+# 夹名必须逐字匹配远端已存在的夹，差一个字就会建出同义重复夹（ima 删不掉）。
+# 远端实测：11-AI与效率 / 12-音乐与乐器 / 13-数码与工具 / 17-购物与种草。
+GROUP_TITLE = {
+    "AI与效率": "AI与效率",
+    "音乐乐器": "音乐与乐器",   # 远端用的是「与」，不是「音乐乐器」
+    "数码与工具": "数码与工具",
+    "设计与影像": "设计与影像",
+    "生活与形象": "生活与形象",
+    "户外与出行": "户外与出行",
+    "影视与读书": "影视与读书",
+    "体育与竞技": "体育与竞技",
+}
+# 17 号在远端叫「购物与种草」，沿用原名，避免同一件东西建出两个夹
+NAME_BUY_TOOL = "17-抖音-购物与种草"
+
+GROUP_DESC = {
+    "AI与效率": "大模型、智能体、编程、自动化工作流与效率工具",
+    "音乐乐器": "吉他、钢琴、声乐、编曲、混音、音源与效果器",
+    "数码与工具": "电脑硬件、外设、NAS、装机、游戏主机与软件工具",
+    "设计与影像": "平面与 UI 设计、PPT、剪辑、调色、拍摄运镜",
+    "生活与形象": "穿搭、护肤、家居、收纳、美食、手工、健身与健康",
+    "户外与出行": "露营、徒步、骑行、自驾、旅行路线与汽车",
+    "影视与读书": "电影剧集解说、观影记录、书籍与诗词文化",
+    "体育与竞技": "足球篮球、赛事、球员与体育资讯",
+}
+DESC_BUY_TOOL = "测评、开箱、平替、推荐、避坑、价格与链接"
+DESC_OTHER = "领域归属偏小众、样本还不足以单独建夹的内容"
+
+
+def human_bytes(n: int) -> str:
+    return f"{n / 1024:.0f} KB" if n < 1024 * 1024 else f"{n / 1024 / 1024:.1f} MB"
+
+
+def human_chars(n: int) -> str:
+    return f"{n / 10000:.1f} 万字" if n >= 10000 else f"{n} 字"
+
+
+# ---------------------------------------------------------------- 条目装载
+
+# rows.json 是早期导出的一次性快照，字段比 md 少（没 source_url、没时间），
+# 而且和库会各自漂移。现在改成：条目清单查 catalog.sqlite3，内容细节读 md，
+# 快照只作为历史文件留着，不再参与构建。
+_DESC_RE = re.compile(r"###\s*原始描述\s*\n+(.+?)(?:\n+##\s|\Z)", re.S)
+_TAG_RE = re.compile(r"#([^\s#@]+)")
+
+
+def _read_desc(path: Path) -> str:
+    """md 里「原始描述」那一段。读不到就回退空串，由调用方用标题兜底。"""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    hit = _DESC_RE.search(text)
+    return hit.group(1).strip() if hit else ""
+
+
+def _extract_tags(title: str, desc: str) -> list[str]:
+    """从标题与描述里提 # 话题，保序去重。
+
+    与旧快照的提取规则实测等价率 98.7%，42 条差异全是 `@小助手` 这类尾部噪声，
+    对分类结果的影响为 0（已逐条核对），所以直接采用这一版。
+    """
+    return list(dict.fromkeys(_TAG_RE.findall(f"{title or ''} {desc or ''}")))
+
+
+def load_rows() -> list[dict]:
+    """从编目库重建条目清单，字段与旧的 rows.json 兼容，额外带 collected。"""
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.row_factory = sqlite3.Row
+    items = conn.execute(
+        "select uid, native_id, title, author, bucket, note_path, first_seen, source_url"
+        " from items"
+    ).fetchall()
+    conn.close()
+
+    # P0 闸门：用户填在 review/01-敏感内容清单.md 的关键词黑名单。
+    # 抖音侧实测零敏感，默认空列表 = 全部放行；填了就按标题+正文命中排除。
+    from core.sensitive_filter import hits_blocklist, load_blocklist
+    blocklist = load_blocklist()
+
+    rows: list[dict] = []
+    for it in items:
+        note_path = Path(it["note_path"]) if it["note_path"] else None
+        title = (it["title"] or "").strip()
+        desc = _read_desc(note_path) if note_path else ""
+        if blocklist and hits_blocklist(title + " " + desc, blocklist):
+            continue
+        rows.append(
+            {
+                "file": note_path.name if note_path else "",
+                "native_id": str(it["native_id"]),
+                "title": title,
+                "author": it["author"] or "",
+                "desc": desc or title,
+                "tags": _extract_tags(title, desc or title),
+                "bucket": it["bucket"] or "",
+                "source_url": it["source_url"] or "",
+                # first_seen 是「我们抓到的时刻」，不是「用户收藏的时刻」。
+                # 抖音收藏页不暴露收藏时间，雪花 ID 推出来的发布时间又对不上，
+                # 所以只如实标注收录月份，不假装是发布时间。
+                "collected": (it["first_seen"] or "")[:7],
+            }
+        )
+    return rows
+
+
+# ---------------------------------------------------------------- 内容装载
+
+
+def load_content() -> dict[str, dict]:
+    """按 native_id 取源链接、口播全文与智能总结。没有就走纯目录条目。"""
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.row_factory = sqlite3.Row
+    out: dict[str, dict] = {}
+
+    for row in conn.execute(
+        "select native_id, source_url, author, bucket from items"
+        " where keep_status is null or keep_status != 'drop'"
+    ):
+        out[row["native_id"]] = {
+            "source_url": row["source_url"] or "",
+            "text": "",
+            "chars": 0,
+            "summary": "",
+            "points": "",
+            "value": "",
+            "tools": [],
+            "tags": "",
+        }
+
+    # 有纠错就用纠错版：原始 ASR 的错字会原封不动进 ima，检索和阅读都受影响
+    for row in conn.execute(
+        "select t.native_id, t.text, t.polished, t.chars, t.halluc_status from transcripts t"
+        " join items i on i.uid = t.uid"
+        " where t.status='ok' and t.chars > 0"
+        " and (i.keep_status is null or i.keep_status != 'drop')"
+    ):
+        slot = out.setdefault(row["native_id"], {})
+        body = (row["polished"] or "").strip() or (row["text"] or "")
+        slot["text"] = body
+        slot["chars"] = row["chars"] or 0
+        if row["halluc_status"] == "suspect":
+            slot["suspect_reason"] = "转录疑似幻觉/数字漂移，人工复核后回主卷"
+
+    # 摘要必须挂在「有正文」的条目上。2026-12-05 发现：40 条无口播条目的正文
+    # 被清空成 empty，摘要却仍是 ok，这条查询不看正文，于是渲染出一批
+    # 「只有摘要、没有正文」的条目 —— 摘要只能靠标题猜，等于假知识。
+    for row in conn.execute(
+        "select s.native_id, s.summary, s.points, s.value, s.tags, s.tools,"
+        " s.questions, s.concepts, s.evidence, s.faith_status"
+        " from summaries s join transcripts t on t.uid = s.uid"
+        " where s.status='ok' and t.status='ok' and coalesce(t.chars,0) > 0"
+        " and trim(coalesce(t.text,'')) != ''"
+    ):
+        slot = out.setdefault(row["native_id"], {})
+        slot["summary"] = row["summary"] or ""
+        slot["points"] = row["points"] or ""
+        slot["value"] = row["value"] or ""
+        slot["tags"] = row["tags"] or ""
+        slot["questions"] = [q for q in (row["questions"] or "").split("|") if q.strip()]
+        slot["evidence"] = row["evidence"] or ""
+        if row["faith_status"] == "suspect":
+            slot["suspect_reason"] = (
+                slot.get("suspect_reason") or "摘要忠实度抽检不合格，人工复核后回主卷"
+            )
+        for key in ("tools", "concepts"):
+            raw = row[key]
+            if raw:
+                try:
+                    slot[key] = json.loads(raw) or []
+                except (json.JSONDecodeError, TypeError):
+                    slot[key] = []
+    conn.close()
+    return out
+
+
+def related_map(entries: list[tuple[dict, dict]], top: int = 3) -> dict[int, list[int]]:
+    """夹内两两算标签重叠，返回 {夹内序号: [相关条目序号]}。
+
+    标签取摘要 tags（质量高）与采集 tags（覆盖广）的并集。判定用
+    「特异性共同标签 ≥1」：先统计标签频率，出现在 1/5 以上条目的大词
+    （ai、推荐这类）不参与判定，避免两个条目仅共有一个大词就乱连。
+    条目没有标签时不参与，开销 O(n²) 但单夹上限千级，亚秒级完成。
+    """
+    tagsets: list[set[str]] = []
+    for row, extra in entries:
+        merged: set[str] = set()
+        for src in (extra.get("tags") or "", row.get("tags") or []):
+            items = [t for t in str(src).split("|")] if isinstance(src, str) else src
+            for t in items or []:
+                t = t.strip()
+                if t:
+                    merged.add(t.lower())
+        tagsets.append(merged)
+
+    # 高频大词黑名单：比例超过 1/5 且绝对数量 ≥30 才算大词——
+    # 只看比例的话，小夹里 suno 出现 5 次也会被误当成大词剔除
+    freq: Counter[str] = Counter()
+    for s in tagsets:
+        freq.update(s)
+    n = max(len(tagsets), 1)
+    broad = {t for t, c in freq.items() if c * 5 >= n and c >= 30}
+
+    out: dict[int, list[int]] = {}
+    for i, a in enumerate(tagsets):
+        a_sig = a - broad
+        if not a_sig:
+            continue
+        scored: list[tuple[int, int]] = []
+        for j, b in enumerate(tagsets):
+            if i == j:
+                continue
+            shared = len(a_sig & (b - broad))
+            if shared >= 1:
+                scored.append((shared, j))
+        scored.sort(key=lambda x: -x[0])
+        if scored:
+            out[i] = [j + 1 for _, j in scored[:top]]  # 序号转夹内编号
+    return out
+
+
+# ---------------------------------------------------------------- 渲染
+
+
+def render_entry(index: int, row: dict, extra: dict) -> str:
+    """一条收藏的正文块。有总结先给总结，再给口播原文——顺序影响检索权重。"""
+    lines = [f"### {index:04d}｜{row['title'].strip() or '（无标题）'}", ""]
+
+    meta = [f"作者：{row.get('author') or '未知'}"]
+    if row.get("collected"):
+        meta.append(f"收录于 {row['collected']}")
+    if extra.get("chars"):
+        meta.append(f"口播 {extra['chars']} 字")
+    else:
+        meta.append("仅目录信息")
+    lines.append("- " + "　｜　".join(meta))
+    if extra.get("source_url"):
+        lines.append(f"- 原链接：{extra['source_url']}")
+    if extra.get("suspect_reason"):
+        lines.append(f"- ⚠ 待复核：{extra['suspect_reason']}")
+
+    # 「可能问什么」放在最前：ima 按文本召回，用户提问的措辞先出现在正文里
+    # 才能命中。这是 RAGFlow auto-question 的做法，顺序影响权重。
+    if extra.get("questions"):
+        lines += ["", "**可能问到**："] + [f"- {q.strip()}" for q in extra["questions"] if q.strip()]
+    if extra.get("summary"):
+        lines += ["", f"**讲了什么**：{extra['summary']}"]
+        points = [p for p in (extra.get("points") or "").split("|") if p.strip()]
+        if points:
+            lines += ["", "**要点**："] + [f"- {p.strip()}" for p in points]
+        if extra.get("concepts"):
+            rendered_c = "；".join(
+                f"{c.get('term')}：{c.get('def')}" if c.get("def") else str(c.get("term"))
+                for c in extra["concepts"]
+                if isinstance(c, dict) and c.get("term")
+            )
+            if rendered_c:
+                lines += ["", f"**概念**：{rendered_c}"]
+        if extra.get("value"):
+            lines += ["", f"**适合谁**：{extra['value']}"]
+        if extra.get("tools"):
+            rendered = "、".join(
+                f"{t.get('name')}（{t.get('use')}）" if t.get("use") else str(t.get("name"))
+                for t in extra["tools"]
+                if isinstance(t, dict) and t.get("name")
+            )
+            if rendered:
+                lines.append(f"**提到的工具**：{rendered}")
+
+    tags = row.get("tags") or []
+    if tags:
+        # 前面必须留空行：紧贴「- 原链接」会被 markdown 当成列表项的懒延续
+        lines += ["", f"**标签**：{'、'.join(tags)}"]
+    if extra.get("evidence"):
+        lines += ["", f"*依据：{extra['evidence']}，以上摘要为模型归纳，核对请看口播原文。*"]
+    if extra.get("related"):
+        # 相关条目（Reor 自动关联思路）：命中一条后能顺藤摸到同主题的其余条目
+        lines += ["", f"**相关条目**：{'、'.join(f'#{n:04d}' for n in extra['related'])}"]
+
+    if extra.get("text"):
+        body = extra["text"].strip()
+        truncated = len(body) > MAX_TRANSCRIPT
+        if truncated:
+            body = body[:MAX_TRANSCRIPT]
+        lines += ["", "**口播原文**：", "", body]
+        if truncated:
+            lines += ["", f"（原文共 {extra['chars']} 字，此处截断至 {MAX_TRANSCRIPT} 字）"]
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def split_volumes(entries: list[tuple[dict, dict, str]]) -> list[list[tuple[dict, dict, str]]]:
+    """切卷。先按上限算出「最少要几卷」，再均分。
+
+    贪心填满 600 条会把 707 条切成 600+107——第二卷薄得没法用，
+    检索时命中稀疏卷的机会也小。均分后两卷各 ~354 条，权重一致。
+    """
+    sizes = [len(item[2].encode("utf-8")) for item in entries]
+    total = sum(sizes)
+    if not entries:
+        return []
+    volumes_needed = max(
+        math.ceil(len(entries) / MAX_ENTRIES),
+        math.ceil(total / MAX_BYTES),
+        1,
+    )
+    target = total / volumes_needed
+
+    volumes: list[list[tuple[dict, dict, str]]] = []
+    current: list[tuple[dict, dict, str]] = []
+    current_bytes = 0
+    for item, size in zip(entries, sizes):
+        hard_limit = current and (len(current) >= MAX_ENTRIES or current_bytes + size > MAX_BYTES)
+        # 越过目标的一半就切，且给后面的卷留够位置
+        soft_limit = (
+            current
+            and current_bytes + size / 2 > target
+            and len(volumes) < volumes_needed - 1
+        )
+        if hard_limit or soft_limit:
+            volumes.append(current)
+            current, current_bytes = [], 0
+        current.append(item)
+        current_bytes += size
+    if current:
+        volumes.append(current)
+    return volumes
+
+
+# ---------------------------------------------------------------- 规划
+
+
+class Folder:
+    def __init__(self, slot: int, name: str, desc: str):
+        self.slot = slot
+        self.name = name
+        self.desc = desc
+        self.entries: list[tuple[dict, dict]] = []   # (row, extra)
+        self.volumes: list[dict] = []
+
+    @property
+    def count(self) -> int:
+        return len(self.entries)
+
+    @property
+    def with_body(self) -> int:
+        return sum(1 for _, e in self.entries if e.get("text"))
+
+
+# 采集残留：抖音在标题超长时会把后半截换成提示语，
+# 于是标题尾部挂上「……版本过低，升级后可展示全部信息」。
+# 292 条踩中这个，但前半截是真实内容（显卡散热、混音插件、吉他教学），
+# 所以只剥后缀不丢条目——整条丢掉等于白扔近 300 条干货。
+JUNK_TAIL = re.compile(r"[.…·\s]*版本过低[，,、]?\s*升级后可展示全部信息.*$")
+JUNK_MARKS = ("版本过低", "升级后可展示", "请升级", "当前版本不支持")
+SHORT_TITLE = 4
+
+
+def clean_row(row: dict) -> str:
+    """剥掉标题/标签尾部的提示语。返回剥掉的标记，空串表示本来干净。"""
+    hit = ""
+    for key in ("title", "desc"):
+        value = row.get(key)
+        if isinstance(value, str) and JUNK_TAIL.search(value):
+            hit = hit or "版本过低"
+            row[key] = JUNK_TAIL.sub("", value).strip()
+    cleaned = []
+    for tag in row.get("tags") or []:
+        if not isinstance(tag, str):
+            continue
+        if JUNK_TAIL.search(tag):
+            hit = hit or "版本过低"
+            tag = JUNK_TAIL.sub("", tag).strip()
+        if tag:
+            cleaned.append(tag)
+    row["tags"] = cleaned
+    return hit
+
+
+def junk_reason(row: dict) -> str:
+    """清洗后仍然不能用的才算脏数据。"""
+    title = (row.get("title") or "").strip()
+    for mark in JUNK_MARKS:
+        if mark in title:
+            return mark
+    if len(title) <= SHORT_TITLE:
+        return "标题过短"
+    return ""
+
+
+def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list[dict], list[dict]]:
+    folders: dict[int, Folder] = {
+        GROUP_SLOT[g]: Folder(
+            GROUP_SLOT[g], f"{GROUP_SLOT[g]}-抖音-{GROUP_TITLE.get(g, g)}", GROUP_DESC[g]
+        )
+        for g in GROUP_SLOT
+    }
+    folders[SLOT_BUY_TOOL] = Folder(SLOT_BUY_TOOL, NAME_BUY_TOOL, DESC_BUY_TOOL)
+    folders[SLOT_REVIEW] = Folder(
+        SLOT_REVIEW, f"{SLOT_REVIEW}-抖音-待复核",
+        "自动质检标记的待复核条目（转录疑似幻觉、纠错数字漂移、摘要忠实度抽检不合格）。"
+        "标记不删除，人工逐条确认后：没问题就把 items/transcripts 的标记状态改回，"
+        "下次重建自然回主卷；有问题直接 keep_status 改 drop。",
+    )
+
+    spill: list[tuple[dict, dict]] = []   # 条数不足 MIN_GROUP 的领域，最后并进 20
+    inbox: list[dict] = []
+    junk: list[dict] = []
+
+    for row in rows:
+        reason = junk_reason(row)
+        if reason:
+            junk.append(row)
+            continue
+
+        native_id = row.get("native_id") or str(row.get("file", "")).removeprefix(
+            "collection-"
+        ).removesuffix(".md")
+        extra = content.get(native_id) or {"source_url": "", "text": "", "chars": 0}
+        cls = row["_cls"]
+
+        # 质检 suspect 优先分流：幻觉/数字漂移/摘要忠实度不合格的条目
+        # 隔离进待复核卷，绝不混入主卷（ima 不可删，投错就是永久污染）
+        if extra.get("suspect_reason"):
+            folders[SLOT_REVIEW].entries.append((row, extra))
+            continue
+
+        # 判据只有一个：领域判得出来吗。领域判不出才进 inbox。
+        if not cls["domains"]:
+            inbox.append(row)
+            continue
+
+        intent = cls["intent"]
+        group = DOMAIN_GROUP.get(cls["domains"][0], "其他")
+
+        # 只有「真购物」才进 17。工具测评、素材模板都跟领域走——
+        # 它讲的是哪个领域，就该待在哪个领域的夹里。
+        # 旧写法把 tool/make 也倒进 17，结果 371 条工具测评塞满购物夹，
+        # 其中 228 条是 AI 工具，和 11 号严重重复（抽检直接抓出来的问题）。
+        if intent == "buy":
+            folders[SLOT_BUY_TOOL].entries.append((row, extra))
+            continue
+
+        target = folders.get(GROUP_SLOT.get(group, -1))
+        if target is None:
+            spill.append((row, extra))
+        else:
+            target.entries.append((row, extra))
+
+    # 小组并进 19：与其让 8 条户外独占一个夹、检索时永远命中不到，不如先合流
+    demoted: list[Folder] = []
+    for slot, folder in list(folders.items()):
+        if slot == SLOT_REVIEW:
+            continue  # 待复核夹条目再少也不并入其他——隔离的意义就在此
+        if folder.count and folder.count < MIN_GROUP:
+            demoted.append(folder)
+            spill.extend(folder.entries)
+            del folders[slot]
+
+    if spill:
+        other = Folder(SLOT_OTHER, f"{SLOT_OTHER}-抖音-其他", DESC_OTHER)
+        other.entries = spill
+        folders[SLOT_OTHER] = other
+
+    # 卷内排序：先按用途分节（教程 → 工具 → 购物 → 未标注 → 灵感娱乐），
+    # 节内「有正文优先 + 同作者相邻」。作者聚拢能让检索一次命中同一人的系列内容。
+    ordered = sorted(folders.values(), key=lambda f: f.slot)
+    for folder in ordered:
+        folder.entries.sort(
+            key=lambda pair: (
+                INTENT_SECTIONS.index(pair[0]["_cls"]["intent"])
+                if pair[0]["_cls"]["intent"] in INTENT_SECTIONS else 99,
+                0 if pair[1].get("text") else 1,
+                (pair[0].get("author") or "\uffff"),
+                pair[0].get("title") or "",
+            )
+        )
+        # 相关条目先按夹级序号算好，注入每条的 extra（渲染时按编号引用）
+        rmap = related_map(folder.entries)
+        for i, (row, extra) in enumerate(folder.entries):
+            if i in rmap:
+                extra["related"] = rmap[i]
+        blocks = [(row, extra, render_entry(i, row, extra))
+                  for i, (row, extra) in enumerate(folder.entries, 1)]
+        for vol_index, vol in enumerate(split_volumes(blocks), 1):
+            folder.volumes.append({"index": vol_index, "blocks": vol})
+
+    # 只保留有内容的夹
+    result = [f for f in ordered if f.count]
+    # 被降级的领域记下来，dry-run 里要说清楚去了哪
+    plan.demoted = demoted  # type: ignore[attr-defined]
+    return result, inbox, junk
+
+
+def volume_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
+    body_count = sum(1 for _, e, _ in vol["blocks"] if e.get("text"))
+    head = [
+        f"# {folder.name}-{vol['index']}",
+        "",
+        f"> {folder.desc}",
+        f"> 本卷 {len(vol['blocks'])} 条（第 {vol['index']}/{total_vols} 卷），"
+        f"其中 {body_count} 条带口播全文，其余为目录信息。",
+        f"> 条目编号按全夹连续，卷内按用途分节、同作者相邻。",
+        "",
+        "## 本卷目录",
+        "",
+    ]
+    for number, (row, extra, _) in enumerate(vol["blocks"], 1):
+        mark = "〔全文〕" if extra.get("text") else ""
+        # 用全角空格而不是「.」：markdown 会把 001. 解析成有序列表，编号被重排成 1.
+        head.append(f"{number:03d}　{row['title'].strip()[:56]} {mark}")
+    head += ["", "---", ""]
+
+    parts = ["\n".join(head)]
+    current = None
+    section_no = 0
+    for row, _, block in vol["blocks"]:
+        intent = row["_cls"]["intent"]
+        if intent != current:
+            # 同一个用途跨卷时，第二卷开头会再起一次标题，标「续」更清楚
+            section_no += 1
+            label = INTENT_SECTION_CN.get(intent, intent)
+            parts.append(f"\n## {'一二三四五六七八九十'[min(section_no - 1, 9)]}、{label}\n")
+            current = intent
+        parts.append(block)
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------- 输出
+
+
+def print_report(folders: list[Folder], inbox: list[dict], junk: list[dict],
+                 total: int, *, remote: dict[str, str] | None) -> None:
+    line = "=" * 74
+    print(line)
+    print(f"上传计划　生成于 {datetime.now():%Y-%m-%d %H:%M}")
+    print(line)
+    print(f"收藏总数 {total}")
+    planned = sum(f.count for f in folders)
+    print(f"进 ima {planned} 条（{planned / total * 100:.1f}%）")
+    print(f"留本地 inbox {len(inbox)} 条（{len(inbox) / total * 100:.1f}%）—— 领域判不出，不硬塞")
+    if junk:
+        reasons = Counter(junk_reason(r) for r in junk)
+        detail = "、".join(f"{k} {v}" for k, v in reasons.most_common())
+        print(f"剔除脏数据 {len(junk)} 条（{len(junk) / total * 100:.1f}%）—— {detail}")
+    print()
+
+    print(f"{'文件夹':<26}{'条数':>6}{'卷':>4}{'字节':>10}{'全文':>6}  状态")
+    print("-" * 74)
+    for folder in folders:
+        size = sum(len(volume_markdown(folder, v, len(folder.volumes)).encode()) for v in folder.volumes)
+        if remote is None:
+            state = "—"
+        else:
+            state = "已存在" if folder.name in remote else "新建"
+        print(f"{folder.name:<26}{folder.count:>6}{len(folder.volumes):>4}"
+              f"{human_bytes(size):>10}{folder.with_body:>6}  {state}")
+    print("-" * 74)
+    total_bytes = sum(
+        len(volume_markdown(f, v, len(f.volumes)).encode()) for f in folders for v in f.volumes
+    )
+    total_vols = sum(len(f.volumes) for f in folders)
+    print(f"{'合计':<26}{planned:>6}{total_vols:>4}{human_bytes(total_bytes):>10}"
+          f"{sum(f.with_body for f in folders):>6}")
+
+    demoted = getattr(plan, "demoted", [])
+    if demoted:
+        print("\n【条数不足已合流】")
+        for f in demoted:
+            print(f"  {f.name}（{f.count} 条 < {MIN_GROUP}）→ 并入 {SLOT_OTHER}-抖音-其他")
+
+    print("\n【卷明细】")
+    for folder in folders:
+        for vol in folder.volumes:
+            b = sum(len(x[2].encode()) for x in vol["blocks"])
+            body = sum(1 for _, e, _ in vol["blocks"] if e.get("text"))
+            print(f"  {folder.name}-{vol['index']}.md  "
+                  f"{len(vol['blocks']):>4} 条  {human_bytes(b):>8}  全文 {body}")
+
+    if inbox:
+        print(f"\n【inbox 抽样（共 {len(inbox)} 条，领域判不出）】")
+        for row in inbox[:8]:
+            c = row["_cls"]
+            intent = INTENT_SECTION_CN.get(c["intent"], c["intent"])
+            print(f"  [{intent}] {row['title'].strip()[:44]}")
+
+    if planned:
+        coverage = sum(f.with_body for f in folders) / planned * 100
+        print(f"\n【正文覆盖率】{coverage:.1f}%（{sum(f.with_body for f in folders)}/{planned}）　"
+              f"其余条目只有标题、作者、标签、链接，检索得到但答不出「讲了什么」")
+    print()
+
+
+def _load_state() -> dict:
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            pass
+    return {"volumes": {}, "failed": []}
+
+
+def _save_state(state: dict) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def _digest(path: Path) -> str:
+    """卷内容的指纹。只认内容，不认时间——改了措辞就是新版本。"""
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
+def sync_volumes(
+    folders: list[Folder],
+    kb_id: str,
+    ima,
+    remote: dict[str, str] | None,
+    conn: sqlite3.Connection,
+    *,
+    only: str = "",
+    force: bool = False,
+) -> dict:
+    """建夹 + 上传，带台账、归档与断点续传。
+
+    ima 没有「更新文件内容」，也没有 delete。所以内容变更只有一条路：
+    先把远端旧版改名成 `[归档] 原名`，同名位置空出来，再传新版。
+    rename 已实测生效（不是像 move 那样静默失败），这是这套方案成立的前提。
+    """
+    state = _load_state()
+    created: list[str] = []
+    uploaded: list[str] = []
+    archived: list[str] = []
+    unchanged: list[str] = []
+    failed: list[dict] = []
+    stamp = lambda: datetime.now().isoformat(timespec="seconds")  # noqa: E731
+
+    for folder in folders:
+        if only and only not in folder.name:
+            continue
+        folder_id = ima.ensure_folder(kb_id, folder.name, remote)
+        if folder.name not in (remote or {}):
+            created.append(folder.name)
+
+        # 拉一次该夹的现有标题，作为台账缺失时的兜底（历史手工上传的卷也在里面）
+        known: dict[str, str] = {}
+        try:
+            for it in ima.list_knowledge(kb_id, folder_id=folder_id, limit=200):
+                if it.get("media_id"):
+                    known[str(it.get("title") or "")] = str(it["media_id"])
+        except ima.ImaError as exc:
+            print(f"  ! 读取「{folder.name}」条目失败：{exc}")
+
+        for vol in folder.volumes:
+            path = OUT_DIR / f"{folder.name}-{vol['index']}.md"
+            title = path.stem
+            digest = _digest(path)
+            record = state["volumes"].get(title) or {}
+
+            if record.get("hash") == digest and record.get("media_id") and not force:
+                unchanged.append(title)
+                print(f"  = {title}（内容未变，跳过）")
+                continue
+
+            old_mid = record.get("media_id") or known.get(title)
+            if old_mid:
+                try:
+                    ima.rename_knowledge(kb_id, old_mid, f"[归档] {title}")
+                    archived.append(title)
+                except ima.ImaError as exc:
+                    print(f"  ! 归档 {title} 失败：{exc}（继续上传，可能出现同名）")
+
+            try:
+                media_id = ima.upload_markdown(
+                    kb_id, path, folder_id=folder_id, title=title, dedupe=False
+                )
+            except ima.ImaError as exc:
+                failed.append({"title": title, "error": str(exc), "at": stamp()})
+                print(f"  ✗ {title}：{exc}")
+                continue
+
+            if not media_id:
+                failed.append({"title": title, "error": "未返回 media_id", "at": stamp()})
+                print(f"  ✗ {title}：未返回 media_id")
+                continue
+
+            state["volumes"][title] = {
+                "hash": digest,
+                "media_id": media_id,
+                "folder_id": folder_id,
+                "folder": folder.name,
+                "at": stamp(),
+            }
+            uploaded.append(title)
+            _save_state(state)  # 每卷落一次盘，中途断电也能接着传
+            print(f"  + {title}（{len(vol['blocks'])} 条）")
+
+            try:
+                store.upsert_ima_items(
+                    conn,
+                    kb_id,
+                    [
+                        {
+                            "media_id": media_id,
+                            "title": title,
+                            "media_type": 11,
+                            "folder_info": {"folder_id": folder_id},
+                        }
+                    ],
+                )
+                conn.commit()
+            except Exception as exc:  # 记账失败不该回滚已经传上去的文件
+                print(f"  ! 记账失败 {title}：{exc}")
+
+    state["failed"] = failed
+    _save_state(state)
+    return {
+        "created": created,
+        "uploaded": uploaded,
+        "archived": archived,
+        "unchanged": unchanged,
+        "failed": failed,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--apply", action="store_true", help="真建夹、真上传")
+    parser.add_argument("--remote", action="store_true", help="查一次远端已有文件夹")
+    parser.add_argument("--only", default="", help="只处理名字含该串的文件夹")
+    parser.add_argument("--export", action="store_true", help="把卷写到 ima-export/，不联网")
+    parser.add_argument("--force", action="store_true",
+                        help="忽略台账里的内容指纹，强制重传（旧版会改名归档）")
+    args = parser.parse_args()
+
+    rows = load_rows()
+    content = load_content()
+
+    # 「收录于」只在真有区分度时才值钱。目前 3335 条是同一次抓取的，
+    # 全部显示「收录于 2026-12」等于没信息，还会挤占每条的元信息行。
+    # 一旦开始增量采集，月份出现差异，这个字段会自动恢复显示。
+    if len({r["collected"] for r in rows}) <= 1:
+        for row in rows:
+            row["collected"] = ""
+    stripped = 0
+    for row in rows:
+        if clean_row(row):
+            stripped += 1
+        row["_cls"] = classify(row)
+    if stripped:
+        print(f"已从 {stripped} 条标题里剥掉采集残留的「版本过低」后缀，条目保留\n")
+
+    folders, inbox, junk = plan(rows, content)
+
+    remote: dict[str, str] | None = None
+    kb_id = ""
+    if args.remote or args.apply:
+        import ima_openapi as ima
+
+        kbs = ima.list_addable_kb()
+        if not kbs:
+            print("没有可写知识库")
+            return 1
+        kb_id = str(kbs[0].get("id") or kbs[0].get("knowledge_base_id"))
+        remote = ima.list_folders(kb_id)
+        print(f"知识库：{kbs[0].get('name')}（{len(remote)} 个已有文件夹）\n")
+
+    print_report(folders, inbox, junk, len(rows), remote=remote)
+
+    # 计划落盘，apply 直接读它，避免两次运行之间 rows.json 变了导致不一致
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    PLAN_FILE.write_text(
+        json.dumps(
+            {
+                "generated_at": datetime.now().isoformat(timespec="seconds"),
+                "total": len(rows),
+                "kb_id": kb_id,
+                "folders": [
+                    {
+                        "slot": f.slot,
+                        "name": f.name,
+                        "desc": f.desc,
+                        "count": f.count,
+                        "with_body": f.with_body,
+                        "volumes": [
+                            {"file": f"{f.name}-{v['index']}.md", "count": len(v["blocks"])}
+                            for v in f.volumes
+                        ],
+                    }
+                    for f in folders
+                ],
+                "inbox": len(inbox),
+                "junk": len(junk),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    if args.export or args.apply:
+        written = 0
+        for folder in folders:
+            if args.only and args.only not in folder.name:
+                continue
+            for vol in folder.volumes:
+                text = volume_markdown(folder, vol, len(folder.volumes))
+                path = OUT_DIR / f"{folder.name}-{vol['index']}.md"
+                path.write_bytes(text.encode("utf-8"))  # 必须保留 LF
+                written += 1
+        print(f"已写出 {written} 个卷文件到 {OUT_DIR}")
+
+    if not args.apply:
+        print("dry-run 结束，未改动 ima。确认无误后加 --apply。")
+        return 0
+
+    import ima_openapi as ima
+
+    print("\n[上传] 逐卷比对台账与远端\n")
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(store.SCHEMA)
+    try:
+        result = sync_volumes(
+            folders, kb_id, ima, remote, conn, only=args.only, force=args.force
+        )
+    finally:
+        conn.close()
+
+    print(
+        f"\n建夹 {len(result['created'])} 个　"
+        f"上传 {len(result['uploaded'])} 个　"
+        f"归档旧版 {len(result['archived'])} 个　"
+        f"内容未变 {len(result['unchanged'])} 个　"
+        f"失败 {len(result['failed'])} 个"
+    )
+    for name in result["created"]:
+        print(f"  + 新建夹 {name}")
+    if result["failed"]:
+        print("\n失败清单已写入 upload-state.json，重跑会只补这部分：")
+        for item in result["failed"]:
+            print(f"  ✗ {item['title']}：{item['error']}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

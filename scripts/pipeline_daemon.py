@@ -1,0 +1,771 @@
+#!/usr/bin/env python
+"""常驻流水线：转录 → 摘要，反复推进直到全部完成。
+
+三个设计约束
+------------
+1. 单实例。绑定 127.0.0.1:18735 做互斥，端口被占说明已有实例在跑，
+   第二次启动直接退出。进程崩溃时 socket 由系统释放，不会留下死锁文件。
+2. 持续工作。不做夜间避让（用户 2026-12-03 明确要求跑到全部完成为止）；
+   与定时 automation 的并发冲突由 automation 端 transcriber_busy()
+   （refresh_new_favorites.py / backfill_image_urls.py，已改 PowerShell CIM
+   检测）在 automation 侧等待解决。
+3. 自愈。单轮失败不退出，记录后进入下一轮；连续多轮毫无进展才退出，
+   避免登录态失效时无意义地空转。
+
+日志追加到 logs/pipeline.log，可用 tail 实时看。
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8")
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from core.md_report import Report, clean_title  # noqa: E402
+
+PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
+DB = ROOT / "config" / "state" / "catalog.sqlite3"
+LOG_DIR = ROOT / "logs"
+LOG_FILE = LOG_DIR / "pipeline.log"
+LOCK_PORT = 18735
+
+MIN_FREE_GB = 5.0          # 磁盘剩余低于此值停止流水线，防止写满系统盘
+OLLAMA_HOST = "http://127.0.0.1:11434"
+TRASH_DIR = ROOT / "media" / "_trash"
+TRASH_KEEP_DAYS = 7        # 转录完的视频在 _trash 保留 7 天，过期归档
+LAST_BACKUP_FILE = ROOT / "config" / "state" / "last_backup.txt"  # 记录上次备份日期
+
+# 用户明确要求：不避让定时任务，流水线持续运行直至积压清零。
+# 与 23:30 夜间 automation 的冲突由其包装脚本的 transcriber_busy()（已改为
+# PowerShell CIM 检测）负责等待，流水线这边不做暂停。
+
+
+def cleanup_trash(now: datetime) -> None:
+    """把 _trash 里超过保留期的文件归档进 expired-YYYY-MM/ 子夹。
+
+    不直接删除——系统删除防护会把进程杀掉（transcribe_batch 的教训写在
+    它的 _trash 注释里）。物理清空由人工确认后批量执行，磁盘告警兜底。
+    """
+    if not TRASH_DIR.exists():
+        return
+    cutoff = time.time() - TRASH_KEEP_DAYS * 86400
+    try:
+        entries = [
+            p for p in TRASH_DIR.iterdir()
+            if p.is_file() and p.stat().st_mtime < cutoff
+        ]
+    except OSError:
+        return
+    if not entries:
+        return
+    expired_dir = TRASH_DIR / f"expired-{now:%Y-%m}"
+    moved = 0
+    try:
+        expired_dir.mkdir(exist_ok=True)
+        for path in entries:
+            try:
+                path.rename(expired_dir / path.name)
+                moved += 1
+            except OSError:
+                pass
+    except OSError:
+        return
+    if moved:
+        log(f"_trash 归档 {moved} 个过期文件到 {expired_dir.name}（保留期 {TRASH_KEEP_DAYS} 天已过，请人工清空释放磁盘）")
+
+
+def log(message: str) -> None:
+    """同时写 stdout 和日志文件。计划任务用 pythonw 启动时没有 stdout，
+    所以文件是唯一可靠的落点。"""
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{stamp}] {message}"
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except Exception:
+        pass
+
+
+def count_pending_images() -> int:
+    """待下载+OCR 的图文条目数。独立于转录三元组，不参与空转判定。"""
+    if not DB.exists():
+        return 0
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        return int(conn.execute(
+            "select count(*) from items where media_kind = 'image' "
+            "and image_urls != '' and image_urls is not null "
+            "and (image_ocr_status = '' or image_ocr_status is null)"
+        ).fetchone()[0])
+    except sqlite3.OperationalError:
+        # 迁移前的老库还没有 image_ocr_status 列
+        return 0
+    finally:
+        conn.close()
+
+
+def count_pending_keyframes() -> int:
+    """待关键帧 OCR 的视频（有正文转录完结 + 未做过 + 未被过滤）。
+    empty/skipped_no_video（无语音，多为音乐/壁纸类）排除——纯烧视觉调用；
+    drop 条目全链路排除口径一致。独立计数，不参与空转判定。"""
+    if not DB.exists():
+        return 0
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        return int(conn.execute(
+            """
+            select count(*) from items i
+            left join transcripts t on t.uid = i.uid
+            where i.media_kind = 'video'
+              and i.transcript_status = 'ok'
+              and coalesce(i.keep_status, '') != 'drop'
+              and (i.keyframe_status = '' or i.keyframe_status is null)
+            """
+        ).fetchone()[0])
+    except sqlite3.OperationalError:
+        return 0  # 老库没有 keyframe_status 列
+    finally:
+        conn.close()
+
+
+def count_pending_faith() -> int:
+    """待忠实度抽检的摘要。口径必须与 scripts/faithfulness_check.py 的
+    pending_count()/pick() 完全一致，否则守护永远等不到「抽检清零」。
+
+    口径（2026-12-04 修正）：
+    - 排除 drop 条目（不进知识库，抽检无意义）；
+    - 必须有可用转录（join transcripts），否则抽检脚本永远选不到这条，
+      计数卡在固定值 → 守护每轮都认为还有活干 → 空转到退出为止。
+    """
+    if not DB.exists():
+        return 0
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(summaries)").fetchall()}
+        if "faith_status" not in cols:
+            return 0  # 老库没这列，抽检脚本首次运行时会自动加
+        return int(conn.execute(
+            """
+            select count(*) from summaries s
+            join transcripts t on t.uid = s.uid and t.status = 'ok' and t.chars > 0
+            join items i on i.uid = s.uid
+            where s.status = 'ok'
+              and (s.faith_status = '' or s.faith_status is null)
+              and coalesce(i.keep_status, '') != 'drop'
+            """
+        ).fetchone()[0])
+    except sqlite3.OperationalError:
+        return 0
+    finally:
+        conn.close()
+
+
+def count_pending_filter() -> int:
+    """待知识价值审查的条目（未转录未审 + 已转录未审的存量补审）。"""
+    if not DB.exists():
+        return 0
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        return int(conn.execute(
+            "select count(*) from items where (keep_status = '' or keep_status is null) "
+            "and transcript_status in ('not_requested', 'ok', 'empty')"
+        ).fetchone()[0])
+    finally:
+        conn.close()
+
+
+# 摘要失败重试上限：与 scripts/summarize_batch.py 的 MAX_ATTEMPTS 一致。
+# 超过上限的条目已落 'gave_up' 终态（转人工），不再计入待摘要。
+SUMMARY_MAX_ATTEMPTS = 3
+
+
+def _stage_counts(conn: sqlite3.Connection) -> tuple[int, int]:
+    """(待纠错, 待摘要)——进度报告用，查询口径与 count_pending 一致。"""
+    to_polish = conn.execute(
+        """
+        select count(*) from transcripts t
+        where t.status = 'ok' and t.chars > 0
+          and t.polish_status in ('not_requested', 'failed')
+        """
+    ).fetchone()[0]
+    to_summarize = conn.execute(
+        """
+        select count(*) from transcripts t
+        where t.status = 'ok' and t.chars > 0
+          and not exists (
+              select 1 from summaries s where s.uid = t.uid and s.status = 'ok'
+          )
+          and not exists (
+              select 1 from summaries s where s.uid = t.uid
+                and s.status in ('failed', 'gave_up')
+                and coalesce(s.attempts, 0) >= ?
+          )
+        """,
+        (SUMMARY_MAX_ATTEMPTS,),
+    ).fetchone()[0]
+    return int(to_polish), int(to_summarize)
+
+
+def count_pending() -> tuple[int, int, int]:
+    """返回 (待转录, 待纠错, 待摘要)。摘要在纠错之后跑，读到的是干净文本。
+
+    待摘要口径与 scripts/summarize_batch.py 的 pick_rows 必须一致：
+    失败重试超上限（attempts >= MAX_ATTEMPTS）的条目已落 'gave_up' 终态、
+    转人工处理，不再计入——否则守护永远看到「待摘要不为 0」而反复空转。
+    """
+    if not DB.exists():
+        return 0, 0, 0
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        to_transcribe = conn.execute(
+            "select count(*) from items where transcript_status = 'not_requested' "
+            "and (keep_status is null or keep_status != 'drop')"
+        ).fetchone()[0]
+        to_polish = conn.execute(
+            """
+            select count(*) from transcripts t join items i on i.uid = t.uid
+            where t.status = 'ok' and t.chars > 0
+              and t.polish_status in ('not_requested', 'failed')
+              and coalesce(i.keep_status, '') != 'drop'
+        """
+        ).fetchone()[0]
+        to_summarize = conn.execute(
+            """
+            select count(*) from transcripts t join items i on i.uid = t.uid
+            where t.status = 'ok' and t.chars > 0
+              and coalesce(i.keep_status, '') != 'drop'
+              and not exists (
+                  select 1 from summaries s where s.uid = t.uid and s.status = 'ok'
+              )
+              and not exists (
+                  select 1 from summaries s where s.uid = t.uid
+                    and s.status in ('failed', 'gave_up')
+                    and coalesce(s.attempts, 0) >= ?
+              )
+            """,
+            (SUMMARY_MAX_ATTEMPTS,),
+        ).fetchone()[0]
+        return int(to_transcribe), int(to_polish), int(to_summarize)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 健康检查
+
+
+def check_disk() -> str | None:
+    """磁盘剩余不足时返回告警文案。写满磁盘会让 SQLite 损坏，这是硬红线。"""
+    try:
+        free_gb = shutil.disk_usage(ROOT).free / 1e9
+    except OSError:
+        return None
+    if free_gb < MIN_FREE_GB:
+        return f"磁盘剩余仅 {free_gb:.1f} GB（阈值 {MIN_FREE_GB}），停止流水线防写满。先清 media/_trash/"
+    return None
+
+
+def check_ollama() -> str | None:
+    """纠错/摘要依赖 ollama。不可达时告警，但不拦转录（转录不需要它）。"""
+    try:
+        urllib.request.urlopen(f"{OLLAMA_HOST}/api/tags", timeout=5)
+        return None
+    except Exception as exc:  # noqa: BLE001
+        return f"ollama 不可达（{exc}），纠错/摘要本轮跳过。启动方式：开始菜单打开 Ollama"
+
+
+def check_login_markers() -> str | None:
+    """扫最近日志找登录失效迹象。采集侧返回 login_required 说明登录态过期。"""
+    try:
+        text = LOG_FILE.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    tail = text[-20000:]
+    # 注意不能放"登录态"这种泛词：daemon 自己的无进展退出消息里就含它，
+    # 会让之后每次启动都误报登录失效（2026-12-04 01:18 实测踩坑）。
+    for marker in ("login_required", "登录已过期", "请先登录"):
+        if marker in tail:
+            return f"日志中出现「{marker}」，疑似抖音登录态失效。请运行 douyin.cmd login 后重启流水线"
+    return None
+
+
+def call(script: str, *args: str) -> int:
+    """每个子进程写独立日志，结束后把尾部并入主日志。
+
+    不能把 LOG_FILE 的句柄传给子进程：Windows 下句柄会被继承链锁住，
+    daemon 重启后再次 open(LOG_FILE, 'a') 就 PermissionError，子进程
+    启动即失败（2026-12-03 空转 439 轮的教训）。
+
+    2026-12-04 修复：并入主日志时只取「本次子进程新增的部分」。
+    原实现读 child_log 最后 3000 字节 —— 但同一文件里堆着历次运行的
+    历史输出，一旦本次输出较短（甚至为空），并进主日志的就是上几次的
+    旧内容，看起来像「脚本没跑」（忠实度抽检连续几轮「无输出」就是
+    这个假象）。现在用写入前的文件大小做基准，只取增量。
+    """
+    command = [str(PY), str(ROOT / "scripts" / script), *args]
+    child_log = LOG_DIR / f"child-{Path(script).stem}.log"
+    log(f"执行 {script} {' '.join(args)}（详情 logs/{child_log.name}）")
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(child_log, "a", encoding="utf-8") as handle:
+            handle.write(f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} ===\n")
+            handle.flush()
+            # 增量起点必须取在**写完分隔行之后**：
+            # 否则这行分隔符本身会被算成「本次子进程的输出」，
+            # 于是「子进程零输出」永远被它遮住，rc 诊断永远不触发
+            # （2026-12-05：关键帧/忠实度/纠错三个阶段连续多轮
+            #  「只剩一行时间戳」，就是因为这里取错了位置）。
+            offset = handle.tell()
+            result = subprocess.run(
+                command,
+                cwd=str(ROOT),
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                timeout=7200,
+            )
+        # 把「本次子进程新增的输出」并入主日志，保留可追溯性
+        try:
+            with open(child_log, "rb") as fh:
+                fh.seek(offset)
+                new_text = fh.read().decode("utf-8", errors="replace")
+            lines = [ln for ln in new_text.splitlines() if ln.strip()]
+            if lines:
+                for line in lines[-40:]:
+                    log("  | " + line)
+            else:
+                # 零输出必须带上 rc 和字节数：否则「脚本瞬间返回且什么都没打印」
+                # 与「脚本根本没跑」在日志里长得一模一样，排查时只能靠猜
+                # （2026-12-05 关键帧连续多轮「无进展」就是这个盲区耽误的）。
+                log(f"  | （{script} 本次无输出，rc={result.returncode}，"
+                    f"写入 {len(new_text)} 字节）")
+        except OSError:
+            pass
+        return result.returncode
+    except subprocess.TimeoutExpired:
+        log(f"{script} 超过 2 小时被强制结束")
+        return 1
+    except Exception as exc:  # 任何异常都不该中断常驻循环
+        log(f"{script} 异常 {type(exc).__name__}: {exc}")
+        return 1
+
+
+def acquire_lock() -> socket.socket | None:
+    """绑定 18735 做单实例互斥。拿不到就说明已有实例在跑。
+
+    关键：Windows 上不能设 SO_REUSEADDR。
+    Windows 的 SO_REUSEADDR 语义和 POSIX 不同——它允许新 socket
+    抢占已被其他 socket 监听的地址（POSIX 只对 TIME_WAIT 生效）。
+    实测：设了它，第二个守护进程 bind 18735 依然成功，
+    两个实例同时跑、互相抢数据库写锁、互相 kill 对方的工作。
+    不设它，bind 在端口被占时必然失败，互斥才真正成立。
+    """
+    guard = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        guard.bind(("127.0.0.1", LOCK_PORT))
+        guard.listen(1)
+        return guard
+    except OSError:
+        guard.close()
+        return None
+
+
+def maybe_daily_backup(now: datetime) -> None:
+    """每天第一轮做一次数据库快照（backup_db.py 在线备份，并发安全）。"""
+    today = f"{now:%Y-%m-%d}"
+    try:
+        if LAST_BACKUP_FILE.exists() and LAST_BACKUP_FILE.read_text(
+            encoding="utf-8"
+        ).strip() == today:
+            return
+        LAST_BACKUP_FILE.parent.mkdir(parents=True, exist_ok=True)
+        rc = call("backup_db.py")
+        if rc == 0:
+            LAST_BACKUP_FILE.write_text(today, encoding="utf-8")
+            log(f"数据库每日快照完成（{today}）")
+        else:
+            log("⚠ 数据库备份失败（详见上方输出），明天重试")
+    except Exception as exc:  # noqa: BLE001
+        log(f"⚠ 数据库备份异常：{exc}")
+
+
+PROGRESS_REPORT = ROOT / "output" / "流水线进度报告.md"   # 每轮覆盖更新
+REPORT_FAILED_LIMIT = 80   # 清单最多列多少条失败，超出只给总数
+SELFCHECK_SCRIPT = ROOT / "scripts" / "selfcheck.py"
+SELFCHECK_LOG = LOG_DIR / "selfcheck.log"
+
+
+def run_selfcheck() -> str | None:
+    """每轮跑一次项目自检（口径一致性 / 状态机 / 数值边界 / 互斥语义）。
+
+    为什么放进守护：口径不一致是本项目最隐蔽的 bug 类型——
+    守护以为还有活干、脚本却选不到那批数据，于是空转到退出为止。
+    把自检挂进主循环，等于给「口径漂移」装了个自动报警器。
+
+    只读，不改任何数据状态；失败只记录，不影响流水线继续跑。
+    """
+    if not SELFCHECK_SCRIPT.exists():
+        return None
+    try:
+        proc = subprocess.run(
+            [str(PY), str(SELFCHECK_SCRIPT)],
+            cwd=str(ROOT), capture_output=True, timeout=180,
+        )
+        out = (proc.stdout or b"").decode("utf-8", errors="ignore")
+        err = (proc.stderr or b"").decode("utf-8", errors="ignore")
+        try:
+            with SELFCHECK_LOG.open("a", encoding="utf-8") as fh:
+                fh.write(f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} ===\n")
+                fh.write(out)
+                if err.strip():
+                    fh.write(err)
+        except OSError:
+            pass
+        if proc.returncode == 0:
+            summary = ""
+            for line in out.splitlines():
+                if line.startswith("合计"):
+                    summary = line.strip()
+                    break
+            return f"自检通过（{summary}）"
+        fails = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("✗")]
+        detail = "；".join(fails[:3]) or f"rc={proc.returncode}"
+        return f"自检未通过：{detail}"
+    except subprocess.TimeoutExpired:
+        return "自检超时（>180s）"
+    except Exception as exc:  # noqa: BLE001
+        return f"自检异常：{type(exc).__name__}: {exc}"
+
+
+def write_progress_report(round_no: int) -> None:
+    """每轮结束把成功/失败/待办快照落盘——中途取消也有清单可看。
+
+    覆盖式更新（不是追加），始终反映最新一轮的状态；
+    全量历史在 logs/pipeline.log，最终清单由 final_report.py 出。
+
+    排版走 core.md_report 的统一规范：报告开头有更新时间与一句话结论，
+    失败清单清洗掉 hashtag 噪声，手机上能直接看。
+    """
+    try:
+        conn = sqlite3.connect(DB, timeout=30)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute(
+            "select transcript_status, count(*) from items group by transcript_status"
+        )
+        item_stats = dict(cur.fetchall())
+        cur.execute(
+            """select t.uid, t.error, i.title, i.author, length(t.text) as chars,
+                      i.transcript_status
+               from transcripts t join items i on i.uid = t.uid
+               where t.status = 'failed'
+                 -- filtered = 已被价值过滤剔除（购物/娱乐），不是失败，
+                 -- 不该出现在失败清单里吓人（实测 415 条全属此类）
+                 and i.transcript_status != 'filtered'
+               order by t.uid limit ?""",
+            (REPORT_FAILED_LIMIT,),
+        )
+        failed_rows = cur.fetchall()
+        cur.execute(
+            """select count(*) from transcripts t join items i on i.uid = t.uid
+               where t.status = 'failed' and i.transcript_status != 'filtered'"""
+        )
+        failed_total = cur.fetchone()[0]
+        cur.execute("select coalesce(sum(chars),0) from transcripts where status='ok'")
+        total_chars = cur.fetchone()[0]
+        to_polish, to_summarize = _stage_counts(conn)
+        conn.close()
+
+        ok = item_stats.get("ok", 0)
+        empty = item_stats.get("empty", 0)
+        skipped = item_stats.get("skipped_no_video", 0)
+        filtered = item_stats.get("filtered", 0)
+        failed = item_stats.get("failed", 0)
+        pending = item_stats.get("not_requested", 0)
+        processed = ok + empty + skipped
+        pending_all = (pending + to_polish + to_summarize
+                       + count_pending_images() + count_pending_keyframes()
+                       + count_pending_faith())
+
+        rep = Report(
+            "流水线进度报告",
+            summary=(f"待办 {pending_all} 条｜已转录 {processed} 条"
+                     f"（{total_chars} 字）｜价值过滤剔除 {filtered} 条"
+                     f"｜失败待重试 {failed_total} 条"),
+        )
+        rep.h2("总览")
+        rep.table(
+            ["环节", "数量", "说明"],
+            [
+                ["已转录", f"{ok} 条", f"共 {total_chars} 字"],
+                ["无语音", f"{empty} 条", "纯音乐/无人声，已排除"],
+                ["无视频", f"{skipped} 条", "图文/图集"],
+                ["价值过滤剔除", f"{filtered} 条", "购物/娱乐/低价值，不进知识库"],
+                ["待转录", f"{pending} 条", f"含标记失败 {failed} 条"],
+                ["待纠错", f"{to_polish} 条", "模型改写正文"],
+                ["待摘要", f"{to_summarize} 条", "写索引卡片"],
+                ["待图片OCR", f"{count_pending_images()} 条", "图集文字"],
+                ["待关键帧", f"{count_pending_keyframes()} 条", "视频画面补信息"],
+                ["待忠实度抽检", f"{count_pending_faith()} 条", "10% 抽样校验"],
+            ],
+        )
+
+        rep.h2("失败清单（可重试，守护每波自动重置重跑）")
+        if failed_rows:
+            rows = []
+            for row in failed_rows:
+                rows.append([
+                    clean_title(row["title"] or ""),
+                    (row["author"] or "")[:20],
+                    (row["error"] or "")[:70],
+                ])
+            rep.table(["标题", "作者", "原因"], rows)
+            if failed_total > len(failed_rows):
+                rep.para(f"共 {failed_total} 条失败，上面只列了前 {len(failed_rows)} 条。")
+        else:
+            rep.para("当前无失败条目 ✅")
+
+        rep.h2("日志索引")
+        rep.bullets([
+            "主日志：`logs/pipeline.log`",
+            "转录：`logs/child-transcribe_batch.log`｜纠错：`logs/child-polish_transcript.log`",
+            "摘要：`logs/child-summarize_batch.log`｜知识库：`logs/child-build_kb.log`",
+            "看护：`logs/supervisor.log`｜自检：`logs/selfcheck.log`",
+        ])
+        rep.next_steps([
+            "在手机面板的「待复核」页处理质检存疑条目",
+            "全部加工完成后手动跑一次 `build_kb.py --export` 重建知识库卷",
+        ])
+        rep.write(PROGRESS_REPORT)
+    except Exception as exc:  # noqa: BLE001
+        log(f"⚠ 进度报告写入失败：{exc}")
+
+
+def diagnose_stall() -> str | None:
+    """停滞归因：返回「硬故障原因」，None = 没有硬故障。
+
+    硬故障只有两类（都需要人工介入）：
+      1. 登录态失效——采集侧返回 login_required 等标记；
+      2. 磁盘红线——剩余空间不足，继续跑会写满盘导致 SQLite 损坏。
+
+    其余停滞（个别条目反复失败、某个阶段卡在少数坏数据上）都不算硬故障：
+    退出只会让整条流水线停摆，代价远大于继续跑。
+    """
+    return check_disk() or check_login_markers()
+
+
+def run(args: argparse.Namespace) -> int:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+    guard = acquire_lock()
+    if guard is None:
+        log("已有实例在运行（端口 18735 被占用），本次退出")
+        return 0
+
+    os.environ.setdefault("DOUYIN_FAVORITES_PROFILE_DIR", str(ROOT / "profile"))
+    os.environ.setdefault("HF_HUB_CACHE", str(ROOT / "models"))
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+    log("=" * 60)
+    log("常驻流水线启动")
+    stall_rounds = 0
+    round_no = 0
+
+    while True:
+        now = datetime.now()
+
+        # 健康检查：磁盘是硬红线，登录失效继续跑只会空转，都直接停
+        cleanup_trash(now)
+        maybe_daily_backup(now)
+        alert = check_disk() or check_login_markers()
+        if alert:
+            log(f"⚠ 告警：{alert}")
+            guard.close()
+            return 1
+
+        to_transcribe, to_polish, to_summarize = count_pending()
+        to_images = count_pending_images()
+        to_keyframes = count_pending_keyframes()
+        to_faith = count_pending_faith()
+        round_no += 1
+        log(f"第 {round_no} 轮：待转录 {to_transcribe} 条，待纠错 {to_polish} 条，"
+            f"待摘要 {to_summarize} 条，待图片OCR {to_images} 条，待关键帧 {to_keyframes} 条，"
+            f"待忠实度抽检 {to_faith} 条")
+
+        # 每轮自检：口径漂移是最隐蔽的 bug 类型，挂进主循环能自动发现
+        selfcheck_msg = run_selfcheck()
+        if selfcheck_msg:
+            log(selfcheck_msg)
+
+        if (to_transcribe == 0 and to_polish == 0 and to_summarize == 0
+                and to_images == 0 and to_keyframes == 0 and to_faith == 0
+                and count_pending_filter() == 0):
+            # 全部加工完成：先重建卷（新字段/新OCR内容进 md），再退出。
+            # 卷重建失败不阻塞退出——明天交付前还会手动重建一次兜底。
+            log("全部加工完成，自动重建 ima 卷…")
+            rc = call("build_kb.py", "--export")
+            if rc == 0:
+                log("卷重建完成，流水线退出")
+            else:
+                log("⚠ 卷重建失败（详见 logs/child-build_kb.log），流水线退出；交付前请手动补跑 build_kb --export")
+            write_progress_report(round_no)
+            guard.close()
+            return 0 if rc == 0 else 1
+
+        progressed = False
+        any_call_ok = False  # 至少有一个子进程正常跑完；全失败时即便计数动了也是假象
+
+        # 知识价值审查：转录前先判类型（购物/娱乐/无效 → drop），省下 GPU
+        # 转录成本；drop 条目全链路排除（转录/kb/投递）。审查无输出不判进展。
+        # --limit 400：实测 200 条仅 ~2 分钟，限额是唯一瓶颈（2026-12-04 提速设计）。
+        to_filter = count_pending_filter()
+        if to_filter > 0:
+            rc = call("quality_filter.py", "--limit", "400")
+            any_call_ok = any_call_ok or rc == 0
+            after = count_pending_filter()
+            if after < to_filter:
+                progressed = True
+                log(f"价值审查推进 {to_filter - after} 条，剩余 {after} 条")
+
+        if to_transcribe > 0:
+            before = to_transcribe
+            rc = call("transcribe_batch.py", "--limit", "300", "--max-minutes", str(args.transcribe_minutes),
+                      "--rm-media")
+            any_call_ok = any_call_ok or rc == 0
+            after, _, _ = count_pending()
+            if after < before:
+                progressed = True
+                log(f"转录推进 {before - after} 条，剩余 {after} 条")
+            else:
+                log("转录本轮无进展")
+
+        # 图片下载 + OCR：轻量，只处理已有图地址的条目。不做完成判定——
+        # 图地址靠 backfill_image_urls.py 单独补（要开浏览器，不能与转录并发）。
+        to_images = count_pending_images()
+        if to_images > 0:
+            rc = call("download_albums.py", "--limit", "60")
+            any_call_ok = any_call_ok or rc == 0
+            after = count_pending_images()
+            if after < to_images:
+                progressed = True
+                log(f"图片OCR推进 {to_images - after} 条，剩余 {after} 条")
+            else:
+                log("图片OCR本轮无进展")
+
+        _, to_polish, _ = count_pending()
+        ollama_alert = check_ollama() if (to_polish or to_summarize) else None
+        if ollama_alert:
+            log(f"⚠ 告警：{ollama_alert}")
+        if to_polish > 0 and not ollama_alert:
+            before = to_polish
+            rc = call("polish_transcript.py")
+            any_call_ok = any_call_ok or rc == 0
+            _, after, _ = count_pending()
+            if after < before:
+                progressed = True
+                log(f"纠错推进 {before - after} 条，剩余 {after} 条")
+            else:
+                log("纠错本轮无进展")
+
+        _, _, to_summarize = count_pending()
+        if to_summarize > 0 and not ollama_alert:
+            rc = call("summarize_batch.py", "--limit", "400", "--max-minutes", str(args.summarize_minutes))
+            any_call_ok = any_call_ok or rc == 0
+            _, after, _ = count_pending()
+            if after < to_summarize:
+                progressed = True
+                log(f"摘要推进 {to_summarize - after} 条，剩余 {after} 条")
+            else:
+                log("摘要本轮无进展")
+
+        # 摘要忠实度抽检：10% 抽样验证摘要没有编造原文没有的内容。
+        # suspect 由 build_kb 挪进待复核卷，不混主卷。跟着摘要阶段跑。
+        # --limit 200：单条 ~1.5s，积压 2264 条曾是最大轮数瓶颈（2026-12-04 提速设计）。
+        to_faith = count_pending_faith()
+        if to_faith > 0 and not ollama_alert:
+            rc = call("faithfulness_check.py", "--limit", "200")
+            any_call_ok = any_call_ok or rc == 0
+            after = count_pending_faith()
+            if after < to_faith:
+                progressed = True
+                log(f"忠实度抽检推进 {to_faith - after} 条，剩余 {after} 条")
+
+        # 关键帧 OCR：转录完的视频从画面补信息（PPT/参数表 whisper 拿不到）。
+        # 轻量（ffmpeg + 视觉模型），跟在摘要后面；count 不进空转判定。
+        to_keyframes = count_pending_keyframes()
+        if to_keyframes > 0 and not ollama_alert:
+            # --all：守护按字数升序全量消化（脚本默认只挑<150字的优先批次）
+            # --limit 200：实测 80 条仅 ~3.5 分钟，限额是唯一瓶颈（2026-12-04 提速设计）。
+            rc = call("generate_video_keyframes.py", "--limit", "200", "--all")
+            any_call_ok = any_call_ok or rc == 0
+            after = count_pending_keyframes()
+            if after < to_keyframes:
+                progressed = True
+                log(f"关键帧OCR推进 {to_keyframes - after} 条，剩余 {after} 条")
+            else:
+                log("关键帧OCR本轮无进展")
+
+        if progressed and any_call_ok:
+            stall_rounds = 0
+        else:
+            stall_rounds += 1
+            log(f"连续 {stall_rounds} 轮无进展")
+            # 停滞归因：区分「真的登录态失效」和「个别条目反复失败」。
+            #
+            # 2026-12-04 的严重教训：待摘要队列只剩 1 条时，它的 JSON 被
+            # num_predict 截断而解析失败 → 该阶段「无进展」→ 3 轮后守护
+            # 判定「登录态失效」并退出。但登录态一直正常，登录态失效的
+            # 判据（check_login_markers）也从未触发。整条流水线因为一条
+            # 坏数据停摆，是最坏的一种故障。
+            #
+            # 正确做法：只有「登录态失效」或「磁盘红线」这类硬故障才退出；
+            # 其余停滞先看是不是个别条目反复失败——那就修那一类问题，
+            # 而不是把整个管道停掉。
+            if stall_rounds >= 3:
+                reason = diagnose_stall()
+                if reason:
+                    # 硬故障：登录态失效 / 磁盘红线 —— 必须停，等人工处理
+                    log(f"⚠ 告警：{reason}")
+                    log("请检查 logs/pipeline.log 与 douyin.cmd login")
+                    write_progress_report(round_no)
+                    guard.close()
+                    return 1
+                # 非硬故障：个别条目反复失败导致某阶段卡住。
+                # 退出只会让整条流水线停摆（代价远大于继续跑），
+                # 所以不退出，只降频等待，留出人工修脚本/清数据的时间。
+                log("连续 3 轮无进展，但未检测到登录态失效/磁盘告警。")
+                log("多为个别条目反复失败导致该阶段卡住——不退出，"
+                    "降频到 10 分钟一轮继续跑，等待人工修数据。")
+                stall_rounds = 0
+                write_progress_report(round_no)
+                time.sleep(600)
+                continue
+            time.sleep(120)
+
+        write_progress_report(round_no)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="抖音知识库常驻流水线")
+    parser.add_argument("--transcribe-minutes", type=float, default=55, help="单轮转录时间上限")
+    parser.add_argument("--summarize-minutes", type=float, default=40, help="单轮摘要时间上限")
+    return parser
+
+
+if __name__ == "__main__":
+    raise SystemExit(run(build_parser().parse_args()))

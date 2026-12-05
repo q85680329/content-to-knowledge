@@ -1,0 +1,242 @@
+#!/usr/bin/env python
+"""把本地流水线进度快照上报到云端，供手机/网页面板实时查看。
+
+为什么需要
+----------
+管道跑在你自己电脑上（笔记本关机就停），管理面板却托管在云端
+（douyin-kb-admin.app.workbuddy.host）。云端网页读不到你本机的 localhost，
+所以「网页看实时进度」唯一的路是：本机主动把快照推到云端，面板轮询拉取。
+
+推什么
+------
+每次调用把下面这些读成一个 JSON 快照 POST 到云端 events 表，
+kind='progress'（与既有的 kind='sync'/'alert' 并列，互不干扰）：
+
+  counts   各环节待办数（转录/纠错/摘要/抽检/关键帧/价值审查）
+  rates    最近 1 小时的推进速率（条/小时），用来判断「还在动还是卡住了」
+  latest   当前正在跑的子脚本 + 最近几行日志尾部
+  health   磁盘剩余、ollama 可达性、守护是否存活
+
+幂等：只追加新快照，不覆盖历史。面板取最新一条。
+失败只记本地日志，绝不影响流水线主流程。
+
+用法：
+  python scripts/publish_progress.py            # 上报一次
+  python scripts/publish_progress.py --loop 60  # 每 60 秒上报一次（常驻）
+  python scripts/publish_progress.py --dry-run  # 只打印快照内容
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DB = ROOT / "config" / "state" / "catalog.sqlite3"
+LOG_DIR = ROOT / "logs"
+sys.stdout.reconfigure(encoding="utf-8")
+
+CLOUD_ENDPOINT = "https://douyin-kb-admin.app.workbuddy.host"
+CLOUD_KEY = "wbpk_XwqGmW7zA25MSYh9jmIuEK_zimQFJ7oE5vhMn7l2Pnu0M7hPoAHILVs"
+
+
+def log(msg: str) -> None:
+    print(f"[{datetime.now():%m-%d %H:%M:%S}] {msg}", flush=True)
+
+
+def _scalar(conn: sqlite3.Connection, sql: str, params=()) -> int:
+    try:
+        return int(conn.execute(sql, params).fetchone()[0])
+    except Exception:
+        return 0
+
+
+def collect_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    """各环节待办数。口径与 pipeline_daemon.count_pending* 完全一致。"""
+    return {
+        "待转录": _scalar(conn, """
+            select count(*) from items where transcript_status='not_requested'
+              and (keep_status is null or keep_status != 'drop')"""),
+        "待纠错": _scalar(conn, """
+            select count(*) from transcripts t join items i on i.uid=t.uid
+            where t.status='ok' and t.chars>0
+              and t.polish_status in ('not_requested','failed')
+              and coalesce(i.keep_status,'')!='drop'"""),
+        "待摘要": _scalar(conn, """
+            select count(*) from transcripts t join items i on i.uid=t.uid
+            where t.status='ok' and t.chars>0 and coalesce(i.keep_status,'')!='drop'
+              and not exists (select 1 from summaries s where s.uid=t.uid and s.status='ok')"""),
+        "待价值审查": _scalar(conn, """
+            select count(*) from items
+            where (keep_status='' or keep_status is null)
+              and transcript_status in ('not_requested','ok','empty')"""),
+        "待忠实度抽检": _scalar(conn, """
+            select count(*) from summaries s
+            join transcripts t on t.uid=s.uid and t.status='ok' and t.chars>0
+            join items i on i.uid=s.uid
+            where s.status='ok' and (s.faith_status='' or s.faith_status is null)
+              and coalesce(i.keep_status,'')!='drop'"""),
+        "待关键帧": _scalar(conn, """
+            select count(*) from items i
+            where i.media_kind='video' and i.transcript_status='ok'
+              and coalesce(i.keep_status,'')!='drop'
+              and (i.keyframe_status='' or i.keyframe_status is null)"""),
+        "已转录": _scalar(conn, "select count(*) from items where transcript_status='ok'"),
+        "已摘要": _scalar(conn, "select count(*) from summaries where status='ok'"),
+        "价值过滤剔除": _scalar(conn, "select count(*) from items where keep_status='drop'"),
+        "待复核": _scalar(conn, """
+            select count(*) from summaries s join items i on i.uid=s.uid
+            where s.status='ok' and s.faith_status='suspect'
+              and coalesce(i.keep_status,'')!='drop'""")
+              + _scalar(conn, """
+            select count(*) from transcripts t join items i on i.uid=t.uid
+            where t.halluc_status='suspect' and coalesce(i.keep_status,'')!='drop'"""),
+    }
+
+
+def collect_rates(conn: sqlite3.Connection) -> dict[str, int]:
+    """最近 1 小时的推进速率（条/小时）。用来判断「还在动」还是「卡住了」。"""
+    one_hour = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
+    return {
+        "转录条/时": _scalar(conn,
+            "select count(*) from transcripts where created_at>=?", (one_hour,)),
+        "摘要条/时": _scalar(conn,
+            "select count(*) from summaries where created_at>=?", (one_hour,)),
+        "抽检条/时": _scalar(conn,
+            "select count(*) from summaries where faith_status!='' "
+            "and created_at>=?", (one_hour,)),
+    }
+
+
+def _tail(path: Path, lines: int = 12) -> list[str]:
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    return [ln for ln in text.splitlines() if ln.strip()][-lines:]
+
+
+def collect_latest() -> dict:
+    """当前正在跑什么 + 最近日志。"""
+    active: list[dict] = []
+    for child in sorted(LOG_DIR.glob("child-*.log")):
+        try:
+            age = time.time() - child.stat().st_mtime
+        except OSError:
+            continue
+        if age < 300:   # 5 分钟内更新过 = 正在跑
+            active.append({
+                "script": child.stem.replace("child-", ""),
+                "秒前更新": int(age),
+                "尾部": _tail(child, 6),
+            })
+    pipeline_tail = _tail(LOG_DIR / "pipeline.log", 10)
+    return {
+        "进行中": active,
+        "流水线日志": pipeline_tail,
+    }
+
+
+def collect_health() -> dict:
+    """磁盘、ollama、守护存活。"""
+    import shutil
+    try:
+        free_gb = round(shutil.disk_usage(ROOT).free / 1e9, 1)
+    except OSError:
+        free_gb = -1
+    ollama_ok = False
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=4) as r:
+            ollama_ok = r.status == 200
+    except Exception:
+        ollama_ok = False
+    daemon_alive = False
+    try:
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command",
+             "(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" "
+             "| Where-Object { $_.CommandLine -match 'pipeline_daemon' }).Count"],
+            capture_output=True, text=True, timeout=25,
+        ).stdout.strip()
+        daemon_alive = out.isdigit() and int(out) > 0
+    except Exception:
+        pass
+    return {"磁盘剩余GB": free_gb, "ollama可达": ollama_ok, "守护在跑": daemon_alive}
+
+
+def build_snapshot() -> dict:
+    conn = sqlite3.connect(f"file:{DB.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        snap = {
+            "kind": "progress",
+            "status": "ok",
+            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "counts": collect_counts(conn),
+            "rates": collect_rates(conn),
+            "latest": collect_latest(),
+            "health": collect_health(),
+        }
+    finally:
+        conn.close()
+    counts = snap["counts"]
+    pending = sum(counts[k] for k in ("待转录", "待纠错", "待摘要", "待忠实度抽检", "待关键帧"))
+    snap["message"] = (
+        f"待办 {pending} 条｜已转录 {counts['已转录']}｜已摘要 {counts['已摘要']}"
+        f"｜待复核 {counts['待复核']}"
+    )
+    snap["meta"] = json.dumps(snap, ensure_ascii=False)
+    return snap
+
+
+def publish(snap: dict) -> bool:
+    payload = json.dumps({
+        "kind": "progress",
+        "status": snap["status"],
+        "message": snap["message"],
+        "meta": snap["meta"],
+    }, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        f"{CLOUD_ENDPOINT}/.cloud/database/rest/events",
+        data=payload,
+        headers={
+            "x-wb-webapp-access-key": CLOUD_KEY,
+            "Content-Type": "application/json",
+            "Prefer": "return=minimal",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.status // 100 == 2
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="上报流水线实时进度到云端")
+    ap.add_argument("--loop", type=int, default=0, help="循环上报间隔秒（0=只报一次）")
+    ap.add_argument("--dry-run", action="store_true", help="只打印，不上报")
+    args = ap.parse_args()
+
+    while True:
+        try:
+            snap = build_snapshot()
+            if args.dry_run:
+                print(json.dumps(snap, ensure_ascii=False, indent=2))
+            else:
+                ok = publish(snap)
+                log(("已上报：" if ok else "上报失败：") + snap["message"])
+        except Exception as exc:  # 上报失败绝不影响主流程
+            log(f"进度上报异常（不影响流水线）：{type(exc).__name__}: {exc}")
+        if not args.loop:
+            break
+        time.sleep(max(10, args.loop))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

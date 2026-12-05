@@ -1,0 +1,717 @@
+"""SQLite 存储层：编目、死信、运行记录。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+SCHEMA = """
+create table if not exists items (
+    uid             text primary key,
+    platform        text not null,
+    native_id       text not null,
+    title           text not null default '',
+    author          text not null default '',
+    observed_at     text not null default '',
+    source_url      text not null default '',
+    bucket          text not null default '',
+    transcript_status text not null default 'not_requested',
+    transcript_len  integer not null default 0,
+    note_path       text not null default '',
+    source          text not null default '',
+    first_seen      text not null default '',
+    last_seen       text not null default '',
+    media_kind      text not null default '',
+    image_urls      text not null default '',
+    ocr_text        text not null default ''
+);
+create unique index if not exists idx_items_platform on items(platform, native_id);
+create index if not exists idx_items_bucket on items(bucket);
+
+create table if not exists deadletter (
+    id          integer primary key autoincrement,
+    uid         text not null,
+    platform    text not null default '',
+    native_id   text not null default '',
+    kind        text not null,
+    detected_at text not null,
+    detail      text not null default '',
+    status      text not null default 'open',
+    resolved_at text not null default '',
+    resolution  text not null default ''
+);
+create index if not exists idx_deadletter_status on deadletter(status, uid);
+
+create table if not exists runs (
+    id          integer primary key autoincrement,
+    started_at  text not null,
+    finished_at text not null default '',
+    command     text not null,
+    status      text not null default '',
+    input_count integer not null default 0,
+    promoted    integer not null default 0,
+    drift       integer not null default 0,
+    detail      text not null default ''
+);
+
+create table if not exists enrich_queue (
+    uid         text primary key,
+    platform    text not null default '',
+    native_id   text not null default '',
+    state       text not null default 'pending',
+    attempts    integer not null default 0,
+    updated_at  text not null default '',
+    error       text not null default ''
+);
+
+create table if not exists ima_items (
+    media_id      text primary key,
+    kb_id         text not null,
+    folder_id     text not null default '',
+    title         text not null default '',
+    introduction  text not null default '',
+    media_type    integer not null default 0,
+    file_size     integer not null default 0,
+    created_at    text not null default '',
+    can_fetch     integer not null default 0,
+    synced_at     text not null default ''
+);
+create index if not exists idx_ima_items_title on ima_items(title);
+create index if not exists idx_ima_items_kb on ima_items(kb_id, folder_id);
+
+create table if not exists transcripts (
+    uid         text primary key,
+    platform    text not null default 'douyin',
+    native_id   text not null default '',
+    text        text not null default '',
+    chars       integer not null default 0,
+    duration    real not null default 0,
+    model       text not null default '',
+    status      text not null default 'ok',
+    error       text not null default '',
+    created_at  text not null default ''
+);
+create index if not exists idx_transcripts_status on transcripts(status);
+
+create table if not exists summaries (
+    uid         text primary key,
+    platform    text not null default 'douyin',
+    native_id   text not null default '',
+    summary     text not null default '',
+    points      text not null default '',
+    value       text not null default '',
+    tags        text not null default '',
+    tools       text not null default '',
+    model       text not null default '',
+    source_len  integer not null default 0,
+    status      text not null default 'ok',
+    error       text not null default '',
+    created_at  text not null default ''
+);
+create index if not exists idx_summaries_status on summaries(status);
+
+-- 超长转录的分段摘要中间结果（2026-12）。
+-- 154 分钟播客的教训：模型一次只能读 ~8000 字，静默截断 = 只读了 1/6 且无报错。
+-- 分段抽要点、段结果落库：改合并规则时只重跑合并，不用再跑一遍全部模型调用。
+create table if not exists summary_chunks (
+    uid         text not null,
+    idx         integer not null,
+    source_len  integer not null default 0,
+    summary     text not null default '',
+    points      text not null default '',
+    tags        text not null default '',
+    tools       text not null default '[]',
+    model       text not null default '',
+    created_at  text not null default '',
+    primary key (uid, idx)
+);
+"""
+
+# 老库新增列：create table if not exists 不会补列，必须显式 alter。
+MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("summaries", "tools", "alter table summaries add column tools text not null default ''"),
+    # 检索增强层（2026-12）：questions = 这条能回答的问题（对齐用户提问措辞），
+    # concepts = [{term, def}] 术语卡（答「什么是 X」），evidence = 依据类型（口播/纠错/目录）。
+    # 三者都只为「更容易被 ima 召回 + 回答时可溯源」，不参与任何去重哈希。
+    ("summaries", "questions", "alter table summaries add column questions text not null default ''"),
+    ("summaries", "concepts", "alter table summaries add column concepts text not null default ''"),
+    ("summaries", "evidence", "alter table summaries add column evidence text not null default ''"),
+    ("summary_chunks", "questions",
+     "alter table summary_chunks add column questions text not null default ''"),
+    ("summary_chunks", "concepts",
+     "alter table summary_chunks add column concepts text not null default ''"),
+    # 纠错层（2026-12）：ASR 原文留着当证据，纠错结果单独存。
+    # 不覆盖 text 的原因——LLM 纠错可能引入幻觉，只有保留原文才能回溯和对比。
+    ("transcripts", "polished", "alter table transcripts add column polished text not null default ''"),
+    ("transcripts", "polish_status",
+     "alter table transcripts add column polish_status text not null default 'not_requested'"),
+    ("transcripts", "polish_model",
+     "alter table transcripts add column polish_model text not null default ''"),
+    ("transcripts", "polish_note",
+     "alter table transcripts add column polish_note text not null default ''"),
+    # 幻觉检测层（2026-12）：Whisper 在纯音乐/静音段会凭空编话（实测同一段
+    # 音乐跑四次出四种结果）。只标记不删除：'' = 未检，clean = 通过，suspect = 待人工确认。
+    ("transcripts", "halluc_status",
+     "alter table transcripts add column halluc_status text not null default ''"),
+    ("transcripts", "halluc_note",
+     "alter table transcripts add column halluc_note text not null default ''"),
+    # 时间戳文稿（2026-12）：段级 [start,end,text] JSON。whisper 本来就输出
+    # 段级时间戳，之前落库时丢掉了——存下来才能「第几分钟讲了什么」定位。
+    # 只对新增转录生效（历史媒体已删，无法补跑）。
+    ("transcripts", "ts_segments",
+     "alter table transcripts add column ts_segments text not null default ''"),
+    # 媒体类型（2026-12）：采集侧没记 aweme_type（G3 判断点），先从处理痕迹推断：
+    # 有转录/下载痕迹 = video，跳过无视频 = image，其余 unknown（下载阶段自维护）。
+    ("items", "media_kind", "alter table items add column media_kind text not null default ''"),
+    ("items", "image_urls", "alter table items add column image_urls text not null default ''"),
+    ("items", "ocr_text", "alter table items add column ocr_text text not null default ''"),
+    # 图片处理状态（2026-12）：''=未处理，done=已下载并OCR（即使 ocr_text 为空，
+    # 表示确认过是无字图，避免每轮重试）；failed=图片地址失效或下载失败。
+    ("items", "image_ocr_status",
+     "alter table items add column image_ocr_status text not null default ''"),
+    # 视频封面地址：抖音源视频可能下架，封面落盘进笔记是轻量防失效手段。
+    ("items", "cover_url",
+     "alter table items add column cover_url text not null default ''"),
+    # 重试计数（2026-12-04）：失败条目不再无限重试。
+    # 原先一条 JSON 截断失败的摘要会永远占据待摘要队列，守护每轮重试、
+    # 每轮都「无进展」，最终把整条流水线拖停。重试到上限后落终态
+    # 'gave_up'，转人工处理，队列能真正排空。
+    ("summaries", "attempts",
+     "alter table summaries add column attempts integer not null default 0"),
+    ("transcripts", "polish_attempts",
+     "alter table transcripts add column polish_attempts integer not null default 0"),
+)
+
+
+def backfill_media_kind(conn: sqlite3.Connection) -> int:
+    """按处理痕迹推断 media_kind，只填空值，不覆盖已有判断。
+
+    - transcript_status ok/empty/failed：都走过视频下载与转录 → video
+      （empty 多为纯音乐视频，没有可转的人声，但载体仍是视频）
+    - skipped_no_video：没取到视频地址，多半是图文/图集 → image
+    - not_requested：还没轮到，无法判断 → 保持 unknown
+    """
+    existing = {row[1] for row in conn.execute("pragma table_info(items)")}
+    if "media_kind" not in existing:
+        return 0
+    rules = [
+        ("video", "('ok', 'empty', 'failed')"),
+        ("image", "('skipped_no_video')"),
+    ]
+    changed = 0
+    for kind, statuses in rules:
+        cur = conn.execute(
+            f"update items set media_kind = ? where media_kind = '' "
+            f"and transcript_status in {statuses}",
+            (kind,),
+        )
+        changed += cur.rowcount
+    conn.commit()
+    return changed
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    for table, column, ddl in MIGRATIONS:
+        existing = {row[1] for row in conn.execute(f"pragma table_info({table})")}
+        if column not in existing:
+            # 守护子进程常持写锁（审查脚本的事务横跨约 50 次 LLM 调用，
+            # 每 50 条才 commit，锁窗只在 commit 瞬间出现）。带退避重试：
+            # 每 30s 试一次，最多 20 次（约 10 分钟）——总能在某个 commit
+            # 窗口挤进去。非锁类错误立即抛出。
+            for attempt in range(20):
+                try:
+                    conn.execute(ddl)
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc) or attempt == 19:
+                        raise
+                    time.sleep(30)
+    conn.commit()
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@contextmanager
+def connect(db_path: Path) -> Iterator[sqlite3.Connection]:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("pragma busy_timeout=30000")
+        conn.executescript(SCHEMA)
+        migrate(conn)
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def upsert_item(conn: sqlite3.Connection, item: dict[str, Any]) -> None:
+    now = utc_now()
+    conn.execute(
+        """
+        insert into items (uid, platform, native_id, title, author, observed_at, source_url,
+                           bucket, transcript_status, transcript_len, note_path, source,
+                           first_seen, last_seen, media_kind, image_urls, ocr_text)
+        values (:uid,:platform,:native_id,:title,:author,:observed_at,:source_url,
+                :bucket,:transcript_status,:transcript_len,:note_path,:source,:now,:now,
+                :media_kind,:image_urls,:ocr_text)
+        on conflict(uid) do update set
+            title=excluded.title,
+            author=excluded.author,
+            observed_at=excluded.observed_at,
+            source_url=excluded.source_url,
+            bucket=excluded.bucket,
+            -- 收藏夹重新采集时不回退转录状态，防止已转录的条目被重复处理
+            transcript_status=case when excluded.transcript_status in ('', 'not_requested')
+                                   then items.transcript_status else excluded.transcript_status end,
+            transcript_len=case when excluded.transcript_status in ('', 'not_requested')
+                                then items.transcript_len else excluded.transcript_len end,
+            note_path=excluded.note_path,
+            source=excluded.source,
+            last_seen=excluded.last_seen,
+            media_kind=case when excluded.media_kind != '' then excluded.media_kind else items.media_kind end,
+            image_urls=case when excluded.image_urls != '' then excluded.image_urls else items.image_urls end,
+            ocr_text=case when excluded.ocr_text != '' then excluded.ocr_text else items.ocr_text end
+        """,
+        {**{key: item.get(key, "") for key in (
+            "uid", "platform", "native_id", "title", "author", "observed_at",
+            "source_url", "bucket", "transcript_status", "transcript_len",
+            "note_path", "source", "media_kind", "image_urls", "ocr_text",
+        )}, "now": now},
+    )
+
+
+def add_deadletter(
+    conn: sqlite3.Connection,
+    *,
+    uid: str,
+    platform: str,
+    native_id: str,
+    kind: str,
+    detail: str = "",
+) -> bool:
+    """同一 uid 的同类漂移只保留一条未处理记录，避免每天刷屏。"""
+    existing = conn.execute(
+        "select id from deadletter where uid=? and kind=? and status='open'", (uid, kind)
+    ).fetchone()
+    if existing:
+        conn.execute(
+            "update deadletter set detected_at=?, detail=? where id=?",
+            (utc_now(), detail, existing["id"]),
+        )
+        return False
+    conn.execute(
+        "insert into deadletter (uid, platform, native_id, kind, detected_at, detail, status)"
+        " values (?,?,?,?,?,?, 'open')",
+        (uid, platform, native_id, kind, utc_now(), detail),
+    )
+    return True
+
+
+def open_deadletters(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "select * from deadletter where status='open' order by detected_at desc"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def resolve_deadletter(conn: sqlite3.Connection, uid: str, resolution: str) -> int:
+    cursor = conn.execute(
+        "update deadletter set status='resolved', resolved_at=?, resolution=?"
+        " where uid=? and status='open'",
+        (utc_now(), resolution, uid),
+    )
+    return cursor.rowcount
+
+
+def start_run(conn: sqlite3.Connection, command: str) -> int:
+    cursor = conn.execute(
+        "insert into runs (started_at, command) values (?,?)", (utc_now(), command)
+    )
+    return int(cursor.lastrowid)
+
+
+def finish_run(
+    conn: sqlite3.Connection,
+    run_id: int,
+    *,
+    status: str,
+    input_count: int = 0,
+    promoted: int = 0,
+    drift: int = 0,
+    detail: str = "",
+) -> None:
+    conn.execute(
+        "update runs set finished_at=?, status=?, input_count=?, promoted=?, drift=?, detail=?"
+        " where id=?",
+        (utc_now(), status, input_count, promoted, drift, detail, run_id),
+    )
+
+
+def upsert_ima_items(
+    conn: sqlite3.Connection,
+    kb_id: str,
+    rows: list[dict[str, Any]],
+    *,
+    folder_id: str = "",
+) -> int:
+    """把 get_knowledge_list 的一页结果灌进本地镜像表。
+
+    只做 upsert，不删除。ima 侧删掉的条目会留在这里作为历史痕迹，
+    由 prune_ima_items 单独清理。文件夹条目(media_type=99)同样收录，
+    靠 can_fetch=0 区分。
+    """
+    now = utc_now()
+    written = 0
+    for row in rows:
+        media_id = row.get("media_id") or ""
+        if not media_id:
+            continue
+        folder = row.get("folder_info") or {}
+        conn.execute(
+            """
+            insert into ima_items (media_id, kb_id, folder_id, title, introduction,
+                                   media_type, file_size, created_at, can_fetch, synced_at)
+            values (?,?,?,?,?,?,?,?,?,?)
+            on conflict(media_id) do update set
+                kb_id=excluded.kb_id,
+                folder_id=excluded.folder_id,
+                title=excluded.title,
+                introduction=excluded.introduction,
+                media_type=excluded.media_type,
+                file_size=excluded.file_size,
+                created_at=excluded.created_at,
+                can_fetch=excluded.can_fetch,
+                synced_at=excluded.synced_at
+            """,
+            (
+                media_id,
+                kb_id,
+                folder.get("folder_id") or folder_id or row.get("parent_folder_id") or "",
+                row.get("title") or "",
+                row.get("introduction") or "",
+                int(row.get("media_type") or 0),
+                int(row.get("file_size") or 0),
+                row.get("create_time") or "",
+                1 if row.get("can_fetch_content") else 0,
+                now,
+            ),
+        )
+        written += 1
+    return written
+
+
+def search_ima_title(
+    conn: sqlite3.Connection,
+    keyword: str,
+    *,
+    limit: int = 20,
+    kb_id: str = "",
+) -> list[dict[str, Any]]:
+    """标题精确/模糊匹配。这是 ima 缺失的那一路检索在本地补齐的部分。"""
+    like = f"%{keyword}%"
+    sql = (
+        "select media_id, kb_id, folder_id, title, media_type, file_size, created_at, can_fetch"
+        " from ima_items where (title like ? or introduction like ?)"
+    )
+    params: list[Any] = [like, like]
+    if kb_id:
+        sql += " and kb_id = ?"
+        params.append(kb_id)
+    sql += " order by case when title = ? then 0 when title like ? then 1 else 2 end, title"
+    params.extend([keyword, f"{keyword}%"])
+    sql += " limit ?"
+    params.append(limit)
+    return [dict(row) for row in conn.execute(sql, params).fetchall()]
+
+
+def ima_stats(conn: sqlite3.Connection) -> dict[str, Any]:
+    total = conn.execute("select count(*) as c from ima_items").fetchone()["c"]
+    fetchable = conn.execute(
+        "select count(*) as c from ima_items where can_fetch=1"
+    ).fetchone()["c"]
+    folders = conn.execute(
+        "select count(*) as c from ima_items where media_type=99"
+    ).fetchone()["c"]
+    by_kb = [
+        dict(row)
+        for row in conn.execute(
+            "select kb_id, count(*) as c from ima_items group by kb_id order by c desc"
+        ).fetchall()
+    ]
+    return {
+        "total": total,
+        "fetchable": fetchable,
+        "folders": folders,
+        "by_kb": by_kb,
+    }
+
+
+def prune_ima_items(conn: sqlite3.Connection, kb_id: str, alive_ids: set[str]) -> int:
+    """镜像重建后清掉 ima 侧已不存在的条目。alive_ids 来自一次完整遍历。"""
+    rows = conn.execute(
+        "select media_id from ima_items where kb_id = ?", (kb_id,)
+    ).fetchall()
+    stale = [row["media_id"] for row in rows if row["media_id"] not in alive_ids]
+    for media_id in stale:
+        conn.execute("delete from ima_items where media_id = ?", (media_id,))
+    return len(stale)
+
+
+def save_transcript(
+    conn: sqlite3.Connection,
+    *,
+    uid: str,
+    native_id: str,
+    text: str,
+    duration: float,
+    model: str,
+    status: str = "ok",
+    error: str = "",
+    halluc_status: str = "",
+    halluc_note: str = "",
+    ts_segments: str = "",
+    platform: str = "douyin",
+) -> None:
+    """转录结果单独落表，永远不写回 douyin-kb/*.md。
+
+    笔记文件参与 content_sha256 计算，一旦把转录文本写进去，
+    下次同步会把「自己加的转录」误判成上游内容变更，触发整批漂移。
+    所以正文存这里，笔记里最多由渲染层按需回填。
+    """
+    conn.execute(
+        """
+        insert into transcripts (uid, platform, native_id, text, chars, duration,
+                                 model, status, error, created_at,
+                                 halluc_status, halluc_note, ts_segments)
+        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        on conflict(uid) do update set
+            text=excluded.text, chars=excluded.chars, duration=excluded.duration,
+            model=excluded.model, status=excluded.status, error=excluded.error,
+            created_at=excluded.created_at,
+            halluc_status=excluded.halluc_status, halluc_note=excluded.halluc_note,
+            ts_segments=excluded.ts_segments
+        """,
+        (uid, platform, native_id, text, len(text), duration, model, status, error, utc_now(),
+         halluc_status, halluc_note, ts_segments),
+    )
+    conn.execute(
+        "update items set transcript_status=?, transcript_len=? where uid=?",
+        (status, len(text), uid),
+    )
+
+
+def transcript_stats(conn: sqlite3.Connection) -> dict[str, Any]:
+    total = conn.execute("select count(*) as c from transcripts").fetchone()["c"]
+    ok = conn.execute(
+        "select count(*) as c from transcripts where status='ok' and chars>0"
+    ).fetchone()["c"]
+    chars = conn.execute("select coalesce(sum(chars),0) as c from transcripts").fetchone()["c"]
+    by_status = [
+        dict(row)
+        for row in conn.execute(
+            "select status, count(*) as c from transcripts group by status order by c desc"
+        ).fetchall()
+    ]
+    pending = conn.execute(
+        "select count(*) as c from items where transcript_status='not_requested'"
+    ).fetchone()["c"]
+    return {
+        "transcribed": total,
+        "with_text": ok,
+        "total_chars": chars,
+        "by_status": by_status,
+        "pending": pending,
+    }
+
+
+def save_summary(
+    conn: sqlite3.Connection,
+    *,
+    uid: str,
+    native_id: str,
+    summary: str,
+    points: list[str],
+    value: str,
+    tags: list[str],
+    tools: list[dict[str, str]] | None = None,
+    questions: list[str] | None = None,
+    concepts: list[dict[str, str]] | None = None,
+    evidence: str = "",
+    model: str,
+    source_len: int,
+    status: str = "ok",
+    error: str = "",
+    platform: str = "douyin",
+) -> None:
+    """单条摘要。points/tags 用 | 分隔存字符串，避免为一点结构化数据加表。
+
+    tools / concepts 是 JSON 数组；questions 用 | 分隔（和 points 一致）。
+    evidence 是依据类型标记（口播转录 / 标题简介推断），用于回答时溯源。
+    以上都只服务「更易召回 + 可溯源」，不参与 content_sha256。
+    """
+    tool_json = json.dumps(tools or [], ensure_ascii=False)
+    concept_json = json.dumps(concepts or [], ensure_ascii=False)
+    conn.execute(
+        """
+        insert into summaries (uid, platform, native_id, summary, points, value, tags,
+                               tools, questions, concepts, evidence,
+                               model, source_len, status, error, created_at)
+        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        on conflict(uid) do update set
+            summary=excluded.summary, points=excluded.points, value=excluded.value,
+            tags=excluded.tags, tools=excluded.tools,
+            questions=excluded.questions, concepts=excluded.concepts,
+            evidence=excluded.evidence,
+            model=excluded.model, source_len=excluded.source_len, status=excluded.status,
+            error=excluded.error, created_at=excluded.created_at
+        """,
+        (uid, platform, native_id, summary, "|".join(points), value, "|".join(tags),
+         tool_json, "|".join(questions or []), concept_json, evidence,
+         model, source_len, status, error, utc_now()),
+    )
+
+
+def summary_stats(conn: sqlite3.Connection) -> dict[str, Any]:
+    done = conn.execute("select count(*) as c from summaries where status='ok'").fetchone()["c"]
+    failed = conn.execute("select count(*) as c from summaries where status='failed'").fetchone()["c"]
+    pending = conn.execute(
+        """
+        select count(*) as c from transcripts t
+        where t.status='ok' and t.chars>0
+          and not exists (select 1 from summaries s where s.uid=t.uid and s.status='ok')
+        """
+    ).fetchone()["c"]
+    return {"summarized": done, "failed": failed, "pending": pending}
+
+
+def save_summary_chunk(
+    conn: sqlite3.Connection,
+    *,
+    uid: str,
+    idx: int,
+    source_len: int,
+    summary: str,
+    points: list[str],
+    tags: list[str],
+    tools: list[dict] | str,
+    questions: list[str] | None = None,
+    concepts: list[dict] | None = None,
+    model: str,
+) -> None:
+    """存单段摘要结果。段结果落库后，改合并规则只需重跑合并那一步。"""
+    if not isinstance(tools, str):
+        tools = json.dumps(tools, ensure_ascii=False)
+    conn.execute(
+        """
+        insert into summary_chunks (uid, idx, source_len, summary, points, tags, tools,
+                                    questions, concepts, model, created_at)
+        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        on conflict(uid, idx) do update set
+            source_len=excluded.source_len, summary=excluded.summary,
+            points=excluded.points, tags=excluded.tags, tools=excluded.tools,
+            questions=excluded.questions, concepts=excluded.concepts,
+            model=excluded.model, created_at=excluded.created_at
+        """,
+        (uid, idx, source_len, summary,
+         "|".join(points), "|".join(tags), tools,
+         "|".join(questions or []), json.dumps(concepts or [], ensure_ascii=False),
+         model, utc_now()),
+    )
+
+
+def load_summary_chunks(conn: sqlite3.Connection, uid: str) -> list[dict]:
+    rows = conn.execute(
+        "select * from summary_chunks where uid = ? order by idx", (uid,)
+    ).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["points"] = [p for p in (item["points"] or "").split("|") if p]
+        item["tags"] = [t for t in (item["tags"] or "").split("|") if t]
+        try:
+            item["tools"] = json.loads(item["tools"]) if item["tools"] else []
+        except ValueError:
+            item["tools"] = []
+        out.append(item)
+    return out
+
+
+def halluc_stats(conn: sqlite3.Connection) -> dict[str, int]:
+    """幻觉检测结果统计：clean / suspect / 未检。"""
+    counts = {"clean": 0, "suspect": 0, "unchecked": 0}
+    for row in conn.execute(
+        "select halluc_status, count(*) as c from transcripts where status='ok' group by halluc_status"
+    ):
+        key = (row["halluc_status"] or "unchecked")
+        counts[key if key in counts else "unchecked"] += row["c"]
+    return counts
+
+
+def _tool_key(name: str) -> str:
+    """归并同一个工具的不同写法：Synthesizer V / synthesizer v studio。"""
+    return "".join(ch for ch in name.lower() if ch.isalnum())
+
+
+# 平台不是工具：聊「用小红书找灵感」时模型爱把它收进来，但它不是能打开来用的东西。
+PLATFORM_NAMES = {
+    "抖音", "快手", "微信", "公众号", "小红书", "b站", "哔哩哔哩", "微博", "知乎",
+    "淘宝", "京东", "拼多多", "闲鱼", "youtube", "tiktok", "instagram", "twitter",
+}
+
+
+def tool_index(conn: sqlite3.Connection, limit: int = 80) -> list[dict[str, Any]]:
+    """跨条目聚合「哪些工具被反复提到」。数据源是 summaries.tools，派生结果不落库。"""
+    rows = conn.execute(
+        """
+        select s.tools, i.bucket, i.title, i.native_id
+        from summaries s join items i on i.uid = s.uid
+        where s.status = 'ok' and s.tools != '' and s.tools != '[]'
+        """
+    ).fetchall()
+
+    merged: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        try:
+            tools = json.loads(row["tools"])
+        except ValueError:
+            continue
+        if not isinstance(tools, list):
+            continue
+        seen: set[str] = set()
+        for tool in tools:
+            if isinstance(tool, str):
+                name, use = tool.strip(), ""
+            elif isinstance(tool, dict):
+                name = str(tool.get("name") or "").strip()
+                use = str(tool.get("use") or "").strip()
+            else:
+                continue
+            if not name:
+                continue
+            key = _tool_key(name)
+            if not key or key in seen:  # 同一条里重复提不重复计数
+                continue
+            if name.lower().replace(" ", "") in PLATFORM_NAMES:
+                continue
+            seen.add(key)
+            entry = merged.setdefault(
+                key, {"name": name, "count": 0, "buckets": {}, "uses": [], "samples": []}
+            )
+            entry["count"] += 1
+            entry["buckets"][row["bucket"]] = entry["buckets"].get(row["bucket"], 0) + 1
+            if use and use not in entry["uses"] and len(entry["uses"]) < 3:
+                entry["uses"].append(use)
+            if len(entry["samples"]) < 3:
+                entry["samples"].append({"title": row["title"], "native_id": row["native_id"]})
+
+    result = sorted(merged.values(), key=lambda e: (-e["count"], e["name"]))
+    return result[:limit]

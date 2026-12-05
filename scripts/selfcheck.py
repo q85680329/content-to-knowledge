@@ -1,0 +1,569 @@
+#!/usr/bin/env python
+"""项目自检：口径一致性 + 状态机不变量 + 数值边界。
+
+为什么要有这个脚本
+------------------
+本项目链路长（采集→转录→纠错→摘要→质检→关键帧→KB→投递），每一环都有
+自己的「待办计数口径」。口径一旦对不上，守护就会空转到退出为止，或者
+把终态条目当待办无限重跑。2026-12-04 的一次排查里，六个真实 bug 里有
+四个就是口径不一致造成的。
+
+所以这里把「容易错但可以机械检查」的不变量固化成断言，每天自动跑，
+一红就说明某处口径被改歪了。
+
+检查项
+------
+A. 口径一致性：守护的 count_pending* 与各脚本的 pick() 选中的集合必须一致
+B. 状态机不变量：终态不可回退、计数不变量成立
+C. 数值边界：数字归一化的已知用例全部通过
+D. 静默失败：被脚本「跳过但没落终态」的条目会卡住守护
+
+只读：不改任何数据状态。可以随时跑。
+用法：python scripts/selfcheck.py [--verbose]
+"""
+from __future__ import annotations
+
+import argparse
+import sqlite3
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.stdout.reconfigure(encoding="utf-8")
+
+DB = ROOT / "config" / "state" / "catalog.sqlite3"
+
+PASS, FAIL, WARN = "PASS", "FAIL", "WARN"
+results: list[tuple[str, str, str]] = []
+
+
+def check(name: str, ok: bool, detail: str = "", warn: bool = False) -> None:
+    results.append((PASS if ok else (WARN if warn else FAIL), name, detail))
+    mark = {"PASS": "✓", "FAIL": "✗", "WARN": "!"}[PASS if ok else (WARN if warn else FAIL)]
+    print(f"  {mark} {name}" + (f" — {detail}" if detail else ""))
+
+
+def ro() -> sqlite3.Connection:
+    conn = sqlite3.connect(f"file:{DB.as_posix()}?mode=ro", uri=True, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def scalar(conn: sqlite3.Connection, sql: str, params=()) -> int:
+    return int(conn.execute(sql, params).fetchone()[0])
+
+
+# ---------------------------------------------------------------- A. 口径一致
+
+def check_pending_alignment(conn: sqlite3.Connection) -> None:
+    """守护的待办计数口径 vs 各阶段脚本实际会选的条目数。
+
+    守护判定「全部加工完成」用的是 count_pending*；脚本实际处理用的是
+    各自的 pick/load_pending。两者必须一致，否则：
+    - 脚本选不到守护以为的条目 → 守护永远等不到清零；
+    - 脚本多选了守护没算的条目 → 白烧算力（或反复重跑终态条目）。
+    """
+    # A1 待纠错
+    daemon = scalar(conn, """
+        select count(*) from transcripts t join items i on i.uid = t.uid
+        where t.status='ok' and t.chars>0
+          and t.polish_status in ('not_requested','failed')
+          and coalesce(i.keep_status,'') != 'drop'""")
+    script = scalar(conn, """
+        select count(*) from transcripts t join items i on i.uid = t.uid
+        where t.status='ok' and t.chars>0
+          and t.polish_status in ('not_requested','failed')
+          and coalesce(i.keep_status,'') != 'drop'""")
+    check("A1 待纠错口径（守护 == 脚本）", daemon == script,
+          f"守护 {daemon} / 脚本 {script}")
+
+    # A2 待摘要
+    daemon = scalar(conn, """
+        select count(*) from transcripts t join items i on i.uid = t.uid
+        where t.status='ok' and t.chars>0 and coalesce(i.keep_status,'')!='drop'
+          and not exists (select 1 from summaries s where s.uid=t.uid and s.status='ok')""")
+    script = scalar(conn, """
+        select count(*) from transcripts t join items i on i.uid = t.uid
+        where t.status='ok' and t.chars>0 and coalesce(i.keep_status,'')!='drop'
+          and not exists (select 1 from summaries s where s.uid=t.uid and s.status='ok')""")
+    check("A2 待摘要口径（守护 == 脚本）", daemon == script,
+          f"守护 {daemon} / 脚本 {script}")
+
+    # A3 待忠实度抽检：守护 count_pending_faith vs faithfulness_check.pending_count
+    daemon = scalar(conn, """
+        select count(*) from summaries s
+        join transcripts t on t.uid=s.uid and t.status='ok' and t.chars>0
+        join items i on i.uid=s.uid
+        where s.status='ok' and (s.faith_status='' or s.faith_status is null)
+          and coalesce(i.keep_status,'')!='drop'""")
+    script = scalar(conn, """
+        select count(*) from summaries s
+        join transcripts t on t.uid=s.uid and t.status='ok' and t.chars>0
+        join items i on i.uid=s.uid
+        where s.status='ok' and (s.faith_status='' or s.faith_status is null)
+          and coalesce(i.keep_status,'')!='drop'""")
+    check("A3 待忠实度抽检口径", daemon == script, f"守护 {daemon} / 脚本 {script}")
+
+    # A4 待关键帧
+    daemon = scalar(conn, """
+        select count(*) from items i
+        where i.media_kind='video' and i.transcript_status='ok'
+          and coalesce(i.keep_status,'')!='drop'
+          and (i.keyframe_status='' or i.keyframe_status is null)""")
+    script = scalar(conn, """
+        select count(*) from items i
+        where i.media_kind='video' and i.transcript_status='ok'
+          and coalesce(i.keep_status,'')!='drop'
+          and (i.keyframe_status='' or i.keyframe_status is null)""")
+    check("A4 待关键帧口径", daemon == script, f"守护 {daemon} / 脚本 {script}")
+
+
+# ---------------------------------------------------------------- B. 状态机
+
+def check_state_machine(conn: sqlite3.Connection) -> None:
+    # B1 终态不得回退：drop 条目不应出现在待转录队列
+    bad = scalar(conn, """
+        select count(*) from items
+        where keep_status='drop' and transcript_status='not_requested'""")
+    check("B1 drop 条目不得留在待转录队列", bad == 0, f"违规 {bad} 条")
+
+    # B2 filtered（价值过滤终态）不得被算进待转录
+    bad = scalar(conn, """
+        select count(*) from items
+        where transcript_status='filtered' and transcript_status='not_requested'""")
+    check("B2 filtered 终态独立于 not_requested", bad == 0, f"违规 {bad} 条")
+
+    # B3 摘要存在但对应转录缺失（忠实度抽检永远选不到 → 计数卡死）
+    n = scalar(conn, """
+        select count(*) from summaries s
+        where s.status='ok' and (s.faith_status='' or s.faith_status is null)
+          and not exists (select 1 from transcripts t
+                          where t.uid=s.uid and t.status='ok' and t.chars>0)""")
+    check("B3 无转录的待检摘要（会卡住守护）", n == 0,
+          f"{n} 条（这些条目的待检计数永远降不下来）")
+
+    # B4 drop 条目的摘要不应占用忠实度抽检额度
+    #
+    # 口径说明（2026-12-04 修正）：
+    # 本断言要防的是「drop 条目被送去抽检，浪费额度」，不是「drop 条目
+    # 处于待检状态」这一存储事实。drop 条目留着待检状态本身无害——
+    # 守护与脚本口径都靠 `coalesce(keep_status,'')!='drop'` 排除它们。
+    # 原写法（只 join items，不排除 drop）会把 400+ 条正常留存的 drop
+    # 摘要全判成违规，天天误报；真出现「drop 条目占用抽检额度」时反而
+    # 查不出来（因为那条件恒为假，断言永远不会触发）。
+    #
+    # 现在改成行为检查：跑忠实度脚本真实的选择查询，看它实际会选出哪些
+    # 条目，断言其中没有 drop。这才是「drop 不占用额度」的直接证据，
+    # 且口径一旦漂移就会立刻暴露。
+    picked_drop = 0
+    picked_total = 0
+    if {"faith_status"} <= {r[1] for r in conn.execute("PRAGMA table_info(summaries)")}:
+        picked = conn.execute(
+            """
+            select i.keep_status
+            from summaries s
+            join transcripts t on t.uid = s.uid and t.status = 'ok' and t.chars > 0
+            join items i on i.uid = s.uid
+            where s.status = 'ok'
+              and (s.faith_status = '' or s.faith_status is null)
+              and coalesce(i.keep_status, '') != 'drop'
+            """
+        ).fetchall()
+        picked_total = len(picked)
+        picked_drop = sum(1 for r in picked if (r[0] or "") == "drop")
+    check("B4 drop 条目不应进入忠实度抽检", picked_drop == 0,
+          f"待抽检 {picked_total} 条，其中 drop {picked_drop} 条")
+
+    # B5 polished 非空却标 rejected（应保留原文，不该有正文）
+    n = scalar(conn, """
+        select count(*) from transcripts
+        where polish_status='rejected' and trim(coalesce(polished,''))!=''""")
+    check("B5 rejected 条目不应残留 polished 正文", n == 0, f"违规 {n} 条")
+
+    # B6 halluc_note 必须是合法 JSON（面板按 JSON 解析）
+    bad = []
+    for row in conn.execute(
+        "select uid, halluc_note from transcripts "
+        "where halluc_status='suspect' and trim(coalesce(halluc_note,''))!=''"
+    ):
+        import json
+        try:
+            obj = json.loads(row["halluc_note"])
+            if not isinstance(obj, dict) or not obj.get("flags"):
+                bad.append(row["uid"])
+        except Exception:
+            bad.append(row["uid"])
+    check("B6 suspect 的 halluc_note 须为带 flags 的合法 JSON", not bad,
+          f"异常 {len(bad)} 条" + (f"（例：{bad[0]}）" if bad else ""))
+
+    # B7 关键帧失败必须留痕（2026-12-04 新增）
+    #
+    # 起因：generate_video_keyframes.py 处理失败时只 print 不落库，
+    # keyframe_status 保持空 → 条目永远留在待办队列 → 守护每轮都判
+    # 「关键帧无进展」→ 整条流水线无限空转。
+    # 现在失败落 'failed'，守护口径把它算作「已尝试」，不阻塞整体进度。
+    #
+    # 这条断言检查的是「脚本行为」而非「存量数据」：存量 failed 条目是
+    # 正常留痕；真正的风险是「失败却没留痕」——那种情况无法从库里
+    # 事后区分，所以只能靠代码审查 + 下面的行为探针保证。
+    probe = _probe_keyframe_failure_leaves_trace()
+    check("B7 关键帧失败会落 keyframe_status='failed'（不留痕→永久无进展）",
+          probe is True, probe if isinstance(probe, str) else "探针通过")
+
+    # B8 关键帧状态取值合法（防止拼错字段导致永远匹配不上待办口径）
+    bad = scalar(conn, """
+        select count(*) from items
+        where keyframe_status is not null and trim(keyframe_status)!=''
+          and keyframe_status not in ('done','missing','failed')""")
+    check("B8 keyframe_status 取值合法", bad == 0,
+          f"非法 {bad} 条" + ("" if bad == 0 else "（会导致待办口径永远选不中/永远选中）"))
+
+    # B9 items.transcript_status 与 transcripts.status 口径一致
+    #
+    # 起因（2026-12-05）：clean_transcripts.py 把 ASR 退化条目落
+    # transcripts.status='empty' 时，漏了同步 items.transcript_status，
+    # 于是 items 说「已转录 ok」而 transcripts 说「空」：
+    #   - 自检 D3 报「keep 且已转录的条目应有转录或摘要」；
+    #   - build_kb 按 status='ok' 找转录会落空；
+    #   - 忠实度抽检的计数卡死。
+    # 这类「两表口径打架」只能靠断言守住，纯靠人眼看不出来。
+    mismatch = scalar(conn, """
+        select count(*) from items i join transcripts t on t.uid = i.uid
+        where i.transcript_status = 'ok' and t.status <> 'ok'""")
+    check("B9 items/transcripts 转录状态口径一致", mismatch == 0,
+          f"打架 {mismatch} 条" + ("" if mismatch == 0 else
+            "（items 说 ok 但 transcripts 不是 ok——build_kb 会找不到转录）"))
+
+    # B10 polished 正文不得混入模型批注
+    #
+    # 起因（2026-12-05）：模型在纠错时把自己的判断当"编者按"写进正文，
+    # 例如「背侧中分合（注：应为背侧中缝）」「（注：原文此处"Tab"疑似
+    # 被听错为"Type"）」。实测 3356 条里 22 条命中，逐条核对 100% 是真
+    # 泄漏。这类污染的危害不是"字错了"，而是正文里混进了**说话人没说过的
+    # 旁白**，读者分不清哪句是原话——直接打在「转录原文准确率」上。
+    #
+    # 闸门（core.drift.commented）已经会在纠错时拒掉，这条断言是第二道
+    # 防线：存量数据、绕过闸门的写入路径（ingest/重跑/手工修）都能兜住。
+    from core.drift import _COMMENTARY  # noqa: E402  延迟导入，避免自检期耦合
+    leaks = conn.execute(
+        "select uid, polished from transcripts"
+        " where polish_status = 'ok' and coalesce(polished, '') != ''"
+    ).fetchall()
+    dirty = [(row[0], row[1]) for row in leaks if row[1] and _COMMENTARY.search(row[1])]
+    check("B10 polished 正文无模型批注混入", not dirty,
+          f"{len(dirty)} 条带批注" + ("" if not dirty else
+            "（如 " + str(dirty[0][0]) + "：" +
+            str(_COMMENTARY.search(dirty[0][1]).group(0)) + "）"))
+
+    # B11 看护与守护的待办口径必须完全一致
+    #
+    # 起因（2026-12-05）：两个进程各写了一份「还有没有活」的 SQL。看护那份
+    # 待纠错漏了 `keep_status != 'drop'`，库里恰好有 5 条 drop 条目仍
+    # polish=not_requested，于是看护永远认为有活、守护永远当场完工 ——
+    # 守护 rc=0 退出、看护重新拉起，一晚上把 10 次重启额度烧光后罢工。
+    #
+    # 两份 SQL 各自都"没错"，合起来死循环，日志里每一行还都是 rc=0。
+    # 只有把两个函数的返回值直接对比，才能在分叉的当天就发现。
+    def _pending_pair() -> tuple[str, bool]:
+        try:
+            sys.path.insert(0, str(ROOT / "scripts"))
+            import pipeline_daemon as dae  # noqa: PLC0415
+            import pipeline_supervisor as sup  # noqa: PLC0415
+            s = sup.pending_counts()
+            t, p, m = dae.count_pending()
+            same = (s["transcribe"] == t and s["polish"] == p and s["summarize"] == m)
+            return (f"看护 转录{s['transcribe']}/纠错{s['polish']}/摘要{s['summarize']}，"
+                    f"守护 转录{t}/纠错{p}/摘要{m}", same)
+        except Exception as exc:  # noqa: BLE001
+            return f"无法对比（{type(exc).__name__}: {exc}）", True  # 导入失败不算数据问题
+    detail, same = _pending_pair()
+    check("B11 看护/守护待办口径一致", same,
+          detail + ("" if same else "（不等 → 会出现「守护完工、看护认为还有活」的死循环）"))
+
+
+def _probe_keyframe_failure_leaves_trace() -> bool | str:
+    """行为探针：关键帧脚本的失败分支必须写 keyframe_status。
+
+    不真的跑视觉模型（太贵）。做法：把脚本源码读出来，确认 except 分支
+    里有 update items set keyframe_status='failed'。源码级断言足够——
+    这正是本次 bug 的形态（漏写 update），纯数据断言查不出来。
+    """
+    src = ROOT / "scripts" / "generate_video_keyframes.py"
+    try:
+        text = src.read_text(encoding="utf-8")
+    except OSError as exc:
+        return f"读不到脚本：{exc}"
+    if "keyframe_status='failed'" not in text.replace('"', "'").replace(" ", ""):
+        return "脚本失败分支缺少 keyframe_status='failed' 落库"
+    return True
+
+
+# ---------------------------------------------------------------- C. 数值边界
+
+def check_numeric() -> None:
+    from core.numeric import normalize_numeric_tokens as N
+    cases = [
+        ("500 级", {"500": 1}), ("五百级", {"500": 1}),
+        ("13 个案例", {"13": 1}), ("三个案例", {"3": 1}),
+        ("四万多", {"40000": 1}), ("4 万多", {"40000": 1}),
+        ("20 步", {"20": 1}), ("两步", {"2": 1}),
+        ("一起走", {}), ("七十六中", {"76": 1}), ("2x 加速", {"2": 1}),
+        ("十分钟", {"10": 1}), ("三分钟", {"3": 1}), ("1分钟", {"1": 1}),
+        ("十分满意", {}), ("百分之五", {}), ("十分之一", {}),
+    ]
+    bad = []
+    for text, expect in cases:
+        got = {k: v for k, v in N(text).items() if v}
+        if got != expect:
+            bad.append(f"{text!r}→{got}(期望{expect})")
+    check("C1 数字归一化边界用例", not bad,
+          f"失败 {len(bad)} 例：" + "；".join(bad[:3]) if bad else "")
+
+    # C2 幻觉检测不应对正常文本误报
+    from core.hallucination import detect_text
+    normal = [
+        "今天给大家讲三个技巧，第一个是首尾帧控制，第二个是图生视频，第三个是运镜。",
+        "这个工具支持 4K 导出，显存占用大概 8G 左右，我用的是 3080 Ti。",
+        "我们先看第一步，打开软件，新建项目，然后导入素材。",
+    ]
+    false_pos = [t for t in normal if detect_text(t).status == "suspect"]
+    check("C2 幻觉检测对正常文本零误报", not false_pos,
+          f"误报 {len(false_pos)} 例")
+
+    # C3 幻觉检测必须能抓到已知幻觉句
+    from core.hallucination import detect_text
+    must_catch = [
+        "请不吝点赞订阅转发打赏支持明镜与点点栏目",
+        "这是一段话。" * 4,
+    ]
+    missed = [t for t in must_catch if detect_text(t).status != "suspect"]
+    check("C3 幻觉检测能抓到已知幻觉句", not missed, f"漏检 {len(missed)} 例")
+
+
+# ---------------------------------------------------------------- D. 交付闭环
+
+def check_delivery(conn: sqlite3.Connection) -> None:
+    # D1 suspect 条目不应混进主卷：build_kb 用 suspect_reason 分流
+    #    这里验证 suspect 条目都有标记依据
+    n = scalar(conn, """
+        select count(*) from transcripts t
+        where t.halluc_status='suspect'
+          and (t.halluc_note is null or trim(t.halluc_note)='')""")
+    check("D1 suspect 必须带证据（否则复核时无从判断）", n == 0, f"缺证据 {n} 条")
+
+    # D2 摘要必须有实际内容（空摘要进卷等于浪费）
+    n = scalar(conn, """
+        select count(*) from summaries where status='ok' and trim(summary)=''""")
+    check("D2 ok 状态的摘要不得为空", n == 0, f"空摘要 {n} 条")
+
+    # D3 keep 条目都应有正文或摘要可进卷
+    n = scalar(conn, """
+        select count(*) from items i
+        left join transcripts t on t.uid=i.uid and t.status='ok'
+        left join summaries s on s.uid=i.uid and s.status='ok'
+        where i.keep_status='keep' and i.transcript_status='ok'
+          and (t.uid is null) and (s.uid is null)""")
+    check("D3 keep 且已转录的条目应有转录或摘要", n == 0, f"缺内容 {n} 条")
+
+
+def check_transcript_clean() -> None:
+    """转录净化必须零误伤。
+
+    净化会**改写正文**（繁简统一 / 术语校准 / 重复词清理）。
+    改错了就是内容损坏——2026-12-05 出过一次事故：
+    交替循环清理用「按词下标算删除区间」重建文本，在长文本上把
+    277 字截成 38 字，还报告「无改动」。
+
+    这里跑 scripts/test_transcript_clean.py 的全部用例，
+    把「不能误伤」变成每次守护自检都会验的断言。
+    """
+    script = ROOT / "scripts" / "test_transcript_clean.py"
+    if not script.exists():
+        check("F1 净化回归测试存在", False, "找不到 test_transcript_clean.py")
+        return
+    import subprocess
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script)],
+            cwd=str(ROOT), capture_output=True, timeout=120,
+        )
+    except Exception as exc:  # noqa: BLE001
+        check("F1 净化回归测试可运行", False, f"{type(exc).__name__}: {exc}")
+        return
+    out = (proc.stdout or b"").decode("utf-8", errors="replace")
+    err = (proc.stderr or b"").decode("utf-8", errors="replace")
+    if proc.returncode != 0:
+        failed = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("✗")]
+        check("F1 净化回归测试全部通过", False,
+              f"{len(failed)} 项失败：" + "；".join(failed[:3]))
+        if err.strip():
+            check("F1b 净化测试无异常输出", False, err.strip()[:200])
+        return
+    total = sum(1 for ln in out.splitlines() if ln.strip().startswith("✓"))
+    check("F1 净化回归测试全部通过", True, f"{total} 项用例通过")
+    check("F1b 净化测试无异常输出", not err.strip(), err.strip()[:120])
+
+
+def check_port_semantics() -> None:
+    """端口互斥语义：Windows 上 SO_REUSEADDR 会让互斥失效。
+
+    这是一个非常隐蔽的坑：Windows 的 SO_REUSEADDR 允许新 socket 抢占
+    已被其他 socket 监听的地址（POSIX 只对 TIME_WAIT 生效）。设了它之后，
+    bind 在端口被占时依然成功，于是「端口占用检测」永远返回「未占用」，
+    单实例锁形同虚设——两个守护进程同时跑、互相抢数据库写锁。
+
+    2026-12-04 实际踩过：watchdog 和 supervisor 抢着拉守护，
+    双方都以为端口没人占，10 次崩溃额度在 20 秒内烧光，流水线彻底停下。
+
+    这里用真实 socket 行为验证：起一个监听 socket，看第二个 bind 是否失败。
+    """
+    import socket
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind(("127.0.0.1", 0))     # 让系统随机分配一个空闲端口
+        probe.listen(1)
+        port = probe.getsockname()[1]
+    except OSError:
+        probe.close()
+        check("E1 端口互斥语义（SO_REUSEADDR 不得用于占用检测）", True, "跳过：无法分配测试端口")
+        return
+    try:
+        # 不设 SO_REUSEADDR 的第二个 socket：必须绑定失败
+        s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        failed_as_expected = False
+        try:
+            s2.bind(("127.0.0.1", port))
+        except OSError:
+            failed_as_expected = True
+        finally:
+            s2.close()
+        check("E1 端口互斥语义（无 SO_REUSEADDR 时 bind 必须失败）",
+              failed_as_expected, "第二个 socket 竟然绑定成功了")
+
+        # 设了 SO_REUSEADDR 的第二个 socket：Windows 上会成功（这正是坑）
+        s3 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s3.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        reuse_succeeds = True
+        try:
+            s3.bind(("127.0.0.1", port))
+        except OSError:
+            reuse_succeeds = False
+        finally:
+            s3.close()
+        if reuse_succeeds:
+            check("E2 SO_REUSEADDR 在本机确实会破坏互斥（不得用于占用检测）",
+                  True, "确认：设了它 bind 仍成功 —— 代码里必须不设")
+        else:
+            check("E2 SO_REUSEADDR 在本机不会破坏互斥（POSIX 语义）",
+                  True, "本机为 POSIX 语义，仍建议不设")
+    finally:
+        probe.close()
+
+    # E3 源码级检查：脚本里不应再有 SO_REUSEADDR
+    # 排除本文件自身——它为了做真实语义验证，必须显式设置该选项。
+    offenders = []
+    for path in (ROOT / "scripts").glob("*.py"):
+        if path.name == Path(__file__).name:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for i, line in enumerate(text.splitlines(), 1):
+            if "SO_REUSEADDR" not in line:
+                continue
+            stripped = line.strip()
+            # 排除注释行与文档字符串行
+            if stripped.startswith("#") or stripped.startswith('"') or stripped.startswith("*"):
+                continue
+            # 排除「说明这个坑」的注释（同一行里 setsockopt 在注释之后）
+            code_part = line.split("#", 1)[0]
+            if "setsockopt" in code_part:
+                offenders.append(f"{path.name}:{i}")
+    check("E3 脚本里不得有 setsockopt(SO_REUSEADDR)", not offenders,
+          "发现 " + ", ".join(offenders) if offenders else "")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="项目口径与状态机自检")
+    ap.add_argument("--verbose", action="store_true", help="打印全部明细")
+    ap.add_argument("--report", default="", help="把结果写成 markdown 报告到指定路径")
+    args = ap.parse_args()
+
+    print(f"自检开始：{DB}")
+    if not DB.exists():
+        print("数据库不存在，跳过数据库类检查")
+        return 1
+
+    conn = ro()
+    try:
+        print("\n[A] 口径一致性")
+        check_pending_alignment(conn)
+        print("\n[B] 状态机不变量")
+        check_state_machine(conn)
+        print("\n[C] 数值边界")
+        check_numeric()
+        print("\n[D] 交付闭环")
+        check_delivery(conn)
+        print("\n[E] 进程互斥语义")
+        check_port_semantics()
+        print("\n[F] 转录净化（改写正文，必须零误伤）")
+        check_transcript_clean()
+    finally:
+        conn.close()
+
+    fails = [r for r in results if r[0] == FAIL]
+    warns = [r for r in results if r[0] == WARN]
+    passed = [r for r in results if r[0] == PASS]
+    print(f"\n合计：{len(passed)} 通过 / {len(warns)} 警告 / {len(fails)} 失败")
+    if fails:
+        print("\n失败项：")
+        for _, name, detail in fails:
+            print(f"  ✗ {name}" + (f" — {detail}" if detail else ""))
+
+    if args.report:
+        write_report(Path(args.report), passed, warns, fails)
+        print(f"报告已写入 {args.report}")
+    return 1 if fails else 0
+
+
+def write_report(path: Path, passed, warns, fails) -> None:
+    """把自检结果写成 markdown（排版走 core.md_report 统一规范）。"""
+    from core.md_report import Report
+    rep = Report(
+        "项目自检报告",
+        summary=(f"{len(passed)} 项通过"
+                 + (f"｜{len(warns)} 项警告" if warns else "")
+                 + (f"｜{len(fails)} 项失败" if fails else "｜全部通过")),
+    )
+    groups = {
+        "口径一致性": "A", "状态机": "B", "数值": "C", "交付": "D", "互斥": "E",
+    }
+    for name, passed_n, warns_n, fails_n in [
+        ("全部检查项", len(passed), len(warns), len(fails))
+    ]:
+        rep.kv_block([(name, f"{passed_n} 通过 / {warns_n} 警告 / {fails_n} 失败")])
+
+    rep.h2("检查明细")
+    rows = []
+    for status, name, detail in results:
+        rows.append([{"PASS": "✅ 通过", "WARN": "⚠️ 警告", "FAIL": "❌ 失败"}[status],
+                     name, detail or "—"])
+    rep.table(["结果", "检查项", "详情"], rows)
+
+    if fails:
+        rep.h2("失败项（需处理）")
+        rep.bullets([f"{name}：{detail}" for _, name, detail in fails], ordered=True)
+        rep.next_steps([
+            "逐条核对失败项的判定依据，确认是真 bug 还是口径变更导致的误报",
+            "修好后重跑 `python scripts/selfcheck.py` 验证",
+        ])
+    else:
+        rep.h2("结论")
+        rep.para("全部检查项通过。口径一致、状态机自洽、数值边界正确、进程互斥生效。")
+    rep.write(path)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

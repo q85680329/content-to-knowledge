@@ -1,0 +1,13 @@
+# GPU 加速附加依赖（仅 NVIDIA 显卡需要）
+#
+# 作用：faster-whisper 在 CUDA 上跑 float16，实测约 82 倍实时；
+#       CPU(int8) 约 10 倍实时。1 小时视频：GPU 约 45 秒，CPU 约 6 分钟。
+#
+# 安装：python -m pip install -r requirements-gpu.txt
+# 无显卡：跳过本文件，转录会自动走 CPU（scripts/transcribe_batch.py:206-229 内有回退）。
+#
+# 版本对齐 CUDA 12.x 运行时，Windows 下由 pip 自带 dll，无需另装 CUDA Toolkit。
+
+nvidia-cublas-cu12==12.9.2.10
+nvidia-cudnn-cu12==9.29.0.40
+nvidia-cuda-nvrtc-cu12==12.9.86

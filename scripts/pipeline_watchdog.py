@@ -1,0 +1,225 @@
+"""流水线看门狗：定时检测守护卡死/掉线并自动干预。
+
+信号（不依赖 psutil / PowerShell，纯标准库）：
+  1. 端口 18735 能否连上 = 守护主进程存活
+  2. output/流水线进度报告.md 的 mtime = 守护心跳（每轮覆盖写）
+  3. logs/child-*.log 的最新 mtime = 子进程活动
+
+判定：
+  - 有待办但端口不通            → 掉线，拉起看护
+  - 端口通但心跳 > STALE_MIN 分钟 → 卡死：级联终止守护进程树 → 拉起看护
+  - 待办清零                     → 不干预（正常收尾）
+
+干预前后都写 watchdog.log + 告警（微信/面板），失败只记日志不影响主流程。
+用法：python scripts/pipeline_watchdog.py [--once] [--dry-run]
+常驻：python scripts/pipeline_watchdog.py（每 CHECK_MIN 分钟检查一次）
+"""
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8")
+ROOT = Path(__file__).resolve().parents[1]
+LOG = ROOT / "logs" / "watchdog.log"
+HEARTBEAT = ROOT / "output" / "流水线进度报告.md"
+LOCK_PORT = 18735
+CHECK_MIN = 5
+STALE_MIN = 25          # 心跳超过 25 分钟 = 卡死（转录单轮上限 55 分钟，故取子进程日志兜底）
+CHILD_STALE_MIN = 20    # 所有子进程日志都超过 20 分钟没动 = 子进程也死了
+PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
+SUPERVISOR = ROOT / "scripts" / "pipeline_supervisor.py"
+
+
+def log(msg: str) -> None:
+    line = f"[{datetime.now():%m-%d %H:%M:%S}] {msg}"
+    print(line, flush=True)
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def alert(msg: str) -> None:
+    """复用同步脚本的告警链路：本地日志 + 微信 + 云端面板。失败不影响看门狗。"""
+    try:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from refresh_new_favorites import alert as _alert
+        _alert(msg)
+    except Exception as exc:
+        log(f"告警发送失败（不影响巡检）: {type(exc).__name__}")
+
+
+def daemon_alive() -> bool:
+    """守护存活 = 18735 端口已被占用（bind 失败）。
+
+    用 bind 而非 netstat/connect：守护本身也是 bind 这个端口做单实例锁，
+    口径完全一致；netstat 在受限会话里可能看不到监听，connect 在 Windows
+    上残留监听也会假成功，只有 bind 的结果与守护自己的判断等价。
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", LOCK_PORT))
+        return False  # 能绑上 = 没人占 = 守护不在
+    except OSError:
+        return True   # 绑不上 = 守护占着
+    finally:
+        s.close()
+
+
+def daemon_pid() -> int | None:
+    """仅在需要干预时从 netstat 拿 18735 监听者 PID。"""
+    try:
+        out = subprocess.run(["netstat", "-ano"], capture_output=True,
+                             timeout=15).stdout.decode("utf-8", errors="ignore")
+        for line in out.splitlines():
+            if f":{LOCK_PORT}" in line and "LISTENING" in line.upper():
+                return int(line.split()[-1])
+    except Exception:
+        pass
+    return None
+
+
+def pending_counts() -> dict:
+    """与看护口径一致（不含关键帧/抽检，它们由守护自己循环处理）。"""
+    import sqlite3
+    db = ROOT / "config" / "state" / "catalog.sqlite3"
+    if not db.exists():
+        return {}
+    conn = sqlite3.connect(db, timeout=10)
+    try:
+        return {
+            "transcribe": conn.execute(
+                "select count(*) from items where transcript_status='not_requested'").fetchone()[0],
+            "polish": conn.execute(
+                "select count(*) from transcripts t join items i on i.uid=t.uid "
+                "where t.status='ok' and t.chars>0 and t.polish_status in ('not_requested','failed') "
+                "and i.keep_status!='drop'").fetchone()[0],
+            "summarize": conn.execute(
+                "select count(*) from summaries where status='ok' and (faith_status='' or faith_status is null)").fetchone()[0],
+            "keyframes": conn.execute(
+                "select count(*) from items where media_kind='video' and transcript_status='ok' "
+                "and coalesce(keep_status,'')!='drop' and (keyframe_status='' or keyframe_status is null)").fetchone()[0],
+        }
+    except Exception as exc:
+        log(f"待办统计失败: {type(exc).__name__}")
+        return {}
+    finally:
+        conn.close()
+
+
+def age_minutes(path: Path) -> float | None:
+    if not path.exists():
+        return None
+    return (time.time() - path.stat().st_mtime) / 60
+
+
+def newest_child_log_age() -> float | None:
+    logs = sorted((ROOT / "logs").glob("child-*.log"),
+                  key=lambda p: p.stat().st_mtime, reverse=True)
+    return age_minutes(logs[0]) if logs else None
+
+
+def kill_daemon_tree(pid: int) -> bool:
+    """级联终止守护及其子进程（/T 杀进程树）。孤儿 whisper 会占显存，必须一次清干净。"""
+    try:
+        r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=30)
+        ok = r.returncode == 0
+        err = r.stderr.decode("gbk", errors="ignore") or r.stderr.decode("utf-8", errors="ignore")
+        log(f"终止守护进程树 pid={pid}: {'成功' if ok else '失败 ' + err.strip()[:100]}")
+        return ok
+    except Exception as exc:
+        log(f"终止守护失败: {type(exc).__name__}")
+        return False
+
+
+def start_supervisor() -> None:
+    try:
+        subprocess.Popen(
+            [str(PY), str(SUPERVISOR)], cwd=str(ROOT),
+            stdout=(ROOT / "logs" / "watchdog_autostart.log").open("a", encoding="utf-8"),
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        log("已拉起看护进程（会自动接管守护）")
+    except Exception as exc:
+        log(f"拉起看护失败: {type(exc).__name__}")
+
+
+def check_once(dry_run: bool = False) -> None:
+    counts = pending_counts()
+    backlog = sum(counts.values()) if counts else 0
+    alive = daemon_alive()
+    child = newest_child_log_age()
+    hb = age_minutes(HEARTBEAT)
+    log(f"巡检：守护存活={'是' if alive else '否'} "
+        f"子进程日志={f'{child:.1f}min前' if child is not None else '无'} "
+        f"进度报告={f'{hb:.1f}min前' if hb is not None else '无'}")
+    log(f"待办={counts} 合计={backlog}")
+
+    # 复核闭环：每轮巡检顺带拉取手机决定并执行（约 1 次 HTTP，失败不影响巡检）
+    try:
+        subprocess.run(
+            [str(PY), str(ROOT / "scripts" / "apply_review_decisions.py")],
+            cwd=str(ROOT), capture_output=True, timeout=120,
+        )
+    except Exception:
+        pass  # 复核执行失败只写自己的日志，下次巡检再试
+
+    if backlog == 0:
+        log("待办清零，不干预（正常收尾）")
+        return
+
+    if not alive:
+        if dry_run:
+            log("[DRY-RUN] 守护掉线，本应拉起看护")
+            return
+        log("守护掉线，拉起看护")
+        alert("后台整理停了一下，我已经检测到并自动重启了，不用管～")
+        start_supervisor()
+        return
+
+    # 守护活着时，唯一可靠的卡死信号是「所有子进程日志都长时间没动」。
+    # 转录一轮 55 分钟内进度报告本来就不更新，绝不能拿它当卡死依据。
+    if child is not None and child > CHILD_STALE_MIN:
+        pid = daemon_pid()
+        if pid is None:
+            log("卡死但拿不到守护 PID，跳过本轮（下轮重试）")
+            return
+        if dry_run:
+            log(f"[DRY-RUN] 卡死：子进程日志 {child:.0f}min 无更新，本应终止 PID={pid} 并拉起看护")
+            return
+        log(f"守护卡死（子进程日志 {child:.0f}min 无更新），执行干预")
+        alert("后台整理好像卡住了，我已经自动重启它，正在接着处理，不用管～")
+        if kill_daemon_tree(pid):
+            time.sleep(3)
+        else:
+            alert("自动重启没成功，我这边会继续盯着，实在不行你回来说一声「重启后台」")
+        start_supervisor()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", action="store_true", help="只检查一次（供外部调度）")
+    parser.add_argument("--dry-run", action="store_true", help="只报告不干预")
+    args = parser.parse_args()
+    if args.once:
+        check_once(args.dry_run)
+        return 0
+    log(f"看门狗启动（每 {CHECK_MIN} 分钟巡检一次，冷却阈值 {STALE_MIN} 分钟）")
+    while True:
+        try:
+            check_once(args.dry_run)
+        except Exception as exc:
+            log(f"巡检异常（下轮继续）: {type(exc).__name__}")
+        time.sleep(CHECK_MIN * 60)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
