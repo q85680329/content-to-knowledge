@@ -53,6 +53,7 @@ PROMPT = """判断这条抖音收藏是否值得进入个人知识库（用户�
 作者：{author}
 标签：{tags}
 内容摘要：{summary}
+画面文字：{ocr}
 
 输出 JSON（不要围栏不要解释）：
 {{"type": "knowledge|shopping|entertainment|low", "score": 0-10, "reason": "一句话"}}
@@ -60,6 +61,24 @@ type 含义：knowledge=教程/测评/技巧/工具/资讯（含菜谱攻略等�
 shopping=纯推销带货引流；entertainment=搞笑剧情影视剪辑明星八卦；
 low=无信息量的生活随拍/纯风景/情绪宣泄。
 score=信息价值：能学到东西或日后有参考价值就 ≥5。"""
+
+
+def _ocr_for_prompt(row) -> str:
+    """送进 LLM 的画面文字。
+
+    2026-12-05 修：图文条目没有口播也没有摘要，过去只凭标题判定价值，
+    289 条图文里有 111 条被判 drop——但画面里可能是一整张学习资料表
+    （实测「大连小学梯队分布」这类），标题完全看不出价值。
+    所以图文条目必须把 OCR 全文送进判定。
+
+    视频条目有口播时，关键帧 OCR 是边际信号，不送——避免扰动已有的判定口径。
+    """
+    ocr = str(row["ocr"] or "").strip()
+    if not ocr:
+        return ""
+    if str(row["summary"] or "").strip() and str(row["media_kind"] or "") != "image":
+        return ""
+    return ocr[:600]
 
 
 def ensure_columns(conn: sqlite3.Connection) -> None:
@@ -83,6 +102,7 @@ def call_llm(row) -> dict | None:
                 author=(row["author"] or "")[:30],
                 tags=(row["tags"] or "")[:100] or "（无）",
                 summary=(row["summary"] or "")[:300] or "（未转录，仅凭标题判断）",
+                ocr=_ocr_for_prompt(row) or "（无）",
             ),
         }],
         "stream": False,
@@ -117,8 +137,22 @@ def decide(row: sqlite3.Row, result: dict | None) -> tuple[str, int, str]:
     return "keep", score, f"{kind or 'unknown'}({score}): {reason}"
 
 
-def pick(conn: sqlite3.Connection, recheck: bool, limit: int, retry_errors: bool = False) -> list:
-    if retry_errors:
+def pick(conn: sqlite3.Connection, recheck: bool, limit: int, retry_errors: bool = False,
+         images: bool = False) -> list:
+    if images:
+        # 复审被判 drop 的图文条目：过去它们只凭标题判定，画面里的内容没参与。
+        # 这是「图片根本没进知识库」的第二个根因——38% 的图文被规则/LLM 误杀。
+        sql = """
+            select i.uid, i.native_id, i.title, i.author, i.keep_status,
+                   i.keep_reason, i.transcript_status,
+                   '' as tags, '' as summary,
+                   coalesce(i.ocr_text, '') as ocr,
+                   i.media_kind as media_kind
+            from items i
+            where i.media_kind = 'image' and i.keep_status = 'drop'
+            order by i.uid
+        """
+    elif retry_errors:
         # 历史遗留：模型异常时曾落 keep（keep_reason 以「LLM异常」开头），
         # 而默认 pick 只挑 keep_status 为空的条目，这些条目永远不会再被复审，
         # 等于永久放行。本分支专门把它们捞回来重判。
@@ -128,7 +162,9 @@ def pick(conn: sqlite3.Connection, recheck: bool, limit: int, retry_errors: bool
                    case when transcript_status in ('ok', 'empty') then
                        coalesce((select substr(tt.text, 1, 400) from transcripts tt
                                  where tt.uid = items.uid and tt.status = 'ok'), '')
-                   else '' end as summary
+                   else '' end as summary,
+                   coalesce(ocr_text, '') as ocr,
+                   media_kind as media_kind
             from items
             where keep_status = 'keep' and keep_reason like 'LLM异常%'
             order by uid
@@ -138,7 +174,9 @@ def pick(conn: sqlite3.Connection, recheck: bool, limit: int, retry_errors: bool
             select i.uid, i.native_id, i.title, i.author, i.keep_status,
                    i.keep_reason, i.transcript_status,
                    coalesce(s.tags, '') as tags,
-                   coalesce(s.summary, '') as summary
+                   coalesce(s.summary, '') as summary,
+                   coalesce(i.ocr_text, '') as ocr,
+                   i.media_kind as media_kind
             from items i
             left join summaries s on s.uid = i.uid and s.status = 'ok'
             where i.keep_status in ('', 'keep')
@@ -152,12 +190,20 @@ def pick(conn: sqlite3.Connection, recheck: bool, limit: int, retry_errors: bool
                    case when transcript_status in ('ok', 'empty') then
                        coalesce((select substr(tt.text, 1, 400) from transcripts tt
                                  where tt.uid = items.uid and tt.status = 'ok'), '')
-                   else '' end as summary
+                   else '' end as summary,
+                   coalesce(ocr_text, '') as ocr,
+                   media_kind as media_kind
             from items
             where (transcript_status = 'not_requested'
                    and (keep_status = '' or keep_status is null))
                or (transcript_status = 'filtered' and keep_status = 'keep')
                or (transcript_status in ('ok', 'empty')
+                   and (keep_status = '' or keep_status is null))
+               -- skipped_no_video 是图文条目的正常终态（没有音频可转录），
+               -- 但它以前不在覆盖范围里，43 条图文因此永远拿不到价值判定。
+               -- 该状态只由 media_kind='image' 产生（视频取不到地址记 failed），
+               -- 所以加进来只影响图文。
+               or (transcript_status = 'skipped_no_video'
                    and (keep_status = '' or keep_status is null))
             order by case when transcript_status = 'not_requested' then 0 else 1 end,
                      uid
@@ -176,14 +222,23 @@ def main() -> int:
         action="store_true",
         help="只补判历史上因模型异常被放行的条目（keep_reason 以「LLM异常」开头）",
     )
+    parser.add_argument(
+        "--recheck-images",
+        action="store_true",
+        help="复审被判 drop 的图文条目：这次把画面文字送进判定（原来只凭标题）",
+    )
     parser.add_argument("--dry-run", action="store_true", help="只打印判定，不写库")
     args = parser.parse_args()
 
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
     ensure_columns(conn)
-    rows = pick(conn, args.recheck, args.limit, args.retry_errors)
-    scope = "（补判历史异常放行）" if args.retry_errors else ("（复审已入库）" if args.recheck else "（未转录）")
+    rows = pick(conn, args.recheck, args.limit, args.retry_errors, args.recheck_images)
+    scope = (
+        "（复审被误杀的图文条目）" if args.recheck_images
+        else ("（补判历史异常放行）" if args.retry_errors
+              else ("（复审已入库）" if args.recheck else "（未转录）"))
+    )
     print(f"待审查：{len(rows)} 条{scope}")
 
     drop = keep = rule_drop = revived = failed = 0
@@ -191,7 +246,8 @@ def main() -> int:
         # 人工复活条目（filtered + keep）：不再复审，直接放行回转录队列。
         # 但「LLM异常」留下的 keep 不是人工复活，必须重判，否则永久通行。
         legacy_error = str(row["keep_reason"] or "").startswith("LLM异常")
-        if not args.recheck and row["keep_status"] == "keep" and not legacy_error:
+        if not args.recheck and not args.recheck_images \
+                and row["keep_status"] == "keep" and not legacy_error:
             if not args.dry_run:
                 conn.execute(
                     "update items set transcript_status='not_requested' where uid=?",
@@ -201,7 +257,9 @@ def main() -> int:
             print(f"  ↻ [{index}/{len(rows)}] {(row['title'] or '')[:30]} → 人工复活，重置回待转录")
             continue
         # 第 1 层：规则初筛（购物硬信号，零成本）
-        rule_reason = classify_reason(row["title"] or "", "", [])
+        # 图文复审例外：规则只看标题，而图文的价值可能全在画面里。
+        # 直接进 LLM（带画面文字）判定，否则规则会重复犯同样的误杀。
+        rule_reason = "" if args.recheck_images else classify_reason(row["title"] or "", "", [])
         if rule_reason:
             status, score, reason = "drop", 0, f"规则:{rule_reason}"
             rule_drop += 1
@@ -213,8 +271,10 @@ def main() -> int:
                 # 默认路径维持旧行为（写 keep），避免模型抖动时整条流水线空转；
                 # 补判路径绝不写 keep——否则又把「没判过」固化成「放行」，
                 # 原样保留旧状态，等下次再补。
-                if args.retry_errors:
-                    status, score, reason = None, -1, f"LLM异常(补判失败):{type(exc).__name__}"
+                # 图文复审同此理：这里的默认态是 drop，模型失败不能把它翻成 keep，
+                # 那是把「没判成」当成「判过了」，等于误放行。
+                if args.retry_errors or args.recheck_images:
+                    status, score, reason = None, -1, f"LLM异常(复审失败):{type(exc).__name__}"
                 else:
                     status, score, reason = "keep", -1, f"LLM异常默认保留:{type(exc).__name__}"
         if status is None:
@@ -235,6 +295,16 @@ def main() -> int:
                 conn.execute(
                     "update items set keep_status=?, keep_score=?, keep_reason=?, "
                     "transcript_status='filtered' where uid=?",
+                    (status, score, reason, row["uid"]),
+                )
+            elif args.recheck_images and status == "keep" \
+                    and row["transcript_status"] == "filtered":
+                # 图文条目被复活：'filtered' 是当初被判 drop 时落的转录终态，
+                # 复活后必须改回图文该有的终态 skipped_no_video，
+                # 否则默认 pick 会把它当成「人工复活」重新丢进转录队列。
+                conn.execute(
+                    "update items set keep_status=?, keep_score=?, keep_reason=?, "
+                    "transcript_status='skipped_no_video' where uid=?",
                     (status, score, reason, row["uid"]),
                 )
             else:

@@ -457,6 +457,149 @@ def add_knowledge_note(kb_id: str, title: str, content_id: str, folder_id: str =
     return call(f"{WIKI}/add_knowledge", body)
 
 
+# ---------------------------------------------------------------- 文件直传（media 线）
+
+# 笔记线（note）装不了图片，图片要走文件线（media）：
+# create_media 申请预签名地址 → PUT 二进制 → add_knowledge 入库。
+# 三步缺一不可，顺序也不能换。
+
+_MIME = {
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+    ".md": "text/markdown", ".txt": "text/plain", ".pdf": "application/pdf",
+}
+
+# ima 的媒体类型码。实测：传 7 上传 jpg，服务端会存成 9（图片）；
+# 但这个字段**不能省**——省略直接报 220001 参数错误。
+# 9=图片 7=文档 11=笔记 12=会话
+_MEDIA_TYPE = {
+    ".jpg": 9, ".jpeg": 9, ".png": 9, ".gif": 9, ".webp": 9, ".bmp": 9,
+    ".md": 7, ".txt": 7, ".pdf": 7,
+}
+
+
+def _guess_type(path: Path) -> str:
+    return _MIME.get(path.suffix.lower(), "application/octet-stream")
+
+
+def _guess_media_type(path: Path) -> int:
+    return _MEDIA_TYPE.get(path.suffix.lower(), 7)
+
+
+def create_media(kb_id: str, file_name: str, file_size: int, *,
+                 content_type: str = "", file_ext: str = "") -> dict[str, Any]:
+    """申请媒体 id + COS 预签名直传地址。"""
+    ext = file_ext or Path(file_name).suffix.lstrip(".").lower()
+    body = {
+        "apply_upload_mode": 1,
+        "knowledge_base_id": kb_id,
+        "file_name": file_name,
+        "file_size": int(file_size),
+        "file_ext": ext,
+        "content_type": content_type or "application/octet-stream",
+    }
+    return call(f"{WIKI}/create_media", body)
+
+
+def put_presigned(url: str, headers: dict[str, str], data: bytes) -> None:
+    """把二进制 PUT 到预签名地址。
+
+    两个坑：
+    1. auth_headers 必须**原样**带全（它就是签名凭据），少一个字段就 403；
+    2. Content-Length 必须等于 create_media 时报的 file_size——
+       Windows 下用文本模式写会把 \\n 变成 \\r\\n，字节数对不上，COS 直接拒。
+    """
+    request = urllib.request.Request(url, data=data, method="PUT")
+    for key, value in (headers or {}).items():
+        request.add_header(key, value)
+    request.add_header("Content-Length", str(len(data)))
+    try:
+        with _OPENER.open(request, timeout=180) as response:
+            body = response.read().decode("utf-8", "ignore")
+            if response.status >= 400:
+                raise ImaError("cos_put", response.status, body[:300])
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "ignore")
+        raise ImaError("cos_put", exc.code, raw[:300]) from exc
+    except OSError as exc:          # URLError / TimeoutError / ConnectionResetError 都是它
+        raise ImaError("cos_put", "network", f"{type(exc).__name__}: {exc}") from exc
+
+
+def put_cos_object(cred: dict[str, Any], data: bytes) -> None:
+    """把二进制 PUT 到 COS 对象存储。
+
+    create_media 返回的不是预签名 URL，而是一组**临时凭证**
+    （secret_id/secret_key/token/bucket_name/region/cos_key），
+    要用官方 SDK 的 CosS3Client 带上 token 上传。
+
+    SDK 是可选依赖：只在真正传文件时才 import，
+    免得没装 qcloud_cos 的机器整个模块都用不了。
+    """
+    try:
+        from qcloud_cos import CosConfig, CosS3Client
+    except ImportError as exc:
+        raise ImaError("cos_put", "missing_sdk",
+                       "缺少 cos-python-sdk-v5：pip install cos-python-sdk-v5") from exc
+    config = CosConfig(
+        Region=str(cred.get("region") or "ap-shanghai"),
+        SecretId=str(cred.get("secret_id") or ""),
+        SecretKey=str(cred.get("secret_key") or ""),
+        Token=str(cred.get("token") or ""),
+    )
+    client = CosS3Client(config)
+    bucket = str(cred.get("bucket_name") or "")
+    key = str(cred.get("cos_key") or "")
+    if not bucket or not key:
+        raise ImaError("cos_put", "empty", "凭证里缺 bucket_name 或 cos_key")
+    client.put_object(Bucket=bucket, Body=data, Key=key)
+
+
+def upload_file(kb_id: str, local_path: str | Path, *, folder_id: str = "",
+                title: str = "", content_type: str = "", media_type: int = 0,
+                file_name: str = "",
+                duplicate_name_strategy: str = "DUPLICATE_NAME_STRATEGY_SAVE") -> str:
+    """把一个本地文件直传进知识库，返回知识条目 media_id。
+
+    file_name 决定 ima 里显示的标题——实测传 title 参数**无效**，
+    服务端一律用 file_name。所以要让条目有可读名字，就得把名字塞进 file_name，
+    而本地文件可以保持原样（create_media 的 file_name 与 COS 的 cos_key 是两回事）。
+
+    duplicate_name_strategy 用 SAVE（保留两份）还是 REPLACE（覆盖），
+    由调用方按幂等需求决定——REPLACE 在实测中不生效（会多出一条同名）。
+    """
+    path = Path(local_path)
+    data = path.read_bytes()
+    name = file_name or path.name
+    media = create_media(kb_id, name, len(data),
+                         content_type=content_type or _guess_type(path),
+                         file_ext=Path(name).suffix.lstrip(".").lower())
+    media_id = str(media.get("media_id") or "")
+    if not media_id:
+        raise ImaError("create_media", "empty", "没有返回 media_id")
+
+    upload = media.get("upload_url") or {}
+    url = str(upload.get("presigned_url") or "")
+    if url:
+        put_presigned(url, upload.get("auth_headers") or {}, data)
+    else:
+        cred = media.get("cos_credential") or {}
+        if not cred:
+            raise ImaError("create_media", "empty",
+                           "既没有预签名地址也没有 cos_credential")
+        put_cos_object(cred, data)
+
+    body: dict[str, Any] = {
+        "knowledge_base_id": kb_id,
+        "media_id": media_id,
+        "media_type": media_type or _guess_media_type(path),
+        "duplicate_name_strategy": duplicate_name_strategy,
+    }
+    if folder_id:
+        body["folder_id"] = folder_id
+    added = call(f"{WIKI}/add_knowledge", body)
+    return str(added.get("media_id") or media_id)
+
+
 # ---------------------------------------------------------------- 笔记（note）
 
 

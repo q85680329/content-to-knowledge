@@ -89,6 +89,8 @@ MAX_BYTES = 300_000        # 单卷字节上限：纯目录约 250 字节/条，
                            # 带正文的条目会迅速顶到这里，所以两个上限都要看
 MIN_GROUP = 25             # 一个领域不足这个数就不单独建夹，并进 19-其他知识
 MAX_TRANSCRIPT = 12_000    # 单条口播上限，超长转录截断，避免一条吃掉半卷
+MAX_OCR = 6_000            # 单条画面文字上限。实测最长 4831 字，留一点余量
+MAX_IMAGE_LINKS = 12       # 单条最多列 12 个原图地址，再多就把正文撑爆了
 
 # ---------------------------------------------------------------- 固定号段
 # 号段按远端实测状态写死（2026-12-03 核对）：
@@ -175,6 +177,26 @@ def _extract_tags(title: str, desc: str) -> list[str]:
     return list(dict.fromkeys(_TAG_RE.findall(f"{title or ''} {desc or ''}")))
 
 
+def parse_images(raw: str) -> list[str]:
+    """解析 items.image_urls：JSON 数组字符串 → 图片地址列表。
+
+    库里存的是 JSON 文本（如 '["https://…","https://…"]'）。历史上有过
+    裸换行分隔的脏数据，所以 JSON 失败时退回按行拆，脏格式不该让整卷构建失败。
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return [str(u).strip() for u in data if str(u).strip()]
+        if isinstance(data, str) and data.strip():
+            return [data.strip()]
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return [line.strip() for line in raw.splitlines() if line.strip()]
+
+
 def load_rows() -> list[dict]:
     """从编目库重建条目清单，字段与旧的 rows.json 兼容，额外带 collected。"""
     conn = sqlite3.connect(DB, timeout=30)
@@ -183,7 +205,7 @@ def load_rows() -> list[dict]:
     store.ensure_seq(conn)  # Q59：稳定序号，一次性分配、只增不改
     items = conn.execute(
         "select uid, native_id, title, author, bucket, note_path, first_seen, "
-        "source_url, seq from items"
+        "source_url, seq, media_kind from items"
     ).fetchall()
     conn.close()
 
@@ -212,6 +234,9 @@ def load_rows() -> list[dict]:
                 "tags": _extract_tags(title, desc or title),
                 "bucket": it["bucket"] or "",
                 "source_url": it["source_url"] or "",
+                # media_kind 决定这条是「视频」还是「纯图文」——图文没有口播，
+                # 它的正文载体是画面 OCR，渲染时要分开处理（见 render_entry）
+                "media_kind": it["media_kind"] or "",
                 # first_seen 是「我们抓到的时刻」，不是「用户收藏的时刻」。
                 # 抖音收藏页不暴露收藏时间，雪花 ID 推出来的发布时间又对不上，
                 # 所以只如实标注收录月份，不假装是发布时间。
@@ -231,7 +256,8 @@ def load_content() -> dict[str, dict]:
     out: dict[str, dict] = {}
 
     for row in conn.execute(
-        "select native_id, source_url, author, bucket from items"
+        "select native_id, source_url, author, bucket, media_kind, ocr_text,"
+        " image_urls, cover_url from items"
         " where keep_status is null or keep_status != 'drop'"
     ):
         out[row["native_id"]] = {
@@ -243,6 +269,13 @@ def load_content() -> dict[str, dict]:
             "value": "",
             "tools": [],
             "tags": "",
+            # 画面文字：图文条目唯一的正文载体，视频条目是关键帧补充信息。
+            # 2026-12-05 实测 288/289 图文条目、1951/1951 视频条目已有 OCR，
+            # 断点一直在下游（build_kb 没读这个字段），不是采集缺失。
+            "media_kind": row["media_kind"] or "",
+            "ocr": (row["ocr_text"] or "").strip(),
+            "images": parse_images(row["image_urls"]),
+            "cover_url": row["cover_url"] or "",
         }
 
     # 有纠错就用纠错版：原始 ASR 的错字会原封不动进 ima，检索和阅读都受影响
@@ -344,12 +377,18 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
     Q59：no = 领域号-稳定seq（如 12-0417），不再用排序位置。"""
     lines = [f"### {no}｜{row['title'].strip() or '（无标题）'}", ""]
 
+    images = extra.get("images") or []
+    ocr = (extra.get("ocr") or "").strip()
     meta = [f"作者：{row.get('author') or '未知'}"]
     if row.get("collected"):
         meta.append(f"收录于 {row['collected']}")
     if extra.get("chars"):
         meta.append(f"口播 {extra['chars']} 字")
-    else:
+    if extra.get("media_kind") == "image":
+        meta.append(f"图文 {len(images)} 张（无口播，知识在画面里）")
+    elif ocr:
+        meta.append(f"画面文字 {len(ocr)} 字")
+    if not extra.get("chars") and not ocr:
         meta.append("仅目录信息")
     lines.append("- " + "　｜　".join(meta))
     if extra.get("source_url"):
@@ -404,6 +443,31 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
         lines += ["", "**口播原文**：", "", body]
         if truncated:
             lines += ["", f"（原文共 {extra['chars']} 字，此处截断至 {MAX_TRANSCRIPT} 字）"]
+
+    # 画面文字：纯图文条目的**全部**知识，视频条目的补充信息。
+    # 图文没有口播，这块就是它唯一的正文——不渲染等于 289 条收藏只留了个标题，
+    # 在 ima 里既搜不到也读不到，等于没收录。
+    if ocr:
+        is_image = extra.get("media_kind") == "image"
+        body = ocr
+        truncated = len(body) > MAX_OCR
+        if truncated:
+            body = body[:MAX_OCR]
+        if is_image:
+            head = f"**画面文字**（图文 OCR，{len(images)} 张图，共 {len(ocr)} 字"
+        else:
+            head = f"**关键帧画面文字**（补充信息，共 {len(ocr)} 字"
+        if truncated:
+            head += f"，此处截断至 {MAX_OCR} 字"
+        head += "）："
+        lines += ["", head, "", body]
+
+    # 原图地址：命中后能一键回到抖音看原图；正文链接也便于外部检索回溯
+    if images:
+        shown = images[:MAX_IMAGE_LINKS]
+        links = "　".join(f"[图 {i + 1}]({u})" for i, u in enumerate(shown))
+        more = f"共 {len(images)} 张　" if len(images) > len(shown) else ""
+        lines += ["", f"**原图**：{more}{links}"]
 
     lines.append("")
     return "\n".join(lines)
@@ -494,7 +558,9 @@ class Folder:
 
     @property
     def with_body(self) -> int:
-        return sum(1 for _, e in self.entries if e.get("text"))
+        # 有口播或有画面文字都算「有正文」——图文条目没有口播，
+        # 只认 text 会把它们全算成空条目，报告和排序都会失真
+        return sum(1 for _, e in self.entries if e.get("text") or e.get("ocr"))
 
 
 # 采集残留：抖音在标题超长时会把后半截换成提示语，
@@ -622,7 +688,7 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
             key=lambda pair: (
                 INTENT_SECTIONS.index(pair[0]["_cls"]["intent"])
                 if pair[0]["_cls"]["intent"] in INTENT_SECTIONS else 99,
-                0 if pair[1].get("text") else 1,
+                0 if (pair[1].get("text") or pair[1].get("ocr")) else 1,
                 (pair[0].get("author") or "\uffff"),
                 pair[0].get("title") or "",
             )
@@ -657,13 +723,16 @@ def volume_title(folder: Folder, index: int, total: int) -> str:
 
 def volume_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
     body_count = sum(1 for _, e, _, _ in vol["blocks"] if e.get("text"))
+    ocr_count = sum(1 for _, e, _, _ in vol["blocks"]
+                    if not e.get("text") and e.get("ocr"))
     head = [
         f"# {volume_title(folder, vol['index'], total_vols)}",
         "",
         f"> {folder.desc}",
         f"> 平台：{folder.platform}｜分类：{folder.title}（第 {folder.slot:02d} 号）",
         f"> 本卷 {len(vol['blocks'])} 条（第 {vol['index']}/{total_vols} 卷），"
-        f"其中 {body_count} 条带口播全文，其余为目录信息。",
+        f"其中 {body_count} 条带口播全文、{ocr_count} 条以画面文字为主体，"
+        f"其余为目录信息。",
         f"> 条目编号 = 领域号-稳定序号（如 12-0417），编号绑定条目不随增删变化；"
         f"卷内按用途分节、同作者相邻。",
         "",
@@ -671,7 +740,12 @@ def volume_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
         "",
     ]
     for row, extra, no, _ in vol["blocks"]:
-        mark = "〔全文〕" if extra.get("text") else ""
+        if extra.get("text"):
+            mark = "〔全文〕"
+        elif extra.get("ocr"):
+            mark = "〔图文〕" if extra.get("media_kind") == "image" else "〔画面〕"
+        else:
+            mark = ""
         # 目录与正文读同一个编号（Q58：此前目录按卷重数，正文按全夹连续，
         # 两个号对不上）。全角空格分隔，避免 markdown 把编号解析成有序列表。
         head.append(f"{no}　{row['title'].strip()[:56]} {mark}")
@@ -740,8 +814,10 @@ def print_report(folders: list[Folder], inbox: list[dict], junk: list[dict],
         for vol in folder.volumes:
             b = sum(len(x[3].encode()) for x in vol["blocks"])
             body = sum(1 for _, e, _, _ in vol["blocks"] if e.get("text"))
+            pic = sum(1 for _, e, _, _ in vol["blocks"]
+                      if not e.get("text") and e.get("ocr"))
             print(f"  {volume_title(folder, vol['index'], len(folder.volumes))}  "
-                  f"{len(vol['blocks']):>4} 条  {human_bytes(b):>8}  全文 {body}")
+                  f"{len(vol['blocks']):>4} 条  {human_bytes(b):>8}  全文 {body}  画面 {pic}")
 
     if inbox:
         print(f"\n【inbox 抽样（共 {len(inbox)} 条，领域判不出）】")
@@ -806,6 +882,8 @@ def sync_volumes(
     # （ima 有频控，请求量翻倍会直接顶到 200001）。
     platform_ids: dict[str, str] = {}
     child_cache: dict[str, dict[str, str]] = {}
+    # 分类夹 → 其「· 归档」子夹 id。旧卷改名后挪进去，主夹只留现行版本。
+    archive_ids: dict[str, str] = {}
 
     for folder in folders:
         if only and only not in folder.name:
@@ -843,6 +921,14 @@ def sync_volumes(
         if not existed:
             created.append(folder.folder_name)
 
+        # 分类夹的归档子夹：`{分类夹名} · 归档`，与分类夹同在平台夹下。
+        # 旧卷改名后挪进去，主夹里只留现行版本。
+        if folder.platform and folder.folder_name not in archive_ids:
+            archive_name = f"{folder.folder_name} · 归档"
+            archive_ids[folder.folder_name] = ima.ensure_folder(
+                kb_id, archive_name, child_cache.get(parent_id), parent_id=parent_id
+            )
+
         # 拉一次该夹的现有标题，作为台账缺失时的兜底（历史手工上传的卷也在里面）
         # limit 给 200：待复核夹可能有几百个卷，list_knowledge 内部会分页。
         known: dict[str, str] = {}
@@ -869,6 +955,16 @@ def sync_volumes(
                 try:
                     ima.rename_knowledge(kb_id, old_mid, f"[归档] {title}")
                     archived.append(title)
+                    # 改名后把它挪进分类的「· 归档」子夹。ima 的夹不能移动，
+                    # 但条目可以（move_knowledge 对笔记有效），所以旧卷不会
+                    # 一直占在主夹里被当成现行版本。
+                    if folder.platform and archive_ids.get(folder.folder_name):
+                        try:
+                            ima.move_knowledge(
+                                kb_id, old_mid, archive_ids[folder.folder_name]
+                            )
+                        except ima.ImaError as exc:
+                            print(f"  ! 归档卷移入归档夹失败：{exc}")
                 except ima.ImaError as exc:
                     print(f"  ! 归档 {title} 失败：{exc}（继续上传，可能出现同名）")
 
