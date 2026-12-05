@@ -115,7 +115,7 @@ def main() -> int:
     add("")
 
     # 我们的投递台账 vs 远端
-    state_path = ROOT / "ima-export" / "upload-state.json"
+    state_path = ROOT / "config" / "state" / "ima_upload_state.json"   # Q98
     add("## 三、根级条目（不在任何夹里）")
     add("")
     add("根级是最容易误伤的地方——它没有夹名保护，条目散着放。实测内容：")

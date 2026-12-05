@@ -79,7 +79,9 @@ OUT_DIR = ROOT / "ima-export"
 PLAN_FILE = OUT_DIR / "plan.json"
 # 上传台账：记每卷的内容指纹与远端 media_id，是「断点续传」和「内容更新」的唯一依据。
 # 不落这个文件，重跑就只能靠标题猜，猜错就是重复文件（ima 删不掉）。
-STATE_FILE = OUT_DIR / "upload-state.json"
+# Q98：卷投递台账放在 config/state/（与其他台账同处）。
+# 此前在 ima-export/ 里——那是「要投递的卷」目录，容易被误当成卷的一部分。
+STATE_FILE = ROOT / "config" / "state" / "ima_upload_state.json"
 
 sys.path.insert(0, str(ROOT))
 from core import store  # noqa: E402

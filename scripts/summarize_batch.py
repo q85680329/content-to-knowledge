@@ -58,6 +58,7 @@ USE_MASK = False
 # 起因是一条 JSON 截断的坏数据永远重试失败，守护每轮看到「无进展」，
 # 3 轮后把整条流水线判成登录态失效并退出。坏数据不该拖停整条管道。
 MAX_ATTEMPTS = 3
+_PROMPT_HASH = ''   # Q80：当前 prompt 指纹
 
 SYSTEM = "你是知识库编辑，负责给用户收藏的短视频写索引卡片。只输出 JSON，不要任何解释或代码块标记。"
 
@@ -92,6 +93,18 @@ TEMPLATE = """下面是一条视频的口播转录，来自语音识别，可能
 
 输出格式：
 {{"summary":"一到两句话说明这条内容具体讲了什么，不超过80字","points":["要点1","要点2","要点3"],"value":"一句话说明它适合谁、能解决什么问题","tags":["主题词","主题词","主题词"],"tools":[{{"name":"工具名","use":"这条视频里用它做了什么"}}],"questions":["用户可能会怎么问1","用户可能会怎么问2","用户可能会怎么问3"],"concepts":[{{"term":"术语","def":"大白话解释"}}]}}"""
+
+
+def prompt_hash() -> str:
+    """Q80：当前摘要 prompt 的指纹（sha256 前 16 位）。
+
+    用来判断「这次重跑是不是换了 prompt」：
+    - 同一个 prompt 重跑 → 不升版本（幂等）
+    - prompt 改了 → 版本递增，旧版本归档到 summary_versions
+    """
+    import hashlib
+    material = TEMPLATE + MERGE_TEMPLATE + CHUNK_TEMPLATE
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
 
 
 def log(msg: str) -> None:
@@ -455,9 +468,11 @@ def pick_rows(conn: sqlite3.Connection, limit: int, force: bool) -> list[dict]:
 
 
 def run(args: argparse.Namespace) -> int:
-    global USE_MASK
+    global USE_MASK, _PROMPT_HASH
     if getattr(args, "no_mask", False):
         USE_MASK = False
+    # Q80：算一次当前 prompt 指纹，重跑时据此决定要不要升版本
+    _PROMPT_HASH = prompt_hash()
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.executescript(store.SCHEMA)
@@ -571,6 +586,7 @@ def run(args: argparse.Namespace) -> int:
                 model=args.model,
                 source_len=len(text),
                 platform=row.get("platform") or "douyin",
+                prompt_hash=_PROMPT_HASH,   # Q80：版本化依据
             )
             # 成功后清零重试计数（之前失败过、这次成了）
             thread_conn.execute(

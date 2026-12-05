@@ -31,7 +31,7 @@ from core.ima_target import kb_id as resolve_kb_id  # noqa: E402  Q90：kb_id �
 sys.stdout.reconfigure(encoding="utf-8")
 
 OUT_DIR = ROOT / "ima-export"
-STATE_FILE = ROOT / "ima-export" / "upload-state.json"
+STATE_FILE = ROOT / "config" / "state" / "ima_upload_state.json"   # Q98：与其他台账同处
 IMG_STATE = ROOT / "config" / "state" / "ima_images.json"
 REPORT = ROOT / "docs" / "ima-review.md"
 
@@ -119,7 +119,7 @@ def reset_ledgers() -> int:
     否则下次重跑会认为「这些已经投过了」而跳过——你删掉的内容就永远回不来。
     """
     targets = [
-        ROOT / "ima-export" / "upload-state.json",
+        ROOT / "config" / "state" / "ima_upload_state.json",   # Q98
         ROOT / "config" / "state" / "ima_images.json",
         ROOT / "config" / "state" / "ima_cards.json",
     ]
@@ -127,7 +127,7 @@ def reset_ledgers() -> int:
         if path.exists():
             backup = path.with_suffix(path.suffix + ".bak")
             backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
-            if path.name == "upload-state.json":
+            if path.name == "ima_upload_state.json":
                 path.write_text(json.dumps({"volumes": {}, "failed": []},
                                            ensure_ascii=False, indent=2),
                                 encoding="utf-8")

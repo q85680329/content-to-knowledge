@@ -202,7 +202,7 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
 # 注意：改表走 VERSIONED（SQLite 无 add column if not exists，同一条
 # alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 # Q79（2026-12-05）：跨进程联动标记。复核裁决（keep/drop/redo）后置位
 # needs_rebuild，守护轮末读到即重建知识库卷，裁决结果 1 小时内进交付卷。
@@ -275,6 +275,23 @@ VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
         "at text not null default '')"),
     (8, "create index if not exists idx_llm_calls_task on llm_calls(task, at)"),
     (8, "create index if not exists idx_llm_calls_at on llm_calls(at)"),
+    # Q80（2026-12-05）：摘要可迭代。
+    # 原来 summaries 一次 upsert 就覆盖，改了摘要 prompt 之后**旧版本没了**，
+    # 无法回答「改了 prompt 之后是变好还是变坏」。
+    # 现在：version 递增 + prompt_hash 记录用的哪个 prompt；
+    # 旧版本进 summary_versions 历史表。
+    (9, "alter table summaries add column version integer not null default 1"),
+    (9, "alter table summaries add column prompt_hash text not null default ''"),
+    (9, "create table if not exists summary_versions ("
+        "uid text not null, "
+        "version integer not null default 1, "
+        "summary text not null default '', "
+        "points text not null default '', "
+        "model text not null default '', "
+        "prompt_hash text not null default '', "
+        "status text not null default 'ok', "
+        "at text not null default '', "
+        "primary key (uid, version))"),
 )
 
 
@@ -804,6 +821,7 @@ def save_summary(
     status: str = "ok",
     error: str = "",
     platform: str = "douyin",
+    prompt_hash: str = "",
 ) -> None:
     """单条摘要。points/tags 用 | 分隔存字符串，避免为一点结构化数据加表。
 
@@ -813,23 +831,54 @@ def save_summary(
     """
     tool_json = json.dumps(tools or [], ensure_ascii=False)
     concept_json = json.dumps(concepts or [], ensure_ascii=False)
+
+    # ---- Q80（2026-12-05）：摘要可迭代 ----
+    # 原来直接覆盖，改了 prompt 之后旧版本就没了，无法回答
+    # 「改 prompt 之后是变好还是变坏」。
+    # 现在：同一 uid 重跑时 version 递增，**旧版本先归档到 summary_versions**，
+    # prompt_hash 记下用的是哪个 prompt（同样的 prompt 重跑不升版本）。
+    version = 1
+    old = conn.execute(
+        "select version, summary, points, model, prompt_hash, status "
+        "from summaries where uid=?", (uid,)
+    ).fetchone()
+    if old is not None:
+        old_hash = old["prompt_hash"] or ""
+        old_version = int(old["version"] or 1)
+        if old_hash and old_hash == prompt_hash:
+            # 同一个 prompt 重跑 → 不升版本，直接覆盖（幂等）
+            version = old_version
+        else:
+            version = old_version + 1
+            # 归档旧版本（只在内容真的变了时归档，避免刷历史）
+            if (old["summary"] or "") != summary or (old["points"] or "") != "|".join(points):
+                conn.execute(
+                    "insert or replace into summary_versions "
+                    "(uid, version, summary, points, model, prompt_hash, status, at) "
+                    "values (?,?,?,?,?,?,?,?)",
+                    (uid, old_version, old["summary"] or "", old["points"] or "",
+                     old["model"] or "", old_hash, old["status"] or "", utc_now()),
+                )
+
     conn.execute(
         """
         insert into summaries (uid, platform, native_id, summary, points, value, tags,
                                tools, questions, concepts, evidence,
-                               model, source_len, status, error, created_at)
-        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               model, source_len, status, error, created_at,
+                               version, prompt_hash)
+        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         on conflict(uid) do update set
             summary=excluded.summary, points=excluded.points, value=excluded.value,
             tags=excluded.tags, tools=excluded.tools,
             questions=excluded.questions, concepts=excluded.concepts,
             evidence=excluded.evidence,
             model=excluded.model, source_len=excluded.source_len, status=excluded.status,
-            error=excluded.error, created_at=excluded.created_at
+            error=excluded.error, created_at=excluded.created_at,
+            version=excluded.version, prompt_hash=excluded.prompt_hash
         """,
         (uid, platform, native_id, summary, "|".join(points), value, "|".join(tags),
          tool_json, "|".join(questions or []), concept_json, evidence,
-         model, source_len, status, error, utc_now()),
+         model, source_len, status, error, utc_now(), version, prompt_hash),
     )
 
 
