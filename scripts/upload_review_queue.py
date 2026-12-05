@@ -34,58 +34,138 @@ def log(msg: str) -> None:
         fh.write(line + "\n")
 
 
+# 复核队列的唯一取数口径：云端上报（fetch_suspects）和本机控制台
+# （suspect_page / suspect_detail）共用同一段 SQL 与同一个疑点解析函数。
+# 早先控制台另写了一套，一旦某边改了「排除 drop」的规则，两边就会给出
+# 不同的待复核数——控制台显示 981、云端队列 1000，人根本没法对账。
+_SUSPECT_COLS = ("i.uid, i.title, i.source_url, s.summary, s.faith_status, s.faith_note, "
+                 "t.halluc_status, t.halluc_note, t.text, t.polished")
+_SUSPECT_FROM = """
+    from items i
+    left join summaries s on s.uid=i.uid and s.status='ok'
+    left join transcripts t on t.uid=i.uid and t.status='ok'
+    where (s.faith_status='suspect' or t.halluc_status='suspect')
+      -- 已丢弃的内容不再上报：它不会进知识库，人工复核它没有意义
+      and coalesce(i.keep_status, '') != 'drop'
+"""
+_SOURCE_COND = {
+    "all": "1=1",
+    "faith": "s.faith_status='suspect'",
+    "halluc": "t.halluc_status='suspect'",
+}
+
+
+def _reasons(row) -> tuple[str, str]:
+    """把 faith_note / halluc_note 解析成一句人话 + 来源标记。"""
+    reasons, sources = [], []
+    if row["faith_status"] == "suspect":
+        reasons.append((row["faith_note"] or "摘要忠实度抽检不合格").strip())
+        sources.append("faith")
+    if row["halluc_status"] == "suspect":
+        halluc_note = row["halluc_note"] or ""
+        try:
+            h = json.loads(halluc_note)
+            flags = h.get("flags") or []
+            if flags:
+                reasons.append("；".join(str(f)[:120] for f in flags[:4]))
+            else:
+                reasons.append("转录疑似幻觉/数字漂移")
+        except (json.JSONDecodeError, TypeError):
+            reasons.append(halluc_note[:200] or "转录疑似幻觉/数字漂移")
+        sources.append("halluc")
+    return " | ".join(reasons)[:2000], "+".join(sources)
+
+
+def _shape(row, *, with_text: bool) -> dict:
+    reason, source = _reasons(row)
+    out = {
+        "uid": row["uid"],
+        "title": (row["title"] or "")[:200],
+        "summary": (row["summary"] or "")[:4000 if with_text else 240],
+        "reason": reason,
+        "source": source,
+        "note": "",
+        "url": (row["source_url"] or "")[:500],
+        # 正文字数给列表页做「值不值得点开」的参考，不必传正文
+        "chars": len(row["text"] or ""),
+    }
+    if with_text:
+        # 原文与纠错后文本都给全文：判断数字漂移必须两边对照，只给片段会
+        # 导致「显示不全」而无法裁决。6000 字是手机一屏能读完的上限。
+        out["raw_text"] = (row["text"] or "")[:6000]
+        out["polished_text"] = (row["polished"] or "")[:6000]
+    return out
+
+
 def fetch_suspects() -> list[dict]:
+    """全量 + 全文，只给云端上报用（一次性 push，不是每次面板轮询）。"""
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
-            """select i.uid, i.title, i.source_url,
-                      s.summary, s.faith_status, s.faith_note,
-                      t.halluc_status, t.halluc_note, t.text, t.polished
-               from items i
-               left join summaries s on s.uid=i.uid and s.status='ok'
-               left join transcripts t on t.uid=i.uid and t.status='ok'
-               where (s.faith_status='suspect' or t.halluc_status='suspect')
-                 -- 已丢弃的内容不再上报：它不会进知识库，人工复核它没有意义
-                 and coalesce(i.keep_status, '') != 'drop'
-               order by i.uid"""
+            f"select {_SUSPECT_COLS} {_SUSPECT_FROM} order by i.uid"
         ).fetchall()
     finally:
         conn.close()
-    out = []
-    for r in rows:
-        reasons, sources = [], []
-        if r["faith_status"] == "suspect":
-            reasons.append((r["faith_note"] or "摘要忠实度抽检不合格").strip())
-            sources.append("faith")
-        if r["halluc_status"] == "suspect":
-            halluc_note = r["halluc_note"] or ""
-            try:
-                h = json.loads(halluc_note)
-                flags = h.get("flags") or []
-                if flags:
-                    reasons.append("；".join(str(f)[:120] for f in flags[:4]))
-                else:
-                    reasons.append("转录疑似幻觉/数字漂移")
-            except (json.JSONDecodeError, TypeError):
-                reasons.append(halluc_note[:200] or "转录疑似幻觉/数字漂移")
-            sources.append("halluc")
-        out.append({
-            "uid": r["uid"],
-            "title": (r["title"] or "")[:200],
-            "summary": (r["summary"] or "")[:4000],
-            "reason": " | ".join(reasons)[:2000],
-            "source": "+".join(sources),
-            "note": "",
-            "url": (r["source_url"] or "")[:500],
-            # 原文与纠错后文本都存全文：人工判断数字漂移必须两边对照，
-            # 只给片段会导致「显示不全」而无法裁决。面板负责折叠展示。
-            # 全文保留到 6000 字：手机上一屏能读完，再长也看不下去；
-            # 单条 payload 控制在 ~24KB 以内，避免云端接口限长。
-            "raw_text": (r["text"] or "")[:6000],
-            "polished_text": (r["polished"] or "")[:6000],
-        })
-    return out
+    return [_shape(r, with_text=True) for r in rows]
+
+
+def suspect_page(limit: int = 20, offset: int = 0, source: str = "all") -> dict:
+    """控制台复核列表：只回元信息，正文点开再取。
+
+    981 条 suspect 全量带正文时单次响应 4.9MB，页面要一次性渲染 981 张
+    卡片、每 60 秒重传一遍——这是「一开复核页就卡」的真正原因，不是前端
+    不会优化。分页后单页 20 条约 40KB。
+    """
+    if source not in _SOURCE_COND:
+        source = "all"
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        cond = _SOURCE_COND[source]
+        total = int(conn.execute(
+            f"select count(*) {_SUSPECT_FROM} and {cond}"
+        ).fetchone()[0])
+        rows = conn.execute(
+            f"select {_SUSPECT_COLS} {_SUSPECT_FROM} and {cond} "
+            "order by i.uid limit ? offset ?",
+            (limit, offset),
+        ).fetchall()
+        # 三个口径一次算完：切换筛选不用再发请求
+        both = conn.execute(
+            "select sum(case when s.faith_status='suspect' then 1 else 0 end), "
+            "       sum(case when t.halluc_status='suspect' then 1 else 0 end), "
+            f"       count(*) {_SUSPECT_FROM}"
+        ).fetchone()
+    finally:
+        conn.close()
+    return {
+        "rows": [_shape(r, with_text=False) for r in rows],
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "source": source,
+        "counts": {
+            "all": int(both[2] or 0),
+            "faith": int(both[0] or 0),
+            "halluc": int(both[1] or 0),
+        },
+    }
+
+
+def suspect_detail(uid: str) -> dict | None:
+    """单条全文：摘要、原文、纠错后文本，用于左右对照。"""
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            f"select {_SUSPECT_COLS} {_SUSPECT_FROM} and i.uid=? limit 1", (uid,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return _shape(row, with_text=True) if row else None
 
 
 def _existing_uids(uids: list[str]) -> set[str]:

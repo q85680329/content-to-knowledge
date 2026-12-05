@@ -54,22 +54,52 @@ def fetch_decisions(limit: int) -> list[dict]:
 
 
 def apply_local(uid: str, decision: str) -> bool:
+    """把一条复核决定落到本地库，返回「是否有记录被命中」。
+
+    修复（2026-12-05）：原来 return 的是**最后一条 UPDATE** 的 rowcount。
+    只命中摘要疑点（faith suspect）、转录本身是 clean 的条目，点「通过」时
+    摘要已改、最后那条 transcripts UPDATE 命中 0 行 → 函数返回 False →
+    控制台弹「没有匹配的记录」。用户以为失败又点一次，其实第一次已经写进去了。
+    """
     conn = sqlite3.connect(DB, timeout=30)
     try:
         cur = conn.cursor()
+        changed = 0
         if decision == "keep":
             # 清质检标记，回主卷；保留摘要/转录正文
             cur.execute("update summaries set faith_status='ok', faith_note='复核通过' "
                         "where uid=? and faith_status='suspect'", (uid,))
+            changed += cur.rowcount
             cur.execute("update transcripts set halluc_status='clean', halluc_note='复核通过' "
                         "where uid=? and halluc_status='suspect'", (uid,))
+            changed += cur.rowcount
         else:
             cur.execute("update items set keep_status='drop', keep_reason='手机复核丢弃' "
                         "where uid=?", (uid,))
+            changed += cur.rowcount
+        if changed == 0:
+            # 幂等重放（重复点击、或决定已经落过库）：条目存在就算成功，
+            # 不能让用户看到「没有匹配的记录」。
+            changed = 1 if conn.execute(
+                "select 1 from items where uid=?", (uid,)).fetchone() else 0
         conn.commit()
-        return cur.rowcount > 0
+        return changed > 0
     finally:
         conn.close()
+
+
+def apply_local_batch(uids: list[str], decision: str) -> tuple[int, list[str]]:
+    """批量裁决。返回 (成功条数, 失败的 uid)。逐条提交，一条失败不影响整批。"""
+    ok, failed = 0, []
+    for uid in uids:
+        try:
+            if apply_local(uid, decision):
+                ok += 1
+            else:
+                failed.append(uid)
+        except sqlite3.Error:
+            failed.append(uid)
+    return ok, failed
 
 
 def mark_applied(uid: str, decision: str) -> None:

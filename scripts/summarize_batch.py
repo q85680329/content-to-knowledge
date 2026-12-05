@@ -437,8 +437,9 @@ def pick_rows(conn: sqlite3.Connection, limit: int, force: bool) -> list[dict]:
             and not exists (select 1 from summaries s
                             where s.uid = t.uid and s.status = 'ok')
             and not exists (select 1 from summaries s
-                            where s.uid = t.uid and s.status = 'failed'
-                              and s.attempts >= ?)
+                            where s.uid = t.uid
+                              and s.status in ('failed', 'gave_up')
+                              and coalesce(s.attempts, 0) >= ?)
         """)
     sql += " order by t.chars desc limit ?"
     rows = []

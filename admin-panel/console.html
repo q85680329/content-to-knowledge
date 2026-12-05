@@ -1,0 +1,1216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>内容中台 · 本机控制台</title>
+<style>
+  /* ── 设计令牌 ────────────────────────────────────────────────────────────
+     深色运维面板：中性冷灰底 + 四个状态色。所有前景色都在自己的底色上
+     过了 4.5:1；数字统一 tabular-nums，避免刷新时宽度跳动。
+     不引用任何外链字体/CDN——断网、内网、关机重启后都必须照常打开。 */
+  :root {
+    --bg:        #0A0E14;
+    --surface:   #111823;
+    --surface-2: #18202C;
+    --surface-3: #202A38;
+    --border:    #263243;
+    --border-2:  #33465C;
+    --fg:        #E7EEF7;
+    --fg-dim:    #B4C2D4;
+    --muted:     #8C9CB0;
+    --ok:        #2FD08B;
+    --ok-dim:    rgba(47, 208, 139, 0.14);
+    --warn:      #F5B544;
+    --warn-dim:  rgba(245, 181, 68, 0.14);
+    --danger:    #FF6B6B;
+    --danger-dim:rgba(255, 107, 107, 0.14);
+    --info:      #5B9DFF;
+    --info-dim:  rgba(91, 157, 255, 0.14);
+    --r-sm: 8px;
+    --r-md: 12px;
+    --r-lg: 16px;
+    --sp-1: 4px;
+    --sp-2: 8px;
+    --sp-3: 12px;
+    --sp-4: 16px;
+    --sp-5: 24px;
+    --sp-6: 32px;
+    --font: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    --mono: "Cascadia Mono", Consolas, ui-monospace, "SF Mono", monospace;
+    --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font);
+    font-size: 14px;
+    line-height: 1.55;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--info); outline-offset: 2px; border-radius: 4px; }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
+
+  /* ── 骨架 ─────────────────────────────────────────────────────────────── */
+  .shell { max-width: 1180px; margin: 0 auto; padding: 0 var(--sp-4) calc(96px + env(safe-area-inset-bottom)); }
+  .top {
+    position: sticky; top: 0; z-index: 30;
+    display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap;
+    padding: var(--sp-3) 0;
+    background: rgba(10, 14, 20, 0.9);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+  .brand b { font-size: 16px; font-weight: 700; letter-spacing: 0.3px; }
+  .brand span { font-size: 12px; color: var(--muted); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-dim); }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-dim); }
+  .dot.danger { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-dim); }
+  .dot.pulse { animation: pulse 2s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .top-right { margin-left: auto; display: flex; align-items: center; gap: var(--sp-2); }
+  .fresh { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .icon-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 36px; height: 36px; border-radius: var(--r-sm);
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--fg-dim);
+  }
+  .icon-btn:hover { background: var(--surface-3); color: var(--fg); }
+  .icon-btn svg { width: 16px; height: 16px; }
+
+  /* 数据过期横幅：快照时间超过 2 分钟才出现，避免正常 8 秒缓存就闪 */
+  .stale {
+    display: none; align-items: center; gap: var(--sp-2);
+    margin-top: var(--sp-3); padding: var(--sp-2) var(--sp-3);
+    background: var(--warn-dim); border: 1px solid rgba(245, 181, 68, 0.35);
+    border-radius: var(--r-sm); color: var(--warn); font-size: 13px;
+  }
+  .stale.on { display: flex; }
+  .stale svg { width: 15px; height: 15px; flex: none; }
+
+  /* ── 状态条 ───────────────────────────────────────────────────────────── */
+  .pills { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-4); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 6px 10px; border-radius: 999px;
+    background: var(--surface); border: 1px solid var(--border);
+    font-size: 12px; color: var(--fg-dim);
+  }
+  .pill b { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .pill.ok { border-color: rgba(47, 208, 139, 0.3); }
+  .pill.warn { border-color: rgba(245, 181, 68, 0.32); }
+  .pill.danger { border-color: rgba(255, 107, 107, 0.32); }
+
+  /* ── 动作区 ───────────────────────────────────────────────────────────── */
+  .actions { display: flex; gap: var(--sp-2); flex-wrap: wrap; margin-top: var(--sp-3); }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    min-height: 40px; padding: 0 var(--sp-4);
+    border-radius: var(--r-sm); border: 1px solid var(--border-2);
+    background: var(--surface-2); color: var(--fg);
+    font-size: 14px; font-weight: 600; white-space: nowrap;
+    transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-3); }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn svg { width: 15px; height: 15px; }
+  .btn.primary { background: var(--info); border-color: var(--info); color: #06101F; }
+  .btn.primary:hover:not(:disabled) { background: #74AFFF; }
+  .btn.danger { background: transparent; border-color: rgba(255,107,107,0.5); color: var(--danger); }
+  .btn.danger:hover:not(:disabled) { background: var(--danger-dim); }
+  .btn.ghost { background: transparent; }
+  .btn.small { min-height: 34px; padding: 0 var(--sp-3); font-size: 13px; }
+  .btn.ok { background: var(--ok); border-color: var(--ok); color: #04140D; }
+  .btn.ok:hover:not(:disabled) { background: #55DDA3; }
+
+  /* ── KPI ─────────────────────────────────────────────────────────────── */
+  .kpis {
+    display: grid; gap: var(--sp-2); margin-top: var(--sp-4);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  @media (min-width: 700px) { .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  .kpi {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r-md); padding: var(--sp-3) var(--sp-4);
+  }
+  .kpi .k { font-size: 12px; color: var(--muted); }
+  .kpi .v {
+    font-size: 26px; font-weight: 700; line-height: 1.25;
+    font-variant-numeric: tabular-nums; font-family: var(--mono);
+  }
+  .kpi .v.ok { color: var(--ok); }
+  .kpi .v.warn { color: var(--warn); }
+  .kpi .v.danger { color: var(--danger); }
+  .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  /* ── 流水线 ───────────────────────────────────────────────────────────── */
+  .pipe {
+    display: grid; gap: var(--sp-2); margin-top: var(--sp-2);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  @media (min-width: 760px) { .pipe { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+  .step {
+    position: relative; padding: var(--sp-2) var(--sp-3);
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+  }
+  .step .n { font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 5px; }
+  .step .q {
+    font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums;
+    font-family: var(--mono); color: var(--fg-dim); margin-top: 1px;
+  }
+  .step.has .q { color: var(--warn); }
+  .step.zero .q { color: var(--ok); }
+  .step.now { border-color: rgba(91,157,255,0.55); background: var(--info-dim); }
+  .step.now .n { color: var(--info); }
+  .step .now-tag { display: none; }
+  .step.now .now-tag { display: inline; }
+
+  /* ── 页签 ─────────────────────────────────────────────────────────────── */
+  .tabs {
+    display: flex; gap: 2px; margin-top: var(--sp-5);
+    border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none;
+  }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab {
+    position: relative; padding: var(--sp-3) var(--sp-4);
+    background: none; border: none; color: var(--muted);
+    font-size: 14px; font-weight: 600; white-space: nowrap;
+  }
+  .tab:hover { color: var(--fg-dim); }
+  .tab[aria-selected="true"] { color: var(--fg); }
+  .tab[aria-selected="true"]::after {
+    content: ""; position: absolute; left: var(--sp-3); right: var(--sp-3); bottom: -1px;
+    height: 2px; background: var(--info); border-radius: 2px;
+  }
+  .tab .count {
+    display: inline-block; margin-left: 5px; padding: 0 6px;
+    border-radius: 999px; background: var(--warn-dim); color: var(--warn);
+    font-size: 11px; font-variant-numeric: tabular-nums;
+  }
+  .tab .count.zero { background: var(--ok-dim); color: var(--ok); }
+
+  /* ── 卡片 / 区块 ──────────────────────────────────────────────────────── */
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r-md); padding: var(--sp-4);
+  }
+  .card + .card { margin-top: var(--sp-3); }
+  .card-h { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-3); }
+  .card-h h2 { font-size: 13px; font-weight: 700; letter-spacing: 0.6px; color: var(--fg-dim); }
+  .card-h .right { margin-left: auto; font-size: 12px; color: var(--muted); }
+  .sec-title {
+    font-size: 12px; font-weight: 700; letter-spacing: 1px; color: var(--muted);
+    margin: var(--sp-5) 0 var(--sp-2);
+  }
+  .empty {
+    padding: var(--sp-5) var(--sp-3); text-align: center; color: var(--muted); font-size: 13px;
+  }
+  .empty b { display: block; color: var(--fg-dim); font-size: 14px; margin-bottom: 4px; }
+  .err {
+    padding: var(--sp-3) var(--sp-4); border-radius: var(--r-sm);
+    background: var(--danger-dim); border: 1px solid rgba(255,107,107,0.3);
+    color: var(--danger); font-size: 13px;
+  }
+
+  /* 进行中任务 */
+  .run-item + .run-item { margin-top: var(--sp-2); }
+  .run-line { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+  .run-name { font-family: var(--mono); font-size: 13px; color: var(--info); }
+  .run-age { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  pre.tail {
+    margin-top: var(--sp-2); padding: var(--sp-2) var(--sp-3);
+    background: #070A0F; border: 1px solid var(--border); border-radius: var(--r-sm);
+    font-family: var(--mono); font-size: 12px; line-height: 1.65; color: var(--fg-dim);
+    white-space: pre-wrap; word-break: break-word;
+    max-height: 260px; overflow: auto;
+  }
+
+  .kv { display: grid; grid-template-columns: 88px 1fr; gap: 6px var(--sp-3); font-size: 13px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { color: var(--fg-dim); min-width: 0; }
+
+  /* ── 复核 ─────────────────────────────────────────────────────────────── */
+  .toolbar {
+    display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap;
+    margin: var(--sp-4) 0 var(--sp-3);
+  }
+  .seg { display: inline-flex; padding: 2px; background: var(--surface-2); border-radius: var(--r-sm); border: 1px solid var(--border); }
+  .seg button {
+    border: none; background: none; color: var(--muted);
+    padding: 6px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;
+  }
+  .seg button[aria-pressed="true"] { background: var(--surface-3); color: var(--fg); }
+  .seg button .c { margin-left: 4px; font-variant-numeric: tabular-nums; opacity: 0.8; }
+  .toolbar .spacer { margin-left: auto; }
+  .hint { font-size: 12px; color: var(--muted); }
+  .hint kbd {
+    font-family: var(--mono); font-size: 11px; padding: 1px 5px;
+    background: var(--surface-3); border: 1px solid var(--border-2);
+    border-radius: 4px; color: var(--fg-dim);
+  }
+
+  .rv {
+    display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: var(--sp-2);
+    padding: var(--sp-3); background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r-md); margin-bottom: var(--sp-2);
+    transition: border-color 120ms ease, background 120ms ease;
+  }
+  .rv:focus-visible { border-color: var(--info); outline: none; box-shadow: 0 0 0 2px var(--info-dim); }
+  .rv.sel { border-color: rgba(91,157,255,0.55); background: rgba(91,157,255,0.06); }
+  .rv .box {
+    width: 18px; height: 18px; margin-top: 2px; accent-color: var(--info);
+    cursor: pointer;
+  }
+  .rv-h { display: flex; align-items: flex-start; gap: var(--sp-2); flex-wrap: wrap; }
+  .rv-title {
+    font-size: 14px; font-weight: 650; line-height: 1.45; flex: 1 1 260px;
+    overflow-wrap: anywhere;
+  }
+  .tag {
+    display: inline-flex; align-items: center; gap: 4px; flex: none;
+    padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  }
+  .tag.faith { background: var(--warn-dim); color: var(--warn); }
+  .tag.halluc { background: var(--info-dim); color: var(--info); }
+  .tag .dot { width: 5px; height: 5px; box-shadow: none; background: currentColor; }
+  .rv-why {
+    margin-top: var(--sp-2); font-size: 13px; color: var(--warn);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    cursor: pointer; overflow-wrap: anywhere;
+  }
+  .rv-why.open { display: block; -webkit-line-clamp: unset; }
+  .rv-meta { margin-top: 6px; display: flex; gap: var(--sp-3); flex-wrap: wrap; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .rv-acts { display: flex; gap: var(--sp-2); margin-top: var(--sp-3); flex-wrap: wrap; }
+  .rv-body { margin-top: var(--sp-3); border-top: 1px dashed var(--border); padding-top: var(--sp-3); }
+  .rv-body .lab { font-size: 11px; letter-spacing: 1px; color: var(--muted); margin-bottom: 4px; }
+  .rv-text { font-size: 13px; color: var(--fg-dim); line-height: 1.65; overflow-wrap: anywhere; }
+  .cmp { display: grid; gap: var(--sp-3); margin-top: var(--sp-2); }
+  @media (min-width: 780px) { .cmp { grid-template-columns: 1fr 1fr; } }
+  .cmp .box { min-width: 0; }
+  .cmp pre {
+    margin: 0; max-height: 240px; overflow: auto;
+    padding: var(--sp-2); background: #070A0F; border: 1px solid var(--border);
+    border-radius: var(--r-sm); font-family: var(--mono); font-size: 12px; line-height: 1.65;
+    white-space: pre-wrap; word-break: break-word; color: var(--fg-dim);
+  }
+  .cmp pre.pol { background: rgba(91,157,255,0.07); border-color: rgba(91,157,255,0.25); }
+  .pager { display: flex; align-items: center; justify-content: center; gap: var(--sp-3); margin-top: var(--sp-4); }
+  .pager .info { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  /* 批量条：选中才出现，固定在底部，手指够得着 */
+  .bulkbar {
+    position: fixed; left: 50%; bottom: calc(var(--sp-4) + env(safe-area-inset-bottom));
+    transform: translate(-50%, 140%); z-index: 40;
+    display: flex; align-items: center; gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-4);
+    background: var(--surface-2); border: 1px solid var(--border-2);
+    border-radius: 999px; box-shadow: var(--shadow);
+    transition: transform 180ms ease, opacity 180ms ease; opacity: 0;
+  }
+  .bulkbar.on { transform: translate(-50%, 0); opacity: 1; }
+  .bulkbar .n { font-size: 13px; color: var(--fg-dim); white-space: nowrap; }
+
+  /* ── 日志 ─────────────────────────────────────────────────────────────── */
+  .logwrap { display: grid; gap: var(--sp-3); }
+  @media (min-width: 860px) { .logwrap { grid-template-columns: 240px minmax(0, 1fr); } }
+  .loglist { display: flex; flex-direction: column; gap: 2px; max-height: 320px; overflow: auto; }
+  .logitem {
+    display: flex; align-items: center; gap: var(--sp-2); width: 100%;
+    padding: 7px var(--sp-2); border: none; border-radius: 6px;
+    background: none; color: var(--fg-dim); font-size: 12px; text-align: left;
+  }
+  .logitem:hover { background: var(--surface-2); }
+  .logitem[aria-current="true"] { background: var(--info-dim); color: var(--fg); }
+  .logitem .sz { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+  .logitem .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); }
+  .logbox {
+    background: #070A0F; border: 1px solid var(--border); border-radius: var(--r-sm);
+    padding: var(--sp-3); font-family: var(--mono); font-size: 12px; line-height: 1.7;
+    color: var(--fg-dim); white-space: pre-wrap; word-break: break-word;
+    height: min(58vh, 520px); overflow: auto;
+  }
+
+  /* ── 告警 ─────────────────────────────────────────────────────────────── */
+  .alert {
+    display: flex; gap: var(--sp-2); padding: var(--sp-3);
+    background: var(--surface); border: 1px solid var(--border);
+    border-left: 3px solid var(--warn); border-radius: var(--r-sm);
+    margin-bottom: var(--sp-2);
+  }
+  .alert.fail { border-left-color: var(--danger); }
+  .alert .t { font-size: 11px; color: var(--muted); flex: none; font-variant-numeric: tabular-nums; }
+  .alert .m { font-size: 12.5px; color: var(--fg-dim); overflow-wrap: anywhere; font-family: var(--mono); }
+  .alert .src { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  /* ── 弹层 / toast ─────────────────────────────────────────────────────── */
+  .modal {
+    position: fixed; inset: 0; z-index: 60; display: none;
+    align-items: center; justify-content: center; padding: var(--sp-4);
+    background: rgba(4, 7, 12, 0.7);
+  }
+  .modal.on { display: flex; }
+  .dialog {
+    width: min(420px, 100%); background: var(--surface); border: 1px solid var(--border-2);
+    border-radius: var(--r-lg); box-shadow: var(--shadow); padding: var(--sp-5);
+  }
+  .dialog h3 { font-size: 16px; margin-bottom: var(--sp-2); }
+  .dialog p { font-size: 13.5px; color: var(--fg-dim); line-height: 1.65; }
+  .dialog .foot { display: flex; gap: var(--sp-2); justify-content: flex-end; margin-top: var(--sp-5); }
+  .toasts {
+    position: fixed; left: 50%; top: var(--sp-5); transform: translateX(-50%);
+    z-index: 70; display: flex; flex-direction: column; gap: var(--sp-2); align-items: center;
+    pointer-events: none;
+  }
+  .toast {
+    padding: var(--sp-2) var(--sp-4); border-radius: 999px;
+    background: var(--surface-3); border: 1px solid var(--border-2);
+    font-size: 13px; box-shadow: var(--shadow); animation: rise 180ms ease;
+    max-width: min(90vw, 520px);
+  }
+  .toast.ok { border-color: rgba(47,208,139,0.4); color: var(--ok); }
+  .toast.fail { border-color: rgba(255,107,107,0.45); color: var(--danger); }
+  @keyframes rise { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+
+  .foot-note { margin-top: var(--sp-6); text-align: center; font-size: 11px; color: var(--muted); }
+  /* 窄屏：环节改两列（三列在 390 宽会把「关键帧」「审查」压到 4 个字宽），
+     动作按钮等分换行，避免右侧被裁 */
+  @media (max-width: 560px) {
+    .pipe { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .actions .btn { flex: 1 1 140px; }
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpi .v { font-size: 22px; }
+    .brand span { display: none; }
+    .tabs { margin-left: calc(-1 * var(--sp-2)); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="top">
+    <div class="brand">
+      <span class="dot" id="brandDot"></span>
+      <b>内容中台</b>
+      <span>本机控制台</span>
+    </div>
+    <div class="top-right">
+      <span class="fresh" id="freshInfo">连接中…</span>
+      <button class="icon-btn" id="btnRefresh" title="立即刷新" aria-label="立即刷新">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="stale" id="staleBar" role="status">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 8v5m0 4h.01M10.3 3.9 2.6 17a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
+    <span id="staleText">进度数据已过期</span>
+  </div>
+
+  <div class="pills" id="pills"></div>
+  <div class="actions" id="actions">
+    <button class="btn primary" data-act="start">
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg><span>启动流水线</span>
+    </button>
+    <button class="btn danger" data-act="stop">
+      <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg><span>停止</span>
+    </button>
+    <button class="btn" data-act="sync">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6"/></svg><span>拉取收藏</span>
+    </button>
+  </div>
+
+  <div class="kpis" id="kpis"></div>
+
+  <div class="sec-title">流水线环节（数字＝该环节待办条数）</div>
+  <div class="pipe" id="pipe"></div>
+
+  <nav class="tabs" role="tablist" aria-label="控制台页签">
+    <button class="tab" role="tab" data-tab="overview" aria-selected="true" aria-controls="view-overview">概览</button>
+    <button class="tab" role="tab" data-tab="review" aria-selected="false" aria-controls="view-review">待复核<span class="count" id="tabReviewCount"></span></button>
+    <button class="tab" role="tab" data-tab="log" aria-selected="false" aria-controls="view-log">日志</button>
+    <button class="tab" role="tab" data-tab="alert" aria-selected="false" aria-controls="view-alert">告警<span class="count" id="tabAlertCount"></span></button>
+  </nav>
+
+  <!-- 概览 -->
+  <section id="view-overview" role="tabpanel" aria-labelledby="">
+    <div class="sec-title">现在在做什么</div>
+    <div class="card" id="nowBox"><div class="empty">加载中…</div></div>
+
+    <div class="sec-title">最近一小时速率</div>
+    <div class="card" id="ratesBox"><div class="empty">—</div></div>
+
+    <div class="sec-title">本机健康</div>
+    <div class="card" id="healthBox"><div class="empty">—</div></div>
+
+    <div class="sec-title">最近结束的子任务</div>
+    <div class="card" id="doneBox"><div class="empty">—</div></div>
+
+    <div class="sec-title">每日接入记录</div>
+    <div class="card" id="eventsBox"><div class="empty">—</div></div>
+  </section>
+
+  <!-- 复核 -->
+  <section id="view-review" role="tabpanel" hidden>
+    <div class="toolbar">
+      <div class="seg" id="rvSeg" role="group" aria-label="按来源筛选">
+        <button data-src="all" aria-pressed="true">全部<span class="c" id="cAll">0</span></button>
+        <button data-src="faith" aria-pressed="false">摘要抽检<span class="c" id="cFaith">0</span></button>
+        <button data-src="halluc" aria-pressed="false">转录核查<span class="c" id="cHalluc">0</span></button>
+      </div>
+      <div class="spacer"></div>
+      <span class="hint"><kbd>j</kbd><kbd>k</kbd> 移动 · <kbd>1</kbd> 通过 · <kbd>2</kbd> 丢弃 · <kbd>x</kbd> 多选 · <kbd>Enter</kbd> 全文</span>
+    </div>
+    <div id="rvList"><div class="empty">加载中…</div></div>
+    <div class="pager" id="rvPager"></div>
+  </section>
+
+  <!-- 日志 -->
+  <section id="view-log" role="tabpanel" hidden>
+    <div class="toolbar">
+      <label class="hint" style="display:flex;align-items:center;gap:6px">
+        <input type="checkbox" id="logFollow" checked> 自动刷新并跟到底部
+      </label>
+      <div class="spacer"></div>
+      <button class="btn small ghost" id="logReload">重新读取</button>
+    </div>
+    <div class="logwrap">
+      <div class="loglist" id="logList"></div>
+      <pre class="logbox" id="logBox" aria-live="off">选择一个日志文件…</pre>
+    </div>
+  </section>
+
+  <!-- 告警 -->
+  <section id="view-alert" role="tabpanel" hidden>
+    <div class="sec-title">告警历史（从日志里捞出的硬信号）</div>
+    <div id="alertList"><div class="empty">加载中…</div></div>
+  </section>
+
+  <div class="foot-note" id="footNote">本机控制台 · 127.0.0.1 · 不上云 · 数据 6 秒轮询</div>
+</div>
+
+<div class="bulkbar" id="bulkBar">
+  <span class="n" id="bulkN">已选 0 条</span>
+  <button class="btn ok small" data-bulk="keep">通过</button>
+  <button class="btn danger small" data-bulk="drop">丢弃</button>
+  <button class="icon-btn" id="bulkClear" aria-label="取消选择">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+  </button>
+</div>
+
+<div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="dialog">
+    <h3 id="modalTitle"></h3>
+    <p id="modalBody"></p>
+    <div class="foot">
+      <button class="btn ghost" id="modalCancel">取消</button>
+      <button class="btn" id="modalOk">确定</button>
+    </div>
+  </div>
+</div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<script>
+'use strict';
+
+/* ── 工具 ─────────────────────────────────────────────────────────────── */
+const $  = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g,
+    c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function num(n) {
+  const v = Number(n);
+  return Number.isFinite(v) ? v.toLocaleString('zh-CN') : '—';
+}
+function bytes(n) {
+  if (!Number.isFinite(Number(n))) return '—';
+  const v = Number(n);
+  if (v < 1024) return v + ' B';
+  if (v < 1048576) return (v / 1024).toFixed(0) + ' KB';
+  return (v / 1048576).toFixed(1) + ' MB';
+}
+function clock(d) {
+  const x = new Date(d);
+  if (isNaN(x)) return '';
+  const p = n => String(n).padStart(2, '0');
+  return `${p(x.getHours())}:${p(x.getMinutes())}:${p(x.getSeconds())}`;
+}
+function ago(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return s + ' 秒前';
+  if (s < 3600) return Math.round(s / 60) + ' 分钟前';
+  return Math.round(s / 3600) + ' 小时前';
+}
+function toast(msg, kind) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (kind ? ' ' + kind : '');
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => el.remove(), 3800);
+}
+
+async function getJSON(path, ms = 8000) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ms);
+  try {
+    const r = await fetch(path, { signal: ac.signal, cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function postJSON(path, body, ms = 20000) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ms);
+  try {
+    const r = await fetch(path, {
+      method: 'POST', signal: ac.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.message || j.error || ('HTTP ' + r.status));
+    return j;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* ── 状态 ─────────────────────────────────────────────────────────────── */
+const S = {
+  snap: null,
+  tab: 'overview',
+  review: {
+    rows: [], total: 0, offset: 0, limit: 20, source: 'all',
+    counts: { all: 0, faith: 0, halluc: 0 },
+    selected: new Set(), open: new Set(), detail: new Map(), focus: 0, busy: false,
+  },
+  logs: [], logName: 'pipeline.log', logFollow: true, logTimer: null,
+  alerts: [],
+};
+
+/* 环节名 ↔ 子脚本名：用来判断「当前这一步在跑」 */
+const STEP_OF_SCRIPT = {
+  transcribe_batch: '待转录',
+  image_ocr: '待转录',
+  polish_transcript: '待纠错',
+  summarize_batch: '待摘要',
+  faithfulness_check: '待忠实度抽检',
+  generate_video_keyframes: '待关键帧',
+  quality_filter: '待价值审查',
+};
+const STEPS = [
+  ['待转录', '转录'], ['待纠错', '纠错'], ['待摘要', '摘要'],
+  ['待忠实度抽检', '抽检'], ['待关键帧', '关键帧'], ['待价值审查', '审查'],
+];
+
+/* ── 概览 ─────────────────────────────────────────────────────────────── */
+function renderTop() {
+  const snap = S.snap;
+  if (!snap) return;
+  const h = snap.health || {};
+  const c = snap.counts || {};
+  const daemon = !!h['守护在跑'];
+  const ollama = !!h['ollama可达'];
+  const disk = Number(h['磁盘剩余GB']);
+  const diskTone = !Number.isFinite(disk) ? '' : disk < 20 ? 'danger' : disk < 60 ? 'warn' : 'ok';
+
+  $('#brandDot').className = 'dot ' + (daemon ? 'ok pulse' : 'warn');
+  $('#pills').innerHTML = [
+    `<span class="pill ${daemon ? 'ok' : 'warn'}"><span class="dot ${daemon ? 'ok pulse' : 'warn'}"></span>守护 <b>${daemon ? '在跑' : '已停'}</b></span>`,
+    `<span class="pill ${ollama ? 'ok' : 'danger'}"><span class="dot ${ollama ? 'ok' : 'danger'}"></span>本地模型 <b>${ollama ? '可达' : '不可达'}</b></span>`,
+    `<span class="pill ${diskTone}">磁盘剩余 <b>${Number.isFinite(disk) ? disk.toFixed(1) + ' GB' : '—'}</b></span>`,
+    `<span class="pill">待复核 <b>${num(c['待复核'] || 0)}</b></span>`,
+  ].join('');
+
+  const kpis = [
+    ['已转录', c['已转录'] || 0, 'ok', '条有正文'],
+    ['已摘要', c['已摘要'] || 0, 'ok', '条索引卡片'],
+    ['待复核', c['待复核'] || 0, (c['待复核'] || 0) > 0 ? 'warn' : 'ok', '条需人工判断'],
+    ['已剔除', c['价值过滤剔除'] || 0, '', '条不进知识库'],
+  ];
+  $('#kpis').innerHTML = kpis.map(([k, v, tone, sub]) => `
+    <div class="kpi"><div class="k">${k}</div>
+      <div class="v ${tone}">${num(v)}</div><div class="sub">${sub}</div></div>`).join('');
+
+  const running = (snap.latest && snap.latest['进行中']) || [];
+  const activeSteps = new Set(running.map(a => STEP_OF_SCRIPT[a.script]).filter(Boolean));
+  $('#pipe').innerHTML = STEPS.map(([key, label]) => {
+    const n = c[key] || 0;
+    const cls = ['step', n > 0 ? 'has' : 'zero', activeSteps.has(key) ? 'now' : ''].join(' ');
+    return `<div class="${cls}">
+      <div class="n">${esc(label)}<span class="now-tag dot pulse" style="width:5px;height:5px;background:currentColor"></span></div>
+      <div class="q">${num(n)}</div>
+    </div>`;
+  }).join('');
+
+  $('#tabReviewCount').textContent = num(c['待复核'] || 0);
+  $('#tabReviewCount').className = 'count' + ((c['待复核'] || 0) === 0 ? ' zero' : '');
+}
+
+function renderNow() {
+  const snap = S.snap;
+  const latest = (snap && snap.latest) || {};
+  const running = latest['进行中'] || [];
+  const done = latest['最近结束'] || [];
+  const log = latest['流水线日志'] || [];
+
+  if (!running.length) {
+    $('#nowBox').innerHTML = `
+      <div class="empty"><b>当前没有子任务在跑</b>
+      ${S.snap && S.snap.health && S.snap.health['守护在跑']
+        ? '守护在轮询，下一波任务很快开始。'
+        : '守护进程已退出。点上方「启动流水线」继续；若要处理完当日收藏，也可以先点「拉取收藏」。'}</div>
+      ${log.length ? `<pre class="tail">${esc(log.slice(-8).join('\n'))}</pre>` : ''}`;
+  } else {
+    $('#nowBox').innerHTML = running.map((a, i) => `
+      <div class="run-item">
+        <div class="run-line">
+          <span class="dot ${i === 0 ? 'ok pulse' : 'ok'}"></span>
+          <span class="run-name">${esc(a.script)}</span>
+          <span class="run-age">${esc(a['秒前更新'])} 秒前更新</span>
+        </div>
+        <pre class="tail">${esc((a['尾部'] || []).join('\n'))}</pre>
+      </div>`).join('');
+  }
+
+  $('#doneBox').innerHTML = done.length
+    ? done.map(a => `<div class="run-line" style="margin-bottom:6px">
+        <span class="dot"></span><span class="run-name" style="color:var(--fg-dim)">${esc(a.script)}</span>
+        <span class="run-age">${esc(a['秒前更新'])} 秒前结束</span></div>`).join('')
+    : '<div class="empty">最近 5 分钟内没有结束的子任务</div>';
+}
+
+function renderRates() {
+  const r = (S.snap && S.snap.rates) || {};
+  const items = Object.entries(r);
+  if (!items.length) { $('#ratesBox').innerHTML = '<div class="empty">暂无速率数据</div>'; return; }
+  $('#ratesBox').innerHTML = `<div style="display:flex;gap:var(--sp-6);flex-wrap:wrap">` +
+    items.map(([k, v]) => `<div>
+      <div class="k" style="font-size:12px;color:var(--muted)">${esc(k)}</div>
+      <div style="font-family:var(--mono);font-size:22px;font-weight:700;color:${Number(v) > 0 ? 'var(--ok)' : 'var(--fg-dim)'};font-variant-numeric:tabular-nums">${num(v)}</div>
+    </div>`).join('') + `</div>`;
+}
+
+function renderHealth() {
+  const h = (S.snap && S.snap.health) || {};
+  const disk = h['磁盘剩余GB'];
+  $('#healthBox').innerHTML = `<dl class="kv">
+    <dt>守护进程</dt><dd>${h['守护在跑'] ? '<span style="color:var(--ok)">在跑</span>' : '<span style="color:var(--warn)">已退出（完成任务后会自动退出，属正常）</span>'}</dd>
+    <dt>本地模型</dt><dd>${h['ollama可达'] ? '<span style="color:var(--ok)">ollama 可达</span>' : '<span style="color:var(--danger)">不可达 — 纠错/摘要会跳过</span>'}</dd>
+    <dt>磁盘剩余</dt><dd style="font-variant-numeric:tabular-nums">${Number.isFinite(Number(disk)) ? Number(disk).toFixed(1) + ' GB' : '—'}</dd>
+    <dt>快照时间</dt><dd style="font-variant-numeric:tabular-nums">${esc(S.snap && S.snap.at ? clock(S.snap.at) : '—')}</dd>
+  </dl>`;
+}
+
+async function loadEvents() {
+  try {
+    const { rows } = await getJSON('/api/events');
+    $('#eventsBox').innerHTML = rows && rows.length
+      ? rows.slice(0, 7).map(r => `<div class="run-line" style="margin-bottom:6px">
+          <span class="dot ok"></span>
+          <span style="font-size:13px;color:var(--fg-dim)">${esc(r.message)}</span>
+          <span class="run-age" style="margin-left:auto">${esc((r.created_at || '').slice(5, 10))}</span></div>`).join('')
+      : '<div class="empty">还没有接入记录</div>';
+  } catch (e) {
+    $('#eventsBox').innerHTML = `<div class="err">同步记录读取失败：${esc(e.message)}</div>`;
+  }
+}
+
+async function loadSnap() {
+  try {
+    const snap = await getJSON('/api/progress', 10000);
+    S.snap = snap;
+    renderTop(); renderNow(); renderRates(); renderHealth();
+    const at = new Date(snap.at);
+    const age = isNaN(at) ? 0 : (Date.now() - at.getTime()) / 1000;
+    $('#freshInfo').textContent = `更新于 ${clock(snap.at)}`;
+    const stale = age > 120;
+    $('#staleBar').classList.toggle('on', stale);
+    if (stale) $('#staleText').textContent = `进度数据已 ${Math.round(age / 60)} 分钟没更新——本机流水线可能已停，或进度上报进程没起来`;
+  } catch (e) {
+    $('#freshInfo').textContent = '无法连接到本机服务';
+    $('#staleBar').classList.add('on');
+    $('#staleText').textContent = '无法连接 127.0.0.1:18888。确认 console.cmd 已启动，然后刷新页面。';
+    $('#brandDot').className = 'dot danger';
+  }
+}
+
+/* ── 动作 ─────────────────────────────────────────────────────────────── */
+const ACT_LABEL = { start: '启动流水线', stop: '停止流水线', sync: '拉取收藏' };
+const COOLDOWN = { start: 15, stop: 15, sync: 300 };
+const cooldownUntil = {};
+
+function askDialog(title, body, okText, danger) {
+  return new Promise(resolve => {
+    $('#modalTitle').textContent = title;
+    $('#modalBody').textContent = body;
+    const ok = $('#modalOk');
+    ok.textContent = okText;
+    ok.className = 'btn' + (danger ? ' danger' : ' primary');
+    $('#modal').classList.add('on');
+    const close = v => {
+      $('#modal').classList.remove('on');
+      ok.onclick = null; $('#modalCancel').onclick = null;
+      resolve(v);
+    };
+    ok.onclick = () => close(true);
+    $('#modalCancel').onclick = () => close(false);
+    ok.focus();
+  });
+}
+
+function tickCooldowns() {
+  const now = Date.now();
+  $$('#actions .btn').forEach(btn => {
+    const act = btn.dataset.act;
+    const left = Math.ceil(((cooldownUntil[act] || 0) - now) / 1000);
+    const label = $('span', btn);
+    if (!label) return;
+    if (left > 0) {
+      btn.disabled = true;
+      label.textContent = `${ACT_LABEL[act]}（${left}s）`;
+    } else if (!btn.dataset.busy) {
+      btn.disabled = false;
+      label.textContent = ACT_LABEL[act];
+    }
+  });
+}
+setInterval(tickCooldowns, 500);
+
+async function runAction(act, btn) {
+  if (act === 'stop') {
+    const ok = await askDialog('停止整条流水线？',
+      '正在跑的转录会中断，已下载但未转录的视频会在下次启动时重做。守护与看门狗都会停止。',
+      '停止', true);
+    if (!ok) return;
+  }
+  if (act === 'sync') {
+    const ok = await askDialog('现在拉取抖音收藏？',
+      '会打开浏览器读取收藏列表（可能需要扫码）。若流水线正在跑，新条目会在下一波处理。',
+      '开始拉取');
+    if (!ok) return;
+  }
+  if (!btn) btn = $(`#actions .btn[data-act="${act}"]`);
+  btn.dataset.busy = '1';
+  btn.disabled = true;
+  const label = $('span', btn);
+  if (label) label.textContent = '执行中…';
+  try {
+    const j = await postJSON('/api/action', { action: act }, 45000);
+    toast(j.message || '已执行', j.ok ? 'ok' : 'fail');
+    if (j.ok) {
+      cooldownUntil[act] = Date.now() + (COOLDOWN[act] || 15) * 1000;
+      setTimeout(loadSnap, 3000);
+      setTimeout(loadSnap, 9000);
+    }
+  } catch (e) {
+    toast('执行失败：' + e.message, 'fail');
+  } finally {
+    delete btn.dataset.busy;
+    if (label) label.textContent = ACT_LABEL[act];
+    tickCooldowns();
+  }
+}
+
+/* ── 复核队列 ─────────────────────────────────────────────────────────── */
+function rvCard(row, idx) {
+  const sel = S.review.selected.has(row.uid);
+  const open = S.review.open.has(row.uid);
+  const src = String(row.source || '');
+  const tags = [];
+  if (src.includes('faith')) tags.push('<span class="tag faith"><span class="dot"></span>摘要抽检</span>');
+  if (src.includes('halluc')) tags.push('<span class="tag halluc"><span class="dot"></span>转录核查</span>');
+  return `<article class="rv${sel ? ' sel' : ''}" data-uid="${esc(row.uid)}" data-idx="${idx}" tabindex="0">
+    <input class="box" type="checkbox" ${sel ? 'checked' : ''} aria-label="选择这条" data-pick="1">
+    <div>
+      <div class="rv-h">
+        <div class="rv-title">${esc(row.title || '（无标题）')}</div>
+        ${tags.join('')}
+      </div>
+      <div class="rv-why${open ? ' open' : ''}" data-why="1" title="点击展开疑点全文">${esc(row.reason || '质检标记存疑')}</div>
+      <div class="rv-meta">
+        <span>正文 ${num(row.chars || 0)} 字</span>
+        ${row.url ? `<a href="${esc(row.url)}" target="_blank" rel="noopener" style="color:var(--info);text-decoration:none">打开原视频 ↗</a>` : ''}
+      </div>
+      <div class="rv-body" data-body="1" ${open ? '' : 'hidden'}>
+        <div class="empty" style="padding:var(--sp-3) 0">${open ? '正在读取全文…' : ''}</div>
+      </div>
+      <div class="rv-acts">
+        <button class="btn ok small" data-do="keep">✓ 通过 · 回主卷</button>
+        <button class="btn danger small" data-do="drop">✗ 丢弃 · 不入库</button>
+        <button class="btn ghost small" data-do="toggle">${open ? '收起全文' : '查看全文'}</button>
+      </div>
+    </div>
+  </article>`;
+}
+
+function renderReview() {
+  const R = S.review;
+  const list = $('#rvList');
+  $('#cAll').textContent = num(R.counts.all);
+  $('#cFaith').textContent = num(R.counts.faith);
+  $('#cHalluc').textContent = num(R.counts.halluc);
+  $$('#rvSeg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.src === R.source)));
+  $('#tabReviewCount').textContent = num(R.counts.all);
+
+  if (!R.rows.length) {
+    list.innerHTML = `<div class="empty"><b>这个筛选下没有待处理条目</b>${
+      R.counts.all ? '换一个来源筛选看看。' : '全部处理完了。'}</div>`;
+  } else {
+    list.innerHTML = R.rows.map((r, i) => rvCard(r, i)).join('');
+    // 已展开的条目重新挂详情
+    R.rows.forEach((r, i) => { if (R.open.has(r.uid)) paintDetail(r.uid, i); });
+  }
+
+  const pages = Math.max(1, Math.ceil(R.total / R.limit));
+  const page = Math.floor(R.offset / R.limit) + 1;
+  $('#rvPager').innerHTML = `
+    <button class="btn ghost small" data-page="prev" ${page <= 1 ? 'disabled' : ''}>‹ 上一页</button>
+    <span class="info">第 ${page} / ${pages} 页 · 共 ${num(R.total)} 条</span>
+    <button class="btn ghost small" data-page="next" ${page >= pages ? 'disabled' : ''}>下一页 ›</button>`;
+  updateBulkBar();
+}
+
+async function loadReview(reset) {
+  const R = S.review;
+  if (R.busy) return;
+  R.busy = true;
+  try {
+    if (reset) { R.offset = 0; R.rows = []; $('#rvList').innerHTML = '<div class="empty">加载中…</div>'; }
+    const q = `?limit=${R.limit}&offset=${R.offset}&source=${R.source}`;
+    const j = await getJSON('/api/review' + q, 15000);
+    R.rows = j.rows || [];
+    R.total = j.total || 0;
+    R.counts = j.counts || { all: 0, faith: 0, halluc: 0 };
+    R.focus = Math.min(R.focus, Math.max(0, R.rows.length - 1));
+    renderReview();
+  } catch (e) {
+    $('#rvList').innerHTML = `<div class="err">复核队列读取失败：${esc(e.message)}</div>`;
+  } finally {
+    R.busy = false;
+  }
+}
+
+async function paintDetail(uid, idx) {
+  const card = $(`.rv[data-uid="${CSS.escape(uid)}"]`);
+  if (!card) return;
+  const body = $('[data-body]', card);
+  body.hidden = false;
+  const cached = S.review.detail.get(uid);
+  if (cached) { body.innerHTML = detailHTML(cached); return; }
+  try {
+    const d = await getJSON('/api/review/detail?uid=' + encodeURIComponent(uid), 12000);
+    S.review.detail.set(uid, d);
+    body.innerHTML = detailHTML(d);
+  } catch (e) {
+    body.innerHTML = `<div class="err">全文读取失败：${esc(e.message)}</div>`;
+  }
+}
+
+function detailHTML(d) {
+  const raw = (d.raw_text || '').trim();
+  const pol = (d.polished_text || '').trim();
+  const diff = raw && pol && raw !== pol;
+  return `
+    <div class="lab">摘要</div>
+    <div class="rv-text">${esc(d.summary || '（无摘要）')}</div>
+    ${raw ? `<div class="lab" style="margin-top:10px">${diff ? '转录原文 / 纠错后（送进摘要的正文）' : '转录原文'}</div>
+      <div class="cmp">
+        <div class="box"><pre>${esc(raw)}</pre></div>
+        ${diff ? `<div class="box"><pre class="pol">${esc(pol)}</pre></div>` : ''}
+      </div>` : '<div class="empty" style="padding:var(--sp-3) 0">这条没有转录正文（可能是图文或纯音乐）</div>'}`;
+}
+
+async function decideOne(uid, decision) {
+  if (decision === 'drop') {
+    const ok = await askDialog('丢弃这一条？', '它会从知识库与后续重建中完全排除（keep_status=drop），但原始记录仍保留在库里。', '丢弃', true);
+    if (!ok) return;
+  }
+  try {
+    const j = await postJSON('/api/review/decide', { uid, decision });
+    toast(j.message || '已保存', j.ok ? 'ok' : 'fail');
+    afterDecision([uid]);
+  } catch (e) {
+    toast('提交失败：' + e.message, 'fail');
+  }
+}
+
+async function decideMany(decision) {
+  const uids = Array.from(S.review.selected);
+  if (!uids.length) return;
+  const ok = await askDialog(
+    `${decision === 'keep' ? '通过' : '丢弃'} ${uids.length} 条？`,
+    decision === 'keep'
+      ? '这些条目会清除质检疑点标记并回到主卷。适合「确认是 ASR 同音误判」的批量处理。'
+      : '这些条目会从知识库与后续重建中完全排除。适合「确认是低价值/错误内容」的批量处理。',
+    decision === 'keep' ? '全部通过' : '全部丢弃', decision === 'drop');
+  if (!ok) return;
+  try {
+    const j = await postJSON('/api/review/decide', { uids, decision }, 60000);
+    toast(j.message || '已处理', j.ok ? 'ok' : 'fail');
+    afterDecision(uids);
+  } catch (e) {
+    toast('批量提交失败：' + e.message, 'fail');
+  }
+}
+
+function afterDecision(uids) {
+  const set = new Set(uids);
+  S.review.selected.clear();
+  set.forEach(u => { S.review.open.delete(u); S.review.detail.delete(u); });
+  // 当前页被删空时回退一页，避免停在空白页
+  const left = S.review.rows.filter(r => !set.has(r.uid)).length;
+  if (left === 0 && S.review.offset > 0) S.review.offset = Math.max(0, S.review.offset - S.review.limit);
+  loadReview(false);
+  loadSnap();
+}
+
+function updateBulkBar() {
+  const n = S.review.selected.size;
+  $('#bulkN').textContent = `已选 ${n} 条`;
+  $('#bulkBar').classList.toggle('on', n > 0);
+}
+
+/* ── 日志 ─────────────────────────────────────────────────────────────── */
+async function loadLogs() {
+  try {
+    const { rows } = await getJSON('/api/logs');
+    S.logs = rows || [];
+    $('#logList').innerHTML = S.logs.map(f => `
+      <button class="logitem" data-log="${esc(f.name)}" aria-current="${f.name === S.logName}">
+        <span class="nm" title="${esc(f.name)}">${esc(f.name)}</span><span class="sz">${bytes(f.size)}</span>
+      </button>`).join('') || '<div class="empty">logs 目录为空</div>';
+  } catch (e) {
+    $('#logList').innerHTML = `<div class="err">日志列表读取失败：${esc(e.message)}</div>`;
+  }
+}
+
+async function loadLogText(force) {
+  if (!S.logName) return;
+  if (!force && document.hidden) return;
+  try {
+    const r = await fetch('/api/log?name=' + encodeURIComponent(S.logName) + '&lines=400', { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const text = await r.text();
+    const box = $('#logBox');
+    if (box.textContent !== text) {
+      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+      box.textContent = text;
+      if (S.logFollow && (atBottom || force)) box.scrollTop = box.scrollHeight;
+    }
+  } catch (e) {
+    $('#logBox').textContent = '读取失败：' + e.message;
+  }
+}
+
+/* ── 告警 ─────────────────────────────────────────────────────────────── */
+async function loadAlerts() {
+  try {
+    const { rows } = await getJSON('/api/alerts', 15000);
+    S.alerts = rows || [];
+    $('#tabAlertCount').textContent = S.alerts.length || '';
+    $('#tabAlertCount').className = 'count' + (S.alerts.length ? '' : ' zero');
+    $('#alertList').innerHTML = S.alerts.length
+      ? S.alerts.map(a => `<div class="alert ${a.status === 'fail' ? 'fail' : ''}">
+          <span class="t">${esc(String(a.created_at || '').slice(5, 16).replace('T', ' '))}</span>
+          <div><div class="m">${esc(a.message)}</div><div class="src">${esc(a.tech || '')}</div></div>
+        </div>`).join('')
+      : '<div class="empty"><b>没有硬告警</b>日志里没有 ERROR / Traceback / 守护退出记录。常态的「单条下载失败」不算告警。</div>';
+  } catch (e) {
+    $('#alertList').innerHTML = `<div class="err">告警读取失败：${esc(e.message)}</div>`;
+  }
+}
+
+/* ── 页签与事件 ───────────────────────────────────────────────────────── */
+function switchTab(tab, silent) {
+  S.tab = tab;
+  if (!silent) history.replaceState(null, '', '#' + tab);
+  $$('.tab').forEach(t => t.setAttribute('aria-selected', String(t.dataset.tab === tab)));
+  ['overview', 'review', 'log', 'alert'].forEach(k => {
+    $('#view-' + k).hidden = k !== tab;
+  });
+  if (tab === 'review') loadReview(true);
+  if (tab === 'log') { loadLogs(); loadLogText(true); }
+  if (tab === 'alert') loadAlerts();
+}
+
+$$('.tab').forEach(t => t.addEventListener('click', () => switchTab(t.dataset.tab)));
+window.addEventListener('hashchange', () => {
+  const t = (location.hash || '').replace('#', '');
+  if (['overview', 'review', 'log', 'alert'].includes(t) && t !== S.tab) switchTab(t);
+});
+
+$('#actions').addEventListener('click', ev => {
+  const btn = ev.target.closest('.btn');
+  if (btn && btn.dataset.act) runAction(btn.dataset.act, btn);
+});
+
+$('#btnRefresh').addEventListener('click', () => {
+  loadSnap();
+  if (S.tab === 'review') loadReview(false);
+  if (S.tab === 'alert') loadAlerts();
+  if (S.tab === 'log') loadLogText(true);
+});
+
+$('#rvSeg').addEventListener('click', ev => {
+  const b = ev.target.closest('button');
+  if (!b) return;
+  if (S.review.source === b.dataset.src) return;
+  S.review.source = b.dataset.src;
+  S.review.selected.clear();
+  loadReview(true);
+});
+
+$('#rvPager').addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-page]');
+  if (!b || b.disabled) return;
+  const R = S.review;
+  R.offset = b.dataset.page === 'next'
+    ? R.offset + R.limit
+    : Math.max(0, R.offset - R.limit);
+  R.focus = 0;
+  loadReview(false);
+});
+
+$('#rvList').addEventListener('click', ev => {
+  const card = ev.target.closest('.rv');
+  if (!card) return;
+  const uid = card.dataset.uid;
+  const idx = Number(card.dataset.idx);
+
+  if (ev.target.matches('[data-pick]')) {
+    if (ev.target.checked) S.review.selected.add(uid); else S.review.selected.delete(uid);
+    card.classList.toggle('sel', ev.target.checked);
+    updateBulkBar();
+    return;
+  }
+  if (ev.target.matches('[data-why]')) {
+    ev.target.classList.toggle('open');
+    return;
+  }
+  const doBtn = ev.target.closest('[data-do]');
+  if (doBtn) {
+    const action = doBtn.dataset.do;
+    if (action === 'toggle') {
+      if (S.review.open.has(uid)) {
+        S.review.open.delete(uid);
+        $('[data-body]', card).hidden = true;
+        doBtn.textContent = '查看全文';
+      } else {
+        S.review.open.add(uid);
+        doBtn.textContent = '收起全文';
+        paintDetail(uid, idx);
+      }
+      return;
+    }
+    decideOne(uid, action);
+    return;
+  }
+  S.review.focus = idx;
+  card.focus();
+});
+
+$('#rvList').addEventListener('keydown', ev => {
+  const card = ev.target.closest('.rv');
+  if (!card) return;
+  const idx = Number(card.dataset.idx);
+  const key = ev.key;
+  if (key === 'j' || key === 'ArrowDown') {
+    ev.preventDefault();
+    const next = $$('#rvList .rv')[Math.min(idx + 1, S.review.rows.length - 1)];
+    if (next) { S.review.focus = idx + 1; next.focus(); }
+  } else if (key === 'k' || key === 'ArrowUp') {
+    ev.preventDefault();
+    const prev = $$('#rvList .rv')[Math.max(idx - 1, 0)];
+    if (prev) { S.review.focus = idx - 1; prev.focus(); }
+  } else if (key === '1') {
+    ev.preventDefault(); decideOne(card.dataset.uid, 'keep');
+  } else if (key === '2') {
+    ev.preventDefault(); decideOne(card.dataset.uid, 'drop');
+  } else if (key === 'x') {
+    ev.preventDefault();
+    const box = $('[data-pick]', card);
+    box.checked = !box.checked;
+    if (box.checked) S.review.selected.add(card.dataset.uid);
+    else S.review.selected.delete(card.dataset.uid);
+    card.classList.toggle('sel', box.checked);
+    updateBulkBar();
+  } else if (key === 'Enter') {
+    ev.preventDefault();
+    const btn = $('[data-do="toggle"]', card);
+    if (btn) btn.click();
+  }
+});
+
+$('#bulkBar').addEventListener('click', ev => {
+  const b = ev.target.closest('[data-bulk]');
+  if (b) decideMany(b.dataset.bulk);
+});
+$('#bulkClear').addEventListener('click', () => {
+  S.review.selected.clear();
+  $$('#rvList .box').forEach(b => { b.checked = false; });
+  $$('#rvList .rv').forEach(c => c.classList.remove('sel'));
+  updateBulkBar();
+});
+
+$('#logList').addEventListener('click', ev => {
+  const b = ev.target.closest('[data-log]');
+  if (!b) return;
+  S.logName = b.dataset.log;
+  $$('#logList .logitem').forEach(x => x.setAttribute('aria-current', String(x.dataset.log === S.logName)));
+  loadLogText(true);
+});
+$('#logFollow').addEventListener('change', ev => { S.logFollow = ev.target.checked; });
+$('#logReload').addEventListener('click', () => loadLogText(true));
+
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') {
+    if ($('#modal').classList.contains('on')) { $('#modalCancel').click(); return; }
+    if (S.review.selected.size) { $('#bulkClear').click(); }
+  }
+});
+
+/* ── 轮询 ─────────────────────────────────────────────────────────────── */
+let logTimer = setInterval(() => {
+  if (document.hidden) return;
+  if (S.tab === 'log' && S.logFollow) loadLogText(false);
+}, 5000);
+
+setInterval(() => { if (!document.hidden) loadSnap(); }, 6000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    loadSnap();
+    if (S.tab === 'log' && S.logFollow) loadLogText(false);
+  }
+});
+
+/* ── 启动 ─────────────────────────────────────────────────────────────── */
+$('#footNote').textContent = `本机控制台 · 127.0.0.1:${location.port || 18888} · 不上云 · 数据 6 秒轮询`;
+loadSnap();
+loadEvents();
+loadAlerts();
+// 支持 #review / #log / #alert 直接落地到对应页签（收藏成书签后不用每次点）
+const bootTab = (location.hash || '').replace('#', '');
+if (['review', 'log', 'alert'].includes(bootTab)) switchTab(bootTab, true);
+</script>
+</body>
+</html>

@@ -93,12 +93,19 @@ def collect_counts(conn: sqlite3.Connection) -> dict[str, int]:
         "已摘要": _scalar(conn, "select count(*) from summaries where status='ok'"),
         "价值过滤剔除": _scalar(conn, "select count(*) from items where keep_status='drop'"),
         "待复核": _scalar(conn, """
-            select count(*) from summaries s join items i on i.uid=s.uid
-            where s.status='ok' and s.faith_status='suspect'
-              and coalesce(i.keep_status,'')!='drop'""")
-              + _scalar(conn, """
-            select count(*) from transcripts t join items i on i.uid=t.uid
-            where t.halluc_status='suspect' and coalesce(i.keep_status,'')!='drop'"""),
+            -- 必须去重：同一条目既可能判摘要忠实度 suspect、又可能判转录幻觉
+            -- suspect。原实现是两条 count 相加，同一 uid 被算两次，面板显示
+            -- 1015 而复核队列只有 981，人一对账就发现「数不准」。
+            select count(*) from items i
+            where coalesce(i.keep_status, '') != 'drop'
+              and (
+                exists (select 1 from summaries s
+                        where s.uid = i.uid and s.status = 'ok'
+                          and s.faith_status = 'suspect')
+                or exists (select 1 from transcripts t
+                           where t.uid = i.uid and t.status = 'ok'
+                             and t.halluc_status = 'suspect')
+              )"""),
     }
 
 
@@ -140,9 +147,15 @@ def python_cmdlines(ttl: float = 5.0) -> list[str]:
     try:
         out = subprocess.run(
             ["powershell.exe", "-NoProfile", "-Command",
+             # 必须先把控制台输出编码改成 UTF-8：Windows PowerShell 5.1 在
+             # 重定向时按 ANSI(GBK) 写，命令里一旦出现中文路径（本项目大量中文
+             # 标题/目录），Python 侧按 UTF-8 解码就会在读取线程里抛
+             # UnicodeDecodeError，stdout 变成空/残缺——症状是「守护明明在跑，
+             # 面板显示已停止、进行中为空」。这个异常不会冒到调用方。
+             "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
              "Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" "
              "| ForEach-Object { $_.CommandLine }"],
-            capture_output=True, text=True, timeout=25,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25,
         ).stdout
         lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
     except Exception:

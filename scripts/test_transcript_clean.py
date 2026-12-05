@@ -16,6 +16,15 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+# 输出里有 ✓ / ✗。被 selfcheck 以管道方式调用时，Python 默认按系统 GBK
+# 编码写 stdout，遇到这两个符号直接 UnicodeEncodeError，整个测试以
+# Traceback 退出 → selfcheck 报「F1 净化回归测试失败」。在控制台里直接
+# 跑却看不出来（终端已是 UTF-8）。固定成 UTF-8，两种调用方式结论一致。
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except (AttributeError, ValueError):
+    pass
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 

@@ -50,7 +50,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
-PANEL = ROOT / "admin-panel" / "index.html"
+PANEL = ROOT / "admin-panel" / "console.html"      # 本机控制台（离线、无 CDN）
+CLOUD_PANEL = ROOT / "admin-panel" / "index.html"   # 云端/手机面板，同域另一个路由
 LOG_DIR = ROOT / "logs"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 LEDGER = ROOT / "config" / "state" / "ledger.sqlite3"
@@ -138,14 +139,31 @@ def sync_events(limit: int = 15) -> list[dict]:
     return out
 
 
-_ALERT_PAT = re.compile(r"ERROR|Traceback|告警|守护进程退出|磁盘|登录失效|额度")
+_ALERT_FAIL = re.compile(r"Traceback|\bERROR\b|\bCRITICAL\b")
+_ALERT_WARN = re.compile(r"磁盘剩余|登录失效|login_required|不可达|告警|额度不足")
+
+
+def _alert_level(line: str) -> str | None:
+    """判定一行日志算不算告警、属于哪一级。
+
+    必须放行「正常收工」：supervisor 每完成一轮就写一行
+    「守护进程退出，rc=0」，旧判据里只要含「守护进程退出」就报，
+    结果告警页全是正常退出，真正的 Traceback 被淹掉。
+    """
+    if "守护进程退出" in line and "rc=0" in line:
+        return None
+    if _ALERT_FAIL.search(line):
+        return "fail"
+    if _ALERT_WARN.search(line):
+        return "warn"
+    return None
 
 
 def alerts(limit: int = 10) -> list[dict]:
     """从日志里捞异常行。只认硬信号，避免把「转录失败 417 条」这种常态噪声刷上来。"""
     out: list[dict] = []
     seen: set[str] = set()
-    for name in ("pipeline.log", "supervisor_console.log", "watchdog_console.log"):
+    for name in ("pipeline.log", "supervisor_console.log", "watchdog_console.log", "selfcheck.log"):
         path = LOG_DIR / name
         if not path.exists():
             continue
@@ -153,18 +171,24 @@ def alerts(limit: int = 10) -> list[dict]:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        lines = [ln.strip() for ln in text.splitlines() if _ALERT_PAT.search(ln)]
+        lines = [(ln.strip(), _alert_level(ln.strip())) for ln in text.splitlines()]
+        lines = [(ln, lv) for ln, lv in lines if ln and lv]
         stamp = datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat(timespec="seconds")
-        for ln in reversed(lines[-40:]):
+        for ln, level in reversed(lines[-40:]):
             key = re.sub(r"^\W*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\]?\s*", "", ln)[:120]
             if key in seen:
                 continue
             seen.add(key)
+            # 行内自带时间就用它：原来整页都用文件 mtime，同一个日志里
+            # 不同时刻的错误会显示成同一秒，排查时会被误导。
+            m = re.match(r"^\[(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})\]", ln)
+            when = f"{m.group(1)}T{m.group(2)}+08:00" if m else stamp
+            msg = re.sub(r"^\[[^\]]{8,30}\]\s*", "", ln)
             out.append({
                 "kind": "alert",
-                "status": "fail" if re.search(r"ERROR|Traceback", ln) else "warn",
-                "created_at": stamp,
-                "message": ln[:300],
+                "status": level,
+                "created_at": when,
+                "message": msg[:300],
                 "tech": name,
             })
             if len(out) >= limit:
@@ -172,16 +196,15 @@ def alerts(limit: int = 10) -> list[dict]:
     return out
 
 
-def review_rows(limit: int = 60) -> list[dict]:
+def review_page(limit: int = 20, offset: int = 0, source: str = "all") -> dict:
+    """复核列表：元信息 + 分页，不再一次性搬 981 条正文（原 4.9MB / 每次轮询）。"""
     import upload_review_queue as urq
-    rows = urq.fetch_suspects()
-    out = []
-    for r in rows[:limit]:
-        r = dict(r)
-        r["decision"] = "pending"
-        r["created_at"] = ""
-        out.append(r)
-    return out
+    return urq.suspect_page(limit=limit, offset=offset, source=source)
+
+
+def review_detail(uid: str) -> dict | None:
+    import upload_review_queue as urq
+    return urq.suspect_detail(uid)
 
 
 def decide(uid: str, decision: str) -> bool:
@@ -189,6 +212,16 @@ def decide(uid: str, decision: str) -> bool:
         raise ValueError("decision 必须是 keep 或 drop")
     import apply_review_decisions as ard
     return ard.apply_local(uid, decision)
+
+
+def decide_batch(uids: list[str], decision: str) -> dict:
+    if decision not in ("keep", "drop"):
+        raise ValueError("decision 必须是 keep 或 drop")
+    if not uids:
+        raise ValueError("uids 不能为空")
+    import apply_review_decisions as ard
+    ok, failed = ard.apply_local_batch(uids, decision)
+    return {"ok": ok > 0, "changed": ok, "failed": len(failed), "message": f"已处理 {ok} 条"} 
 
 
 def tail_log(name: str, lines: int = 200) -> str:
@@ -333,11 +366,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._guard():
             return
+        from urllib.parse import parse_qs
         path = self.path.split("?")[0]
+        q = parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
         try:
             if path in ("/", "/index.html"):
-                html = PANEL.read_text(encoding="utf-8")
-                self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+                self._send(200, PANEL.read_text(encoding="utf-8").encode("utf-8"),
+                           "text/html; charset=utf-8")
+                return
+            if path == "/cloud":
+                # 云端那张页面同域也能看，但数据源仍走云端 SDK
+                self._send(200, CLOUD_PANEL.read_text(encoding="utf-8").encode("utf-8"),
+                           "text/html; charset=utf-8")
+                return
+            if path == "/favicon.ico":
+                self._send(204, b"")
                 return
             if path == "/api/progress":
                 self._json(progress_snapshot())
@@ -349,11 +392,34 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"rows": alerts()})
                 return
             if path == "/api/review":
-                self._json({"rows": review_rows()})
+                def _int(key: str, default: int) -> int:
+                    try:
+                        return int((q.get(key) or [str(default)])[0])
+                    except ValueError:
+                        return default
+                self._json(review_page(
+                    limit=_int("limit", 20), offset=_int("offset", 0),
+                    source=(q.get("source") or ["all"])[0],
+                ))
+                return
+            if path == "/api/review/detail":
+                uid = (q.get("uid") or [""])[0]
+                row = review_detail(uid) if uid else None
+                if row is None:
+                    self._json({"error": "没有这条记录"}, 404)
+                else:
+                    self._json(row)
+                return
+            if path == "/api/logs":
+                files = sorted(
+                    ({"name": p.name, "size": p.stat().st_size,
+                      "mtime": datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec="seconds")}
+                     for p in LOG_DIR.glob("*.log") if p.is_file()),
+                    key=lambda x: x["mtime"], reverse=True,
+                )
+                self._json({"rows": files})
                 return
             if path == "/api/log":
-                from urllib.parse import parse_qs
-                q = parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
                 name = (q.get("name") or ["pipeline.log"])[0]
                 try:
                     n = int((q.get("lines") or ["200"])[0])
@@ -382,8 +448,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(run_action(str(body.get("action", ""))))
                 return
             if path == "/api/review/decide":
-                ok = decide(str(body.get("uid", "")), str(body.get("decision", "")))
-                self._json({"ok": ok, "message": "已保存" if ok else "没有匹配的记录"})
+                decision = str(body.get("decision", ""))
+                uids = body.get("uids")
+                if isinstance(uids, list) and uids:
+                    self._json(decide_batch([str(u) for u in uids], decision))
+                else:
+                    ok = decide(str(body.get("uid", "")), decision)
+                    self._json({"ok": ok, "changed": 1 if ok else 0,
+                                "message": "已保存" if ok else "没有匹配的记录"})
                 return
             self._json({"error": "not found"}, 404)
         except Exception as exc:      # noqa: BLE001
