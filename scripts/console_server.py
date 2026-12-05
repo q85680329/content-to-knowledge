@@ -204,11 +204,10 @@ def tail_log(name: str, lines: int = 200) -> str:
 
 
 # --------------------------------------------------------------------------- 动作
-_DETACH = 0
-if os.name == "nt":
-    _DETACH = (subprocess.DETACHED_PROCESS
-               | subprocess.CREATE_NO_WINDOW
-               | subprocess.CREATE_NEW_PROCESS_GROUP)
+# 后台进程一律走 proc_flags.popen：无可见窗口、尽量脱离父 job。
+# 这里原来自己拼一份 creationflags，与其它拉起点漂移过——少一个
+# CREATE_NO_WINDOW / 多一个 DETACHED 就多一个桌面黑窗口。
+import proc_flags  # noqa: E402
 
 
 def _pythonw() -> str:
@@ -251,10 +250,10 @@ def run_action(action: str) -> dict:
     out = open(LOG_DIR / "console-spawn.log", "a", encoding="utf-8")
 
     if action == "start":
-        p = subprocess.Popen(
+        p = proc_flags.popen(
             [_pythonw(), str(SCRIPTS / "start_daemon.py"), "--with-progress"],
             cwd=str(ROOT), stdout=out, stderr=out,
-            stdin=subprocess.DEVNULL, creationflags=_DETACH, close_fds=True,
+            stdin=subprocess.DEVNULL, close_fds=True,
         )
         _mark_action(action)
         log(f"action start → pid={p.pid}")
@@ -286,10 +285,10 @@ def run_action(action: str) -> dict:
         env = os.environ.copy()
         env["DOUYIN_SKIP_PLAY_URL_REFRESH"] = "1"
         env["DOUYIN_PAGE_DELAY"] = "2.0"
-        p = subprocess.Popen(
+        p = proc_flags.popen(
             ["cmd", "/c", str(ROOT / "knowledge.cmd"), "sync", "--max-items", "300"],
             cwd=str(ROOT), stdout=out, stderr=out, stdin=subprocess.DEVNULL,
-            env=env, creationflags=_DETACH, close_fds=True,
+            env=env, close_fds=True,
         )
         _mark_action(action)
         log(f"action sync → pid={p.pid}")

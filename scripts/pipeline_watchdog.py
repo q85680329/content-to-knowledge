@@ -27,6 +27,8 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import proc_flags  # noqa: E402  统一的无窗口启动方式，见 proc_flags.py
 LOG = ROOT / "logs" / "watchdog.log"
 HEARTBEAT = ROOT / "output" / "流水线进度报告.md"
 LOCK_PORT = 18735
@@ -141,11 +143,10 @@ def kill_daemon_tree(pid: int) -> bool:
 
 def start_supervisor() -> None:
     try:
-        subprocess.Popen(
+        proc_flags.popen(
             [str(PY), str(SUPERVISOR)], cwd=str(ROOT),
             stdout=(ROOT / "logs" / "watchdog_autostart.log").open("a", encoding="utf-8"),
             stderr=subprocess.STDOUT,
-            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
         )
         log("已拉起看护进程（会自动接管守护）")
     except Exception as exc:

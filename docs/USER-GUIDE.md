@@ -196,6 +196,9 @@ douyin.cmd login --source like
 **Q：换电脑了怎么办？**
 三样东西必须带走：`config/state/catalog.sqlite3`、`config/config.json`、`douyin-kb/` 目录。`media/`、`models/`、`profile/`、`.venv/` 全部不用带（可重建）。新机器上重新 `setup.cmd` + `douyin.cmd login` 扫码即可。
 
+**Q：为什么桌面上看不到任何窗口，是没在跑吗？**
+在跑。看护、守护、看门狗都按「无可见窗口」方式启动（`scripts/proc_flags.py`），不会在桌面或任务栏留黑窗口。判断有没有在跑，用 `knowledge.cmd status`、控制台页面，或看 `logs/` 里最新的日志。**不要**去任务管理器里随手结束 python 进程——要停就在控制台点「停止」。反过来，如果桌面上突然冒出一个标题是 `...\.venv\Scripts\python.exe` 的黑色窗口，那说明有脚本绕过了统一启动方式，属于 bug，应该报出来。
+
 ---
 
 ## 六、进阶（可选）

@@ -28,6 +28,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import proc_flags  # noqa: E402  统一的无窗口启动方式，见 proc_flags.py
+
 ROOT = Path(__file__).resolve().parent.parent
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
@@ -164,11 +167,13 @@ def start_daemon() -> subprocess.Popen:
     child_log = LOG_FILE.parent / "daemon-child.log"
     child_log.parent.mkdir(parents=True, exist_ok=True)
     handle = open(child_log, "w", encoding="utf-8")
-    proc = subprocess.Popen(
+    proc = proc_flags.popen(
         [str(PY), str(ROOT / "scripts" / "pipeline_daemon.py")],
         cwd=str(ROOT),
         stdout=handle,
         stderr=subprocess.STDOUT,
+        # 必须走 proc_flags：守护要拿到「隐藏控制台」，其下的 ffmpeg / whisper
+        # 全都继承它，才不会在转录时一个个弹出黑窗口（2026-12-05 排查）。
     )
     # 句柄要等子进程退出后才能关；挂在 Process 上，随对象回收一起关掉，
     # 避免 Popen 期间句柄泄漏导致下次 "w" 打不开（Windows 上会 PermissionError）。

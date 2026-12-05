@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import io
-import os
 import socket
 import subprocess
 import sys
@@ -26,6 +25,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 LOG_DIR = ROOT / "logs"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import proc_flags  # noqa: E402  统一的无窗口启动方式，见 proc_flags.py
 
 
 # pythonw 下 sys.stdout/stderr 是 None，reconfigure 直接抛 AttributeError，
@@ -62,23 +64,17 @@ def port_in_use(port: int) -> bool:
 
 
 def spawn(script: str, log_name: str) -> int:
-    """以脱离会话的方式起一个后台进程。"""
+    """以脱离会话的方式起一个后台进程（无控制台窗口，见 proc_flags.py）。"""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / log_name
-    flags = 0
-    if os.name == "nt":
-        flags = (subprocess.CREATE_NEW_PROCESS_GROUP
-                 | subprocess.DETACHED_PROCESS
-                 | subprocess.CREATE_NO_WINDOW)
     out = open(log_path, "a", encoding="utf-8")
     err = open(log_path, "a", encoding="utf-8")
-    proc = subprocess.Popen(
+    proc = proc_flags.popen(
         [str(PY), str(ROOT / "scripts" / script)],
         cwd=str(ROOT),
         stdout=out,
         stderr=err,
         stdin=subprocess.DEVNULL,
-        creationflags=flags,
         close_fds=True,
     )
     out.close()

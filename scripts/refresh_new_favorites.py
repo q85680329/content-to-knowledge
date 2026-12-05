@@ -25,6 +25,8 @@ from urllib.parse import urlencode
 sys.stdout.reconfigure(encoding="utf-8")
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import proc_flags  # noqa: E402  统一的无窗口启动方式，见 proc_flags.py
 SYNC_EXE = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "douyin-favorites-knowledge.exe"
 LOG = ROOT / "logs" / "refresh.log"
 ALERT_LOG = ROOT / "logs" / "sync_alerts.log"
@@ -243,12 +245,11 @@ def ensure_daemon() -> None:
     py = str(ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe")
     if not _port_in_use(18735):
         try:
-            subprocess.Popen(
+            proc_flags.popen(
                 [py, str(ROOT / "scripts" / "pipeline_supervisor.py")],
                 cwd=str(ROOT),
                 stdout=(ROOT / "logs" / "supervisor_autostart.log").open("a", encoding="utf-8"),
                 stderr=subprocess.STDOUT,
-                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
             )
             log("守护未运行，已拉起看护进程（自动接管后续流水线）")
         except Exception as exc:
@@ -259,12 +260,11 @@ def ensure_daemon() -> None:
         hb = ROOT / "logs" / "watchdog.log"
         watchdog_running = hb.exists() and (time.time() - hb.stat().st_mtime) < 15 * 60
         if not watchdog_running:
-            subprocess.Popen(
+            proc_flags.popen(
                 [py, str(ROOT / "scripts" / "pipeline_watchdog.py")],
                 cwd=str(ROOT),
                 stdout=(ROOT / "logs" / "watchdog_autostart.log").open("a", encoding="utf-8"),
                 stderr=subprocess.STDOUT,
-                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
             )
             log("看门狗未运行，已拉起（每 5 分钟巡检，卡死自动干预）")
     except Exception as exc:
