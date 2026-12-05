@@ -34,7 +34,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from core.md_report import Report, clean_title  # noqa: E402
+from core import store
 from core import store as store_mod  # noqa: E402  # Q79 app_state 读写
+from core import wakeup  # noqa: E402  Q74 探活
 
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
@@ -409,6 +411,37 @@ def check_login_markers() -> str | None:
     return None
 
 
+def _wait_and_maybe_sync(seconds: float) -> bool:
+    """等待 N 秒，期间低频探活；发现新收藏就同步。返回是否同步了。
+
+    Q74（2026-12-05）：守护**不采集**（采集走 refresh_new_favorites.py，
+    要开浏览器、账号级风控敏感）。所以「待办清零 → 收工」之后，新收藏
+    进来没人接，要等计划任务。
+
+    这里在等待期里分段探活：每 30 秒查一次「库里最近有没有新条目」，
+    有就调 refresh_new_favorites.py 同步，然后回到主循环继续处理。
+
+    **探活本身是轻量的**：只查库里的 last_seen，不打抖音接口。
+    真正的同步动作才走浏览器——频率被间隔限制住（默认 10 分钟一次），
+    不会把风控打满。
+    """
+    try:
+        with store.connect(DB) as conn:
+            if not wakeup.should_sync_now(conn, interval=SYNC_PROBE_INTERVAL):
+                time.sleep(seconds)
+                return False
+    except Exception as exc:      # noqa: BLE001  探活失败不该影响主流程
+        log(f"  ! 探活失败：{exc}")
+        time.sleep(seconds)
+        return False
+
+    log("探活：库里有新条目，同步新收藏…")
+    rc = call("refresh_new_favorites.py", "--max-items", "50")
+    if rc != 0:
+        log(f"  ! 同步失败（rc={rc}），下轮再试")
+    return rc == 0
+
+
 def call(script: str, *args: str) -> int:
     """每个子进程写独立日志，结束后把尾部并入主日志。
 
@@ -509,6 +542,9 @@ def maybe_daily_backup(now: datetime) -> None:
 
 
 PROGRESS_REPORT = ROOT / "output" / "流水线进度报告.md"   # 每轮覆盖更新
+# Q74：探活间隔（秒）。10 分钟一次——太频繁会打满抖音风控，
+# 太稀疏就跟没探一样（计划任务本身是一天一次）。
+SYNC_PROBE_INTERVAL = 600
 REPORT_FAILED_LIMIT = 80   # 清单最多列多少条失败，超出只给总数
 SELFCHECK_SCRIPT = ROOT / "scripts" / "selfcheck.py"
 SELFCHECK_LOG = LOG_DIR / "selfcheck.log"
@@ -926,9 +962,19 @@ def run(args: argparse.Namespace) -> int:
                     "降频到 10 分钟一轮继续跑，等待人工修数据。")
                 stall_rounds = 0
                 write_progress_report(round_no)
-                time.sleep(600)
+                # Q74（2026-12-05）：等待期里低频探活。
+                # 守护只处理已有条目、不采集，所以「收工」之后新收藏没人接——
+                # 要等下一次计划任务。这里每隔一段时间探一次，
+                # 发现有新收藏就同步回来。
+                if _wait_and_maybe_sync(600):
+                    log("探活发现新收藏，已同步，继续处理")
+                    progressed = True
                 continue
-            time.sleep(120)
+            # 正常轮次之间也探一次活（短等待）——
+            # 队列快空的时候正是新收藏最容易进来的时刻。
+            if _wait_and_maybe_sync(120):
+                log("探活发现新收藏，已同步，继续处理")
+                progressed = True
 
         write_progress_report(round_no)
 

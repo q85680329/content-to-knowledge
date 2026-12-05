@@ -138,6 +138,7 @@ def call_llm(row) -> dict | None:
     return schema_llm.chat_json(
         HOST, "qwen3.5:9b", prompt, schema_llm.QUALITY_SCHEMA,
         timeout=120, num_predict=300, num_ctx=2048,
+        task="quality",          # Q73：成本记账的任务标签
     )
 
 

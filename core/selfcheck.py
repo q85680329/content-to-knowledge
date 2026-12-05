@@ -84,7 +84,14 @@ def _call_once(text: str, timeout: int = 120) -> dict | None:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception:      # noqa: BLE001  模型异常一律当「无输出」
+        from .schema_llm import _log_call
+        _log_call(MODEL, "selfcheck", 0, 0, 0, ok=False)
         return None
+    from .schema_llm import _log_call
+    _log_call(MODEL, "selfcheck",
+              int(data.get("prompt_eval_count") or 0),
+              int(data.get("eval_count") or 0),
+              int(data.get("total_duration") or 0) // 1_000_000)
     content = (data.get("message") or {}).get("content", "") or ""
     if not content.strip():
         return None

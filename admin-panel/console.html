@@ -594,7 +594,12 @@ async function postJSON(path, body, ms = 20000) {
   try {
     const r = await fetch(path, {
       method: 'POST', signal: ac.signal,
-      headers: { 'Content-Type': 'application/json' },
+      // Q75：写操作必须带控制台 token。服务端在启动时生成，
+      // 由首页注入（服务端把 __CONSOLE_TOKEN__ 替换成真 token）。
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Console-Token': '__CONSOLE_TOKEN__',
+      },
       body: JSON.stringify(body),
     });
     const j = await r.json().catch(() => ({}));

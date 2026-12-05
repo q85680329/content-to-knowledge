@@ -38,6 +38,7 @@ import io
 import json
 import os
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -293,6 +294,52 @@ def _mark_action(name: str) -> None:
 MIN_GAP = {"start": 15, "stop": 15, "sync": 300}
 
 
+# ---------------------------------------------------------------- Q75 写接口鉴权
+#
+# 为什么需要 token：已有 `_guard()` 挡了跨站 POST（Origin 检查），
+# 但**没有 Origin 头的简单请求**（<img>、<form>、fetch 的 no-cors 模式）
+# 可以从任意网页发到 127.0.0.1:18888。恶意页面就能：
+#   - POST /api/action 停掉/拉起流水线
+#   - POST /api/review/decide 把条目批量判废
+#
+# 做法：服务启动时生成一个随机 token 存到 config/state/console-token.txt，
+# 首页把它注入页面，写操作必须带 X-Console-Token 头。
+# token 只在本机文件里，且权限设成仅当前用户可读。
+
+TOKEN_FILE = ROOT / "config" / "state" / "console-token.txt"
+
+
+def _load_token() -> str:
+    """读控制台 token；没有就生成一个。"""
+    try:
+        token = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if token:
+            return token
+    except OSError:
+        pass
+    token = secrets.token_urlsafe(24)
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    TOKEN_FILE.write_text(token, encoding="utf-8")
+    try:
+        # Windows 上等价于「仅当前用户可读」
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
+    return token
+
+
+CONSOLE_TOKEN = _load_token()
+
+
+def _token_ok(handler) -> bool:
+    """写操作要带对 token。"""
+    given = (handler.headers.get("X-Console-Token") or "").strip()
+    if given and secrets.compare_digest(given, CONSOLE_TOKEN):
+        return True
+    handler._json({"error": "forbidden token"}, 403)
+    return False
+
+
 def run_action(action: str) -> dict:
     gap = time.time() - _last_action(action)
     need = MIN_GAP.get(action, 15)
@@ -391,7 +438,11 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
         try:
             if path in ("/", "/index.html"):
-                self._send(200, PANEL.read_text(encoding="utf-8").encode("utf-8"),
+                html = PANEL.read_text(encoding="utf-8")
+                # Q75：把 token 注入页面，前端写操作时带上
+                html = html.replace(
+                    "__CONSOLE_TOKEN__", CONSOLE_TOKEN)
+                self._send(200, html.encode("utf-8"),
                            "text/html; charset=utf-8")
                 return
             if path == "/cloud":
@@ -468,9 +519,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             if path == "/api/action":
+                if not _token_ok(self):
+                    return
                 self._json(run_action(str(body.get("action", ""))))
                 return
             if path == "/api/review/decide":
+                if not _token_ok(self):
+                    return
                 decision = str(body.get("decision", ""))
                 uids = body.get("uids")
                 if isinstance(uids, list) and uids:

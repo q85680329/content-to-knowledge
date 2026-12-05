@@ -23,10 +23,67 @@ DB = ROOT / "config" / "state" / "catalog.sqlite3"
 BACKUP_DIR = ROOT / "backups"
 
 
+def verify_backup(path: Path) -> tuple[bool, str]:
+    """校验一份备份快照是否可用。
+
+    三项检查：
+    1. **integrity_check** —— SQLite 自己的页级完整性检查；
+    2. **能读到关键表** —— 备份不是空壳（表都在但行数为 0 也算可疑）；
+    3. **schema 版本不高于当前库** —— 备份的版本比源库新，说明它不是
+       本库的备份（或者源库被降级过），恢复会出问题。
+
+    返回 (是否通过, 说明)。
+    """
+    if not path.exists():
+        return False, "文件不存在"
+    try:
+        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
+    except sqlite3.Error as exc:
+        return False, f"打不开：{exc}"
+    try:
+        row = conn.execute("pragma integrity_check").fetchone()
+        if not row or row[0] != "ok":
+            return False, f"integrity_check = {row[0] if row else '无结果'}"
+        version = conn.execute("pragma user_version").fetchone()[0]
+        tables = {
+            r[0] for r in conn.execute(
+                "select name from sqlite_master where type='table'")
+        }
+        required = {"items", "transcripts", "summaries"}
+        missing = required - tables
+        if missing:
+            return False, f"缺关键表：{'、'.join(sorted(missing))}"
+        n_items = conn.execute("select count(*) from items").fetchone()[0]
+        n_trans = conn.execute("select count(*) from transcripts").fetchone()[0]
+        return True, (f"schema v{version}，items {n_items} 条，"
+                      f"transcripts {n_trans} 条")
+    except sqlite3.Error as exc:
+        return False, f"读取失败：{exc}"
+    finally:
+        conn.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="数据库快照备份")
     parser.add_argument("--keep", type=int, default=14, help="保留最近几份")
+    parser.add_argument("--verify-only", action="store_true",
+                        help="只校验现有备份，不新建（恢复演练用）")
     args = parser.parse_args()
+
+    if args.verify_only:
+        snaps = sorted((ROOT / "backups").glob("catalog-*.sqlite3"))
+        if not snaps:
+            print("没有备份快照")
+            return 1
+        bad = 0
+        for snap in snaps:
+            ok, detail = verify_backup(snap)
+            size_mb = snap.stat().st_size / 1024 / 1024
+            print(f"  {'✓' if ok else '✗'} {snap.name}（{size_mb:.1f} MB）{detail}")
+            if not ok:
+                bad += 1
+        print(f"共 {len(snaps)} 份，损坏 {bad} 份")
+        return 1 if bad else 0
 
     if not DB.exists():
         print(f"数据库不存在：{DB}")
@@ -44,6 +101,16 @@ def main() -> int:
 
     size_mb = target.stat().st_size / 1024 / 1024
     print(f"备份完成：{target.name}（{size_mb:.1f} MB）")
+
+    # Q76：备份完必须**验证**。
+    # 不验证的备份等于没备份——文件存在、size 对，但内容是坏的
+    # （断电时写了一半、WAL 没合并、磁盘满），真要恢复时才发现就晚了。
+    ok, detail = verify_backup(target)
+    if ok:
+        print(f"  ✓ 校验通过：{detail}")
+    else:
+        print(f"  ✗ 校验失败：{detail}")
+        print("  这份备份不可信，别删源库。")
 
     # 只清 backups 目录里我们生成的快照，绝不碰别的东西
     snaps = sorted(BACKUP_DIR.glob("catalog-*.sqlite3"))

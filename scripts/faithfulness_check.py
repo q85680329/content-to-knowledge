@@ -209,6 +209,7 @@ def check_one(source: str, summary: str) -> tuple[str, str]:
     result = schema_llm.chat_json(
         HOST, "qwen3.5:9b", prompt, schema_llm.FAITHFULNESS_SCHEMA,
         timeout=180, num_predict=800, num_ctx=16384,
+        task="faithfulness",     # Q73：成本记账的任务标签
     )
     if not result or "faithful" not in result:
         return "ok", "LLM 无有效输出，默认通过"

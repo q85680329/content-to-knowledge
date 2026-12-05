@@ -202,7 +202,7 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
 # 注意：改表走 VERSIONED（SQLite 无 add column if not exists，同一条
 # alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # Q79（2026-12-05）：跨进程联动标记。复核裁决（keep/drop/redo）后置位
 # needs_rebuild，守护轮末读到即重建知识库卷，裁决结果 1 小时内进交付卷。
@@ -261,6 +261,20 @@ VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
     # 取值：'' 未标 / 'matched' 命中性质词 / 'default' 兜底推断 /
     #       'unjudged' 真的没判出来
     (7, "alter table items add column intent_source text not null default ''"),
+    # Q73（2026-12-05）：LLM 调用与成本。
+    # 此前「今天跑了多少模型调用、烧了多少时间」只能看日志——日志会轮转清掉，
+    # 而且格式随改。要回答「这个项目每月在 LLM 上花多少」需要一张表。
+    (8, "create table if not exists llm_calls ("
+        "id integer primary key autoincrement, "
+        "task text not null default '', "
+        "model text not null default '', "
+        "ok integer not null default 1, "
+        "prompt_tokens integer not null default 0, "
+        "eval_tokens integer not null default 0, "
+        "duration_ms integer not null default 0, "
+        "at text not null default '')"),
+    (8, "create index if not exists idx_llm_calls_task on llm_calls(task, at)"),
+    (8, "create index if not exists idx_llm_calls_at on llm_calls(at)"),
 )
 
 
