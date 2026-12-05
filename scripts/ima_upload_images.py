@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import ima_openapi as ima  # noqa: E402
+from core.ima_target import kb_id as resolve_kb_id  # noqa: E402  Q90：kb_id 单一来源
 from build_kb import GROUP_SLOT, GROUP_TITLE, SLOT_BUY_TOOL, NAME_BUY_TOOL  # noqa: E402
 from plan_structure import DOMAIN_GROUP, classify_item  # noqa: E402
 
@@ -239,7 +240,7 @@ def main() -> int:
               "如确需恢复裸图投递，请显式加 --i-know-it-is-deprecated。")
         return 2
 
-    kb_id = os.environ.get("IMA_KB_ID", "").strip() or "ima_kb_TZadH1yS"
+    kb_id = resolve_kb_id()
     kb_file = ROOT / "config" / "ima_kb.txt"
     if kb_file.exists():
         kb_id = kb_file.read_text(encoding="utf-8").strip() or kb_id

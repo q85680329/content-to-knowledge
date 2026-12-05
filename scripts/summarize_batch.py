@@ -646,6 +646,15 @@ def run(args: argparse.Namespace) -> int:
 
     if not args.dry_run:
         log(f"\n本批完成 {done} 条，失败 {failed} 条，用时 {(time.time() - started) / 60:.1f} 分钟")
+        # Q72（2026-12-05）：批次事件。此前「这周摘要了多少条」只能翻日志。
+        try:
+            with store.connect(DB) as ec:
+                store.log_event(
+                    ec, "summarize_batch", "",
+                    f"done={done};failed={failed}", ok=failed == 0,
+                )
+        except Exception as exc:  # noqa: BLE001  事件记录失败不该影响主流程
+            log(f"  ! 事件记录失败：{exc}")
     log(f"累计：已摘要 {progress['summarized']} 条 / 待摘要 {progress['pending']} 条")
     return 0
 

@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import ima_openapi as ima  # noqa: E402
 from build_kb import GROUP_SLOT, GROUP_TITLE, SLOT_BUY_TOOL, NAME_BUY_TOOL  # noqa: E402
+from core.ima_target import kb_id as resolve_kb_id  # noqa: E402  Q90：kb_id 单一来源
 from core.textutil import ocr_lead as textutil_ocr_lead  # noqa: E402
 from core.upload_gate import require_confirm  # noqa: E402
 from plan_structure import DOMAIN_GROUP, classify_item  # noqa: E402
@@ -242,7 +243,7 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=0, help="本次最多投多少张卡")
     args = parser.parse_args()
 
-    kb_id = "ima_kb_TZadH1yS"
+    kb_id = resolve_kb_id()
     plan = build_cards()
     print(f"生成卡片 {len(plan)} 张 → {CARD_DIR}")
     if not plan:

@@ -49,6 +49,16 @@ class Settings:
     transcription_whisper_model: str = "large-v3"  # transcribe_batch.py --model 默认
     sync_max_items: int = 300                      # core/cli.py sync --max-items
     enrich_plan_limit: int = 200                   # core/cli.py enrich plan --limit
+    # —— Q90（2026-12-05）：ima 知识库 ID 收编 ——
+    # 此前硬编码在 5 个脚本里（build_kb / build_image_cards / ima_reorganize /
+    # archive_old_ima_volumes / ima_upload_images / cli.py）。换库要改 5 处，
+    # 漏一处就把内容投进错误的库——ima 没有删除接口，代价不可逆。
+    ima_kb_id: str = "ima_kb_TZadH1yS"
+    ima_platform_folder: str = "抖音"              # 一级平台夹名（卷的父夹）
+    # —— Q65（2026-12-05）：价值过滤的分数阈值 ——
+    # 原来阈值硬编码在 quality_filter.py 里，且只对 kind='low' 生效。
+    # prompt 里写的判据是「信息价值 ≥5 才有价值」，所以默认取 5。
+    quality_min_score: int = 5
 
     def validate(self) -> list[str]:
         problems: list[str] = []
@@ -66,6 +76,8 @@ class Settings:
             )
         if self.sync_max_items <= 0 or self.enrich_plan_limit <= 0:
             problems.append("sync_max_items / enrich_plan_limit 必须为正整数")
+        if not 0 <= self.quality_min_score <= 10:
+            problems.append("quality_min_score 必须在 0~10 之间")
         return problems
 
     def summary(self) -> dict[str, Any]:
@@ -92,6 +104,9 @@ _KEY_MAP: dict[str, str] = {
     "transcription.whisper_model": "transcription_whisper_model",
     "sync.max_items": "sync_max_items",
     "enrich.plan_limit": "enrich_plan_limit",
+    "ima.kb_id": "ima_kb_id",
+    "ima.platform_folder": "ima_platform_folder",
+    "quality.min_score": "quality_min_score",
 }
 
 _FIELD_TYPES = {f.name: f.type for f in Settings.__dataclass_fields__.values()}

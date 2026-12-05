@@ -405,6 +405,115 @@ def check_transcript_clean() -> None:
     check("F1b 净化测试无异常输出", not err.strip(), err.strip()[:120])
 
 
+def check_quality_rules() -> None:
+    """Q65/Q66（2026-12-05）：价值过滤的判定口径。
+
+    这几条判定直接决定「哪些条目进 ima」。ima 没有删除接口，投错的条目
+    永远清不掉——所以判定逻辑必须有回归测试，不能靠「看起来对」。
+
+    覆盖四种边界：
+    1. 分数对所有 kind 生效（不再只对 low 生效）
+    2. 阈值边界（score == 阈值 保留，score < 阈值 丢弃）
+    3. 类别性判定优先（shopping/entertainment 无条件丢）
+    4. 拒答保护（模型说「无法判断」时给的 0 分不是「没价值」）
+    """
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from quality_filter import decide, is_refusal
+
+    cases = [
+        # (结果, 期望 keep_status, 说明)
+        ({"type": "knowledge", "score": 1, "reason": "普通生活记录"}, "drop", "knowledge 低分也丢"),
+        ({"type": "knowledge", "score": 5, "reason": "刚好达阈值"}, "keep", "阈值边界含等于"),
+        ({"type": "knowledge", "score": 8, "reason": "详细教程"}, "keep", "高分保留"),
+        ({"type": "low", "score": 2, "reason": "随手拍"}, "drop", "low 低分丢"),
+        ({"type": "shopping", "score": 9, "reason": "带货"}, "drop", "shopping 无条件丢"),
+        ({"type": "entertainment", "score": 7, "reason": "搞笑剪辑"}, "drop", "entertainment 无条件丢"),
+        ({"type": "knowledge", "score": 0,
+          "reason": "无法确定该内容的具体信息，需要更多上下文"}, "keep", "中文拒答不误杀"),
+        ({"type": "knowledge", "score": 0,
+          "reason": "does not provide enough information"}, "keep", "英文拒答不误杀"),
+    ]
+    bad = []
+    for result, expect, label in cases:
+        got = decide(None, result)[0]
+        if got != expect:
+            bad.append(f"{label}: {result} → {got}（期望 {expect}）")
+    check("G1 价值过滤判定口径正确", not bad, "；".join(bad)[:200])
+
+    got = decide(None, None)[0]
+    check("G2 LLM 无输出时默认保留（宁可漏杀）", got == "keep", f"实际 {got}")
+
+    check("G3 拒答识别覆盖中英文",
+          is_refusal("无法判断") and is_refusal("cannot determine")
+          and not is_refusal("详细讲解了安装步骤"))
+
+
+def check_protected_folders() -> None:
+    """禁碰保护（2026-12-05）：用户自有资料夹不能被脚本写。
+
+    ima 知识库是用户的混合库，「工作 / 图片素材」下 287 张是他自己的
+    生意素材。ima 没有删除接口，写错不可逆——所以保护必须是代码级的，
+    靠人记住「别动那个夹」是不够的。
+    """
+    sys.path.insert(0, str(ROOT))
+    from core.ima_target import ProtectedFolderError, assert_not_protected
+
+    blocked = ["工作", "工作 / 图片素材", "图片素材", "个人证件与资料"]
+    leaked = []
+    for name in blocked:
+        try:
+            assert_not_protected(name)
+            leaked.append(name)
+        except ProtectedFolderError:
+            pass
+    check("G4 用户资料夹被禁碰清单拦住", not leaked, f"未拦住：{leaked}")
+
+    allowed_ok = True
+    for name in ["抖音", "11 AI 与效率", "12 音乐与乐器"]:
+        try:
+            assert_not_protected(name)
+        except ProtectedFolderError:
+            allowed_ok = False
+    check("G5 我们的分类夹不受禁碰影响", allowed_ok)
+
+
+def check_delivery_state(conn: sqlite3.Connection) -> None:
+    """投递台账与追溯链（Q84/Q87/Q89）的结构自检。"""
+    cols = {r[1] for r in conn.execute("pragma table_info(ima_items)")}
+    check("G6 ima_items 有 uid/content_hash（Q84 追溯断链）",
+          {"uid", "content_hash"} <= cols, f"缺：{sorted({'uid', 'content_hash'} - cols)}")
+
+    has_events = conn.execute(
+        "select count(*) from sqlite_master where type='table' and name='events'"
+    ).fetchone()[0]
+    check("G7 events 表存在（Q72 时间序列）", bool(has_events))
+
+    if has_events:
+        # 事件表必须能回答「过去 7 天转了多少条」——这正是它存在的理由。
+        n = scalar(conn, "select count(*) from events where at >= datetime('now','-7 days')")
+        check("G8 events 可按时间区间统计", True, f"近 7 天 {n} 条")
+
+    # 综述索引里的编号必须指向真实存在的分类卷，不能有待复核(29)段。
+    # 待复核卷不进 ima，索引指向它就是指向空气。
+    idx = ROOT / "ima-export"
+    if idx.exists():
+        import re
+        bad_prefix = set()
+        total = 0
+        for p in idx.glob("10-综述与简报-*.md"):
+            text = p.read_text(encoding="utf-8")
+            if "## 全部条目索引" not in text:
+                continue
+            sec = text.split("## 全部条目索引", 1)[1]
+            for m in re.finditer(r"^- (\d{2})-\d{4}　", sec, re.M):
+                total += 1
+                if m.group(1) == "29":
+                    bad_prefix.add(p.name)
+        check("G9 综述索引不含待复核编号（29 段不进 ima）",
+              not bad_prefix, f"{len(bad_prefix)} 个综述卷含 29 段编号")
+        check("G10 综述索引有条目", total > 0, f"{total} 条")
+
+
 def check_port_semantics() -> None:
     """端口互斥语义：Windows 上 SO_REUSEADDR 会让互斥失效。
 
@@ -510,6 +619,10 @@ def main() -> int:
         check_port_semantics()
         print("\n[F] 转录净化（改写正文，必须零误伤）")
         check_transcript_clean()
+        print("\n[G] 质检判定与投递保护")
+        check_quality_rules()
+        check_protected_folders()
+        check_delivery_state(conn)
     finally:
         conn.close()
 

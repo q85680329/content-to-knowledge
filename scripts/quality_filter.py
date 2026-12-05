@@ -31,6 +31,7 @@ import json
 import sqlite3
 import sys
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +40,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "douyin-favorites-to-knowledge" / "src"))
 
 from core.llm_json import parse_llm_json  # noqa: E402
+from core import schema_llm  # noqa: E402  Q46：JSON Schema 约束解码
 from core.game_filter import (  # noqa: E402
     game_content_reason,
     in_game_scope,
@@ -53,6 +55,20 @@ DB = ROOT / "config" / "state" / "catalog.sqlite3"
 HOST = "http://127.0.0.1:11434"
 
 DROP_TYPES = ("shopping", "entertainment")
+
+
+def quality_threshold() -> int:
+    """Q65：价值过滤的分数阈值，来自配置（默认 5，与 prompt 里的判据一致）。
+
+    配置读不到就回落到 5——宁可与 prompt 一致，也不要因为配置坏了
+    把阈值降成 0（等于不过滤）。
+    """
+    try:
+        from config.settings import load_settings
+        value = int(load_settings().quality_min_score)
+    except Exception:      # noqa: BLE001  配置坏了不该让质检崩溃
+        return 5
+    return value if 0 <= value <= 10 else 5
 
 PROMPT = """判断这条抖音收藏是否值得进入个人知识库（用户是 AI/编程/音乐/数码爱好者，收藏用于学习参考）。
 
@@ -100,35 +116,67 @@ def ensure_columns(conn: sqlite3.Connection) -> None:
 
 
 def call_llm(row) -> dict | None:
-    payload = {
-        "model": "qwen3.5:9b",
-        "messages": [{
-            "role": "user",
-            "content": PROMPT.format(
-                title=(row["title"] or "")[:80],
-                author=(row["author"] or "")[:30],
-                tags=(row["tags"] or "")[:100] or "（无）",
-                summary=(row["summary"] or "")[:300] or "（未转录，仅凭标题判断）",
-                ocr=_ocr_for_prompt(row) or "（无）",
-            ),
-        }],
-        "stream": False,
-        "think": False,
-        "format": "json",
-        "options": {"temperature": 0.1, "num_predict": 120, "num_ctx": 2048},
-    }
-    request = urllib.request.Request(
-        f"{HOST}/api/chat",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+    """Q46（2026-12-05）：用 JSON Schema 约束解码。
+
+    原来传 ``"format": "json"``——只保证是 JSON，不保证字段名/类型/枚举值。
+    实测会吐出 ``"knowlege"``（拼错）、``"score": "8"``（字符串）等，
+    解析失败后走「LLM 无有效输出，默认保留」分支——本该丢的低价值条目
+    被放行。改成传 schema 后，模型侧就会保证字段与取值合法。
+
+    num_predict 从 120 提到 300：schema 约束下模型仍要写 reason，
+    120 偏紧（实测会截断）。think=False 必须带，否则 qwen3.5 的思考
+    会吃光预算导致 content 为空。
+    """
+    prompt = PROMPT.format(
+        title=(row["title"] or "")[:80],
+        author=(row["author"] or "")[:30],
+        tags=(row["tags"] or "")[:100] or "（无）",
+        summary=(row["summary"] or "")[:300] or "（未转录，仅凭标题判断）",
+        ocr=_ocr_for_prompt(row) or "（无）",
     )
-    with urllib.request.urlopen(request, timeout=120) as response:
-        data = json.loads(response.read().decode("utf-8"))
-    return parse_llm_json((data.get("message") or {}).get("content", "") or "")
+    return schema_llm.chat_json(
+        HOST, "qwen3.5:9b", prompt, schema_llm.QUALITY_SCHEMA,
+        timeout=120, num_predict=300, num_ctx=2048,
+    )
+
+
+def is_refusal(reason: str) -> bool:
+    """模型是否在「拒答」——即没有对内容下判断，只是说无法判断。
+
+    触发场景实测：给模型的摘要太短（只给标题）时，它会回答
+    「无法确定该内容的具体信息/需要更多上下文」并给 0 分。
+    这种 0 分表达的是「我没判断」，不是「这条没价值」，按分数丢就是误杀。
+    """
+    text = (reason or "").lower()
+    markers = (
+        "无法判断", "无法确定", "无法评估", "无法生成", "无法提供",
+        "信息不足", "缺乏信息", "没有足够", "需要更多", "不足以判断",
+        "cannot determine", "cannot provide", "insufficient",
+        "not enough information", "enough information",
+        "not provide", "does not provide", "no specific information",
+        "unable to", "lack of", "not possible to",
+    )
+    return any(m in text for m in markers)
 
 
 def decide(row: sqlite3.Row, result: dict | None) -> tuple[str, int, str]:
-    """返回 (keep_status, score, reason)。宁可漏杀：边界一律 keep。"""
+    """返回 (keep_status, score, reason)。
+
+    Q65（2026-12-05 修）：原来只有 `kind == "low"` 才查分数，
+    于是 `kind='knowledge'` 但 score=1（模型自己说「信息价值只有 1 分」）
+    的条目照样入库。而 prompt 里写死的是「score=信息价值：能学到东西
+    或日后有参考价值就 ≥5」——判据写给模型看，却不拿它的分数做决定，
+    等于「价值过滤」只对一部分类型生效。
+
+    现在改成：**分数对所有 kind 生效**。阈值走配置，不硬编码。
+    kind='shopping'/'entertainment' 仍按类型直接丢（那是类别性判断，
+    不是分数能替代的）。
+
+    【拒答保护】模型有时不判内容，而是回答「无法判断/信息不足/需要更多
+    信息」并给 0 分。实测「标题+摘要」输入就触发了这类拒答。此时 0 分
+    表达的是「我没判断」，不是「这条没价值」——按分数丢掉就是误杀。
+    所以先识别拒答，识别到就当未判（keep）。
+    """
     if not result:
         return "keep", -1, "LLM 无有效输出，默认保留"
     kind = str(result.get("type", "")).strip().lower()
@@ -139,8 +187,14 @@ def decide(row: sqlite3.Row, result: dict | None) -> tuple[str, int, str]:
     reason = str(result.get("reason", ""))[:120]
     if kind in DROP_TYPES:
         return "drop", score, f"{kind}: {reason}"
-    if kind == "low" and 0 <= score < 3:
-        return "drop", score, f"low(信息价值{score}): {reason}"
+    # 分数对所有类型生效。score=-1 表示模型没给分数（解析失败），
+    # 这种情况不能当成低分丢掉——宁可漏杀，边界一律 keep。
+    threshold = quality_threshold()
+    # 拒答保护：模型说「无法判断」时给的是 0 分，那不是「这条没价值」。
+    if 0 <= score < threshold and is_refusal(reason):
+        return "keep", score, f"{kind or 'unknown'}({score}) 模型未作判断，保留: {reason}"
+    if 0 <= score < threshold:
+        return "drop", score, f"{kind or 'unknown'}(信息价值{score}<{threshold}): {reason}"
     return "keep", score, f"{kind or 'unknown'}({score}): {reason}"
 
 
@@ -351,10 +405,36 @@ def main() -> int:
             # 配合 store 的 WAL 模式，守护写库期间只读查询不再被阻塞
             if index % 10 == 0:
                 conn.commit()
+        # Q72（2026-12-05）：记事件。此前「这周判了多少条、丢了多少」只能
+        # 翻日志（日志会轮转清掉，格式还随改）。events 表给时间序列问题
+        # 一个稳定答案。
+        if not args.dry_run:
+            try:
+                conn.execute(
+                    "insert into events (kind, ref, detail, ok, at) values (?,?,?,?,?)",
+                    ("quality", str(row["uid"]),
+                     f"{status};score={score};{reason[:120]}",
+                     1 if status == "keep" else 0,
+                     datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                )
+            except sqlite3.OperationalError:
+                pass   # events 表还没迁移（老库），不该让质检整批失败
         mark = "✗" if status == "drop" else "✓"
         print(f"  {mark} [{index}/{len(rows)}] {(row['title'] or '')[:30]} → {reason[:60]}")
     if not args.dry_run:
         conn.commit()
+        # 批次级事件：一条就能回答「这轮审了多少、丢了多少」
+        try:
+            conn.execute(
+                "insert into events (kind, ref, detail, ok, at) values (?,?,?,?,?)",
+                ("quality_batch", scope,
+                 f"keep={keep};drop={drop};rule={rule_drop};revived={revived};failed={failed}",
+                 1 if failed == 0 else 0,
+                 datetime.now(timezone.utc).isoformat(timespec="seconds")),
+            )
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
     conn.close()
     print(f"\n完成：keep {keep}，drop {drop}（其中规则直判 {rule_drop}）"
           + (f"，复活 {revived}" if revived else "")

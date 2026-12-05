@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import ima_openapi as ima  # noqa: E402
 from build_kb import SLOT_REVIEW  # noqa: E402  唯一来源，避免两处硬编码不同步
+from core.ima_target import kb_id as resolve_kb_id  # noqa: E402  Q90：kb_id 单一来源
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -144,7 +145,7 @@ def reset_ledgers() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="ima 投递前差异审查")
-    parser.add_argument("--kb", default="ima_kb_TZadH1yS")
+    parser.add_argument("--kb", default=resolve_kb_id())
     parser.add_argument("--out", default=str(REPORT))
     parser.add_argument("--reset-ledger", action="store_true",
                         help="清空投递台账（远端条目已被手动删除后用，"

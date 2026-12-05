@@ -514,6 +514,15 @@ def run(args: argparse.Namespace) -> int:
     payload = store.transcript_stats(conn)
     conn.close()
     log(f"\n本批完成 {done} 条，用时 {(time.time() - started) / 60:.1f} 分钟")
+    # Q72（2026-12-05）：批次事件，回答「过去 7 天转了多少条」。
+    try:
+        with store.connect(DB) as ec:
+            store.log_event(
+                ec, "transcribe_batch", "",
+                f"done={done};failures={failures}", ok=failures == 0,
+            )
+    except Exception as exc:  # noqa: BLE001
+        log(f"  ! 事件记录失败：{exc}")
     log(f"累计：{payload['transcribed']} 条已处理 / 有正文 {payload['with_text']} 条 / "
         f"{payload['total_chars']} 字 / 剩余 {payload['pending']} 条")
     return 0

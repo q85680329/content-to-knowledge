@@ -16,12 +16,14 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.stdout.reconfigure(encoding="utf-8")
 
 import ima_openapi as ima  # noqa: E402
+from core.ima_target import kb_id  # noqa: E402  Q90：kb_id 单一来源
 
-KB_ID = "ima_kb_TZadH1yS"
+KB_ID = kb_id()
 OLD_NAMES = [
     "02-音乐与乐器-2", "01-AI与编程-1", "01-AI与编程-2", "02-音乐与乐器-1",
     "03-穿搭与数码", "04-设计与剪辑", "05-生活与出行", "06-未归类-1",

@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -25,9 +26,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.stdout.reconfigure(encoding="utf-8")
 
 import ima_openapi  # noqa: E402
+from core.ima_target import kb_id as resolve_kb_id  # noqa: E402  Q90：kb_id 单一来源
 
 ROOT = Path(__file__).resolve().parent.parent
 EXPORT_DIR = ROOT / "ima-export"
@@ -38,11 +41,14 @@ MANIFEST = EXPORT_DIR / "manifest.json"
 def load_state() -> dict:
     if STATE.exists():
         return json.loads(STATE.read_text(encoding="utf-8"))
-    return {"knowledge_base_id": "ima_kb_TZadH1yS", "volumes": {}}
+    return {"knowledge_base_id": resolve_kb_id(), "volumes": {}}
 
 
 def save_state(state: dict) -> None:
-    STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    """Q88：台账必须原子写。写坏 → 下次回退成空台账 → 全部重投 → ima 删不掉 → 重复文件。"""
+    tmp = STATE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, STATE)
 
 
 def load_manifest() -> dict:

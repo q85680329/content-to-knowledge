@@ -1,5 +1,9 @@
 #!/usr/bin/env python
-"""摘要忠实度抽检：验证摘要没有写出原文里没有的内容。
+"""摘要忠实度检查：验证摘要没有写出原文里没有的内容。
+
+Q66（2026-12-05）：此前文档写「抽检约 10%」，实现一直是全量（limit 200
+只是单轮上限，不是抽样比例）。已统一口径为**全量**——漏检的条目会直接
+进主卷污染 ima 的语义检索，而 ima 没有删除接口，事后清理代价极高。
 
 为什么需要
 ----------
@@ -31,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from core.llm_json import parse_llm_json  # noqa: E402
+from core import schema_llm  # noqa: E402  Q46：JSON Schema 约束解码
 from core.near_match import adjudicate as _rule_adjudicate  # noqa: E402  (Q62 同音/近音归一)
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -79,7 +84,7 @@ def ensure_columns(conn: sqlite3.Connection) -> None:
 
 
 def pending_count(conn: sqlite3.Connection) -> int:
-    """待抽检数。口径必须与 pick() 完全一致，否则计数永远降不到 0。
+    """待检查数。口径必须与 pick() 完全一致，否则计数永远降不到 0。
 
     原实现有两个漏洞，导致守护的「全部加工完成」永远不成立（死循环）：
     1. 没排除 drop 条目——它们不进知识库，却一直被计入待检；
@@ -98,7 +103,7 @@ def pending_count(conn: sqlite3.Connection) -> int:
 
 
 def pick(conn: sqlite3.Connection, limit: int) -> list:
-    """挑待抽检的摘要。
+    """挑待检查的摘要（全量，不抽样）。
 
     三个口径必须与「摘要实际依据的正文」完全一致，否则全是误判：
     1. 校验对象用 polished（纠错后正文）——摘要就是基于它生成的；
@@ -151,31 +156,20 @@ def adjudicate_note(source: str, problems: str) -> tuple[str, str]:
 
 
 def check_one(source: str, summary: str) -> tuple[str, str]:
-    """返回 (faith_status, note)。LLM 异常时默认 ok（宁可漏杀）。"""
-    payload = {
-        "model": "qwen3.5:9b",
-        "messages": [{
-            "role": "user",
-            "content": PROMPT.format(source=(source or "")[:SOURCE_LIMIT],
-                                     summary=(summary or "")[:600]),
-        }],
-        "stream": False,
-        "think": False,
-        "format": "json",
-        # num_predict=200 太短：一条摘要常有三五个编造点（工具名、数字、
-        # 人名各一个），200 token 只够写两个多一点，后面的编造点直接被
-        # 截断——用户实测「文字被截断了，问题在后面就没有了」。
-        # 提到 800，让 problems 能完整列完。
-        "options": {"temperature": 0.1, "num_predict": 800, "num_ctx": 16384},
-    }
-    request = urllib.request.Request(
-        f"{HOST}/api/chat",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+    """返回 (faith_status, note)。LLM 异常时默认 ok（宁可漏杀）。
+
+    Q46（2026-12-05）：改用 JSON Schema 约束解码。原来只传
+    ``"format": "json"``——模型偶尔会吐出 ``{"faithfulness": false, ...}``
+    （字段名拼错）或 problems 写成数组，解析后 ``"faithful" not in result``
+    成立 → 走「LLM 无有效输出，默认通过」——**本该判 suspect 的条目被放行**，
+    直接进 ima 主卷。schema 约束后字段名与类型由模型侧保证。
+    """
+    prompt = PROMPT.format(source=(source or "")[:SOURCE_LIMIT],
+                            summary=(summary or "")[:600])
+    result = schema_llm.chat_json(
+        HOST, "qwen3.5:9b", prompt, schema_llm.FAITHFULNESS_SCHEMA,
+        timeout=180, num_predict=800, num_ctx=16384,
     )
-    with urllib.request.urlopen(request, timeout=180) as response:
-        data = json.loads(response.read().decode("utf-8"))
-    result = parse_llm_json((data.get("message") or {}).get("content", "") or "")
     if not result or "faithful" not in result:
         return "ok", "LLM 无有效输出，默认通过"
     # problems 上限从 300 放宽到 2000：截掉的问题等于没检出来，
@@ -238,7 +232,7 @@ def rejudge_rules(conn: sqlite3.Connection, *, apply: bool, limit: int) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="摘要忠实度抽检")
+    parser = argparse.ArgumentParser(description="摘要忠实度检查（全量）")
     parser.add_argument("--rate", type=float, default=0.1, help="抽样比例（默认 0.1）")
     parser.add_argument("--limit", type=int, default=20,
                         help="抽样模式单次上限；--rejudge-rules 模式下 0=全量（默认 20 是抽样口径）")
@@ -259,13 +253,13 @@ def main() -> int:
 
     total = pending_count(conn)
     if not total:
-        print("没有待抽检的摘要", flush=True)
+        print("没有待检查的摘要", flush=True)
         conn.close()
         return 0
     # 至少抽 5 条：待检量大时 10% 太多，但 0 条会让守护空转判定失真
     n = min(args.limit, max(5, math.ceil(total * args.rate)))
     rows = pick(conn, n)
-    print(f"待抽检 {total} 条，本轮抽 {len(rows)} 条", flush=True)
+    print(f"待检查 {total} 条，本轮处理 {len(rows)} 条（全量，不抽样）", flush=True)
 
     suspect = 0
     for index, row in enumerate(rows, 1):

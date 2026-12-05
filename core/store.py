@@ -83,6 +83,13 @@ create table if not exists ima_items (
 );
 create index if not exists idx_ima_items_title on ima_items(title);
 create index if not exists idx_ima_items_kb on ima_items(kb_id, folder_id);
+-- Q84（2026-12-05）：追溯断链修复。此前 ima_items 只能靠标题关联，
+-- 卷一改名就对不上账。补 uid（本地条目/卷的稳定标识）与 content_hash
+-- （投递时的内容指纹）——两条都能把「远端这条」对回「本地那条」。
+--
+-- 这两列**不放进上面的 create table**：存量库里表已存在（没有这两列），
+-- SCHEMA 里的 create index 会先于 ALTER 执行而报「no such column」。
+-- 列与索引统一在 VERSIONED_MIGRATIONS 的 v5 里加（幂等，存量/新库都安全）。
 
 create table if not exists transcripts (
     uid         text primary key,
@@ -193,7 +200,7 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
 # 注意：改表走 VERSIONED（SQLite 无 add column if not exists，同一条
 # alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # Q79（2026-12-05）：跨进程联动标记。复核裁决（keep/drop/redo）后置位
 # needs_rebuild，守护轮末读到即重建知识库卷，裁决结果 1 小时内进交付卷。
@@ -225,6 +232,24 @@ VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
         "assigned_at text not null default '')"),
     (4, "create index if not exists idx_topic_entries_topic "
         "on topic_entries(topic_id)"),
+    # —— v5（2026-12-05）：Q84 追溯断链 + Q72 events 表 ——
+    # Q84：ima_items 此前只有标题可关联，卷一改名就断链。补 uid（本地稳定
+    # 标识）与 content_hash（投递时内容指纹），对账不再依赖标题。
+    (5, "alter table ima_items add column uid text not null default ''"),
+    (5, "alter table ima_items add column content_hash text not null default ''"),
+    (5, "create index if not exists idx_ima_items_uid on ima_items(uid)"),
+    (5, "create index if not exists idx_ima_items_hash on ima_items(content_hash)"),
+    # Q72：时间序列表。此前「过去 7 天转了多少条」只能 grep 日志。
+    # kind 分段：ingest/transcribe/summarize/quality/deliver/review/…
+    (5, "create table if not exists events ("
+        "id integer primary key autoincrement, "
+        "kind text not null default '', "
+        "ref text not null default '', "
+        "detail text not null default '', "
+        "ok integer not null default 1, "
+        "at text not null default '')"),
+    (5, "create index if not exists idx_events_kind on events(kind, at)"),
+    (5, "create index if not exists idx_events_at on events(at)"),
 )
 
 
@@ -241,6 +266,71 @@ def set_app_state(conn: sqlite3.Connection, key: str, value: str) -> None:
 def get_app_state(conn: sqlite3.Connection, key: str) -> str | None:
     row = conn.execute("select value from app_state where key=?", (key,)).fetchone()
     return row[0] if row else None
+
+
+# ---------------------------------------------------------------- Q72 事件流
+#
+# 此前「过去 7 天转了多少条 / 投递了几卷」只能 grep 日志文件——日志会被
+# 轮转清掉，而且格式随改。events 表给这些时间序列问题一个稳定答案。
+
+def log_event(
+    conn: sqlite3.Connection,
+    kind: str,
+    ref: str = "",
+    detail: str = "",
+    ok: bool = True,
+) -> int:
+    """记一条事件。kind 分段建议：ingest/transcribe/summarize/quality/
+    deliver/review/topic/error。
+
+    不 commit——调用方决定事务边界（多数流水线脚本自己控制批次提交）。
+    """
+    cur = conn.execute(
+        "insert into events (kind, ref, detail, ok, at) values (?,?,?,?,?)",
+        (kind, ref or "", detail or "", 1 if ok else 0, utc_now()),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def count_events(
+    conn: sqlite3.Connection,
+    kind: str = "",
+    since: str = "",
+    until: str = "",
+) -> int:
+    """统计区间内的事件数。since/until 是 ISO 时间戳字符串。"""
+    sql = "select count(*) from events where 1=1"
+    args: list[Any] = []
+    if kind:
+        sql += " and kind=?"
+        args.append(kind)
+    if since:
+        sql += " and at>=?"
+        args.append(since)
+    if until:
+        sql += " and at<=?"
+        args.append(until)
+    return int(conn.execute(sql, args).fetchone()[0])
+
+
+def events_by_kind(
+    conn: sqlite3.Connection,
+    since: str = "",
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """按时间倒序取事件（默认近 limit 条）。"""
+    sql = "select kind, ref, detail, ok, at from events"
+    args: list[Any] = []
+    if since:
+        sql += " where at>=?"
+        args.append(since)
+    sql += " order by id desc limit ?"
+    args.append(int(limit))
+    rows = conn.execute(sql, args).fetchall()
+    return [
+        {"kind": r[0], "ref": r[1], "detail": r[2], "ok": bool(r[3]), "at": r[4]}
+        for r in rows
+    ]
 
 
 def ensure_seq(conn: sqlite3.Connection) -> int:
@@ -514,8 +604,9 @@ def upsert_ima_items(
         conn.execute(
             """
             insert into ima_items (media_id, kb_id, folder_id, title, introduction,
-                                   media_type, file_size, created_at, can_fetch, synced_at)
-            values (?,?,?,?,?,?,?,?,?,?)
+                                   media_type, file_size, created_at, can_fetch, synced_at,
+                                   uid, content_hash)
+            values (?,?,?,?,?,?,?,?,?,?,?,?)
             on conflict(media_id) do update set
                 kb_id=excluded.kb_id,
                 folder_id=excluded.folder_id,
@@ -525,7 +616,9 @@ def upsert_ima_items(
                 file_size=excluded.file_size,
                 created_at=excluded.created_at,
                 can_fetch=excluded.can_fetch,
-                synced_at=excluded.synced_at
+                synced_at=excluded.synced_at,
+                uid=excluded.uid,
+                content_hash=excluded.content_hash
             """,
             (
                 media_id,
@@ -538,6 +631,10 @@ def upsert_ima_items(
                 row.get("create_time") or "",
                 1 if row.get("can_fetch_content") else 0,
                 now,
+                # Q84：uid / content_hash 让「远端这条」能对回「本地那条」，
+                # 不再只能靠标题。空值时保留旧值（避免镜像刷新把追溯信息抹掉）。
+                row.get("uid") or "",
+                row.get("content_hash") or "",
             ),
         )
         written += 1

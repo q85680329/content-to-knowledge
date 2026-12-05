@@ -33,6 +33,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config.settings import load_settings, set_config_key  # noqa: E402
+from .ima_target import kb_id as default_kb_id  # noqa: E402  Q90：kb_id 单一来源
 
 CONFIG_PATH = ROOT / "config" / "config.json"
 DB_PATH = ROOT / "config" / "state" / "catalog.sqlite3"
@@ -424,7 +425,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ingest = ima_sub.add_parser("ingest", help="灌入 get_knowledge_list 的响应 JSON")
     ingest.add_argument("--file", required=True, help="agent 抓下来的响应文件")
-    ingest.add_argument("--kb", default="ima_kb_TZadH1yS", help="知识库 ID")
+    ingest.add_argument("--kb", default=default_kb_id(), help="知识库 ID")
     ingest.add_argument("--folder-id", default="", help="本次遍历所属文件夹")
     ingest.add_argument("--prune", action="store_true", help="清掉 payload 里已不存在的条目")
 

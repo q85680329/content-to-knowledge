@@ -35,6 +35,12 @@ NOTE = "/openapi/note/v1"
 
 CONFIG_DIR = Path.home() / ".config" / "ima"
 
+# 项目根加进 sys.path，才能 import core.ima_target（禁碰保护）。
+# 此前 ima_openapi 完全独立，现在 ensure_folder 需要查禁碰清单。
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
 
 # ---------------------------------------------------------------- 凭证
 
@@ -314,6 +320,9 @@ def create_folder(kb_id: str, name: str, parent_id: str = "") -> str:
 
 def rename_knowledge(kb_id: str, media_id: str, name: str) -> None:
     """改名。文件和文件夹都能改——这是 ima 里唯一可逆的操作。"""
+    from core.ima_target import assert_not_protected
+
+    assert_not_protected(name)
     call(f"{WIKI}/rename_knowledge", {"knowledge_base_id": kb_id, "media_id": media_id, "name": name})
 
 
@@ -343,7 +352,13 @@ def ensure_folder(kb_id: str, name: str, known: dict[str, str] | None = None,
 
     known 是**同一父目录下**的 {名字: folder_id} 缓存。parent_id 非空时表示
     建子夹，此时 known 必须来自该父夹（作用域错了会误判已存在）。
+
+    禁碰保护：名字命中用户自有资料夹（core.ima_target.PROTECTED_ROOT_FOLDERS）
+    就直接抛错。ima 没有删除接口，往「工作」这类夹里写/建/移是不可逆的误伤。
     """
+    from core.ima_target import assert_not_protected
+
+    assert_not_protected(name)
     if parent_id:
         mapping = known if known is not None else list_folders(kb_id, parent_id)
         if name in mapping:

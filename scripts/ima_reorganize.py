@@ -31,11 +31,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import ima_openapi as io  # noqa: E402
+from core.ima_target import kb_id  # noqa: E402  Q90：kb_id 单一来源
 
-KB_ID = "ima_kb_TZadH1yS"
+KB_ID = kb_id()
 STATE_FILE = ROOT / "config" / "state" / "ima_reorg.json"
 
 # ---------------------------------------------------------------- 步骤表

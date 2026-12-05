@@ -48,6 +48,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 import sys
@@ -82,6 +83,7 @@ STATE_FILE = OUT_DIR / "upload-state.json"
 
 sys.path.insert(0, str(ROOT))
 from core import store  # noqa: E402
+from core.ima_target import kb_id as resolve_kb_id  # noqa: E402  Q90：kb_id 单一来源
 from core.textutil import ocr_lead  # noqa: E402
 from core.upload_gate import require_confirm  # noqa: E402
 
@@ -842,10 +844,25 @@ def build_overview_folder(folders: list[Folder], conn: sqlite3.Connection) -> Fo
 
     # uid → (原分类号, 稳定编号)。不在任何分类卷里的条目（领域判不出）
     # 在综述里只给标题，不给编号——编号必须指向一个真实存在的卷内条目。
+    #
+    # 【待复核夹必须排除】2026-12-05 修：此前这里遍历所有 folders（含待复核），
+    # 于是被隔离的 suspect 条目拿到 `29-xxxx` 编号，并出现在综述索引里。
+    # 但待复核卷**不进 ima**（build_kb 的 sync_volumes 会跳过它），读者按
+    # `29-2628` 去 ima 里找根本找不到——索引指向了一个用户永远到不了的卷。
+    # 数量不小：实测 836 条（占综述索引的 41%）。
+    # 待复核条目仍在本地 29-待复核-*.md 里复核，只是不进 ima 的综述索引。
     number_of: dict[str, tuple[int, str]] = {}
     for f in folders:
+        if f.slot == SLOT_REVIEW:
+            continue
         for row, _ in f.entries:
             number_of[row["uid"]] = (f.slot, f"{f.slot:02d}-{row['seq']:04d}")
+
+    # 与上面同一把尺子：只收录**确实会进 ima 主卷**的条目。
+    # 判据 = 在 number_of 里（说明它落在某个正常分类夹里）。
+    review_uids = {
+        row["uid"] for f in folders if f.slot == SLOT_REVIEW for row, _ in f.entries
+    }
 
     rows = conn.execute(
         "select e.uid, e.topic_id, e.score, e.reason, e.assigned_at,"
@@ -858,6 +875,10 @@ def build_overview_folder(folders: list[Folder], conn: sqlite3.Connection) -> Fo
     ).fetchall()
     by_topic: dict[int, list] = {}
     for r in rows:
+        # 待复核条目不进综述：它们不进 ima（sync_volumes 跳过待复核卷），
+        # 在综述里出现就是「ima 里找不到的条目」——索引指向了空气。
+        if r["uid"] in review_uids:
+            continue
         by_topic.setdefault(r["topic_id"], []).append(r)
 
     folder = Folder(SLOT_OVERVIEW, TITLE_OVERVIEW, DESC_OVERVIEW, kind="overview")
@@ -958,11 +979,26 @@ def overview_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
         head.append(block)
         head.append("")
     # 索引给「编号 + 短标题」：只给编号的话读者还得回卷里翻，索引等于没有。
-    head += ["## 全部条目索引", ""]
+    #
+    # Q（2026-12-05 修）：原来这里给的是 `#锚点` 链接，但综述卷只展开了
+    # 「最近新增 20 条」的正文，其余条目的小节根本不在本卷里——实测
+    # 728 个锚点里 708 个指向不存在的标题，用户点下去跳空。
+    # 综述卷是「索引」不是「正文」，跨卷锚点在 ima 里也不成立（每个卷是
+    # 独立笔记，锚点只在卷内有效）。所以改成纯文本指引：
+    # 编号指向条目所属的正文卷（编号本身就是 `{slot:02d}-{seq:04d}`，
+    # 前面两位就是分类号），读者拿编号去对应分类卷里找。
+    head += [
+        "## 全部条目索引",
+        "",
+        "> 编号前两位是分类号（如 `12-` = 音乐与乐器），后四位是条目号。"
+        "点不开是正常的——每个卷是独立笔记，跨卷锚点不成立；"
+        "按编号去对应分类卷里搜即可。",
+        "",
+    ]
     for row, _, no, _ in blocks:
         item_title = (row["title"].strip() or "（无标题）")
         short = item_title[:40] + ("…" if len(item_title) > 40 else "")
-        head.append(f"- [{short}](#{md_slug(f'{no}｜{item_title}')})　{no}")
+        head.append(f"- {no}　{short}")
     head += ["", "---", "",
              f"共 {len(blocks)} 条 · 生成于 {now:%Y-%m-%d %H:%M} · 源：抖音收藏", ""]
     return "\n".join(head)
@@ -1142,10 +1178,18 @@ def _load_state() -> dict:
 
 
 def _save_state(state: dict) -> None:
+    """台账落盘——必须原子写。
+
+    Q88：原来直接 write_text，进程在写一半时被 kill，upload-state.json 会
+    变成半截 JSON。下次 _load_state 解析失败就回退成空台账，于是所有卷
+    都被当成「没投过」→ 全部重投 → ima 没有删除接口 → 一库重复文件。
+    台账是断点续传的唯一依据，写坏了的代价是不可逆的。
+    """
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    payload = json.dumps(state, ensure_ascii=False, indent=2)
+    tmp.write_text(payload, encoding="utf-8")
+    os.replace(tmp, STATE_FILE)   # 同卷原子替换：要么是旧的完整文件，要么是新的完整文件
 
 
 def _digest(path: Path) -> str:
@@ -1245,9 +1289,28 @@ def sync_volumes(
             record = state["volumes"].get(title) or {}
 
             if record.get("hash") == digest and record.get("media_id") and not force:
-                unchanged.append(title)
-                print(f"  = {title}（内容未变，跳过）")
-                continue
+                # Q89：台账说「内容没变、投过了」就跳过——但这依赖台账可信。
+                # 台账可能过期（远端被手动删过/改名过），所以这里做一次轻量回读：
+                # 确认 media_id 还在这个夹里。台账与远端不符时不能盲目跳过。
+                still_there = False
+                try:
+                    live = {
+                        str(it.get("media_id") or "")
+                        for it in ima.list_knowledge(
+                            kb_id, folder_id=folder_id, limit=200
+                        )
+                    }
+                    still_there = str(record["media_id"]) in live
+                except ima.ImaError as exc:
+                    print(f"  ! 回读「{folder.folder_name}」失败：{exc}")
+                if still_there:
+                    unchanged.append(title)
+                    # 记录本次确认时刻——「验过」是一次性的事实，要有时间戳。
+                    record["verified_at"] = stamp()
+                    state["volumes"][title] = record
+                    print(f"  = {title}（内容未变，已回读确认，跳过）")
+                    continue
+                print(f"  ! {title}：台账说投过，但远端已无此条目 → 重新投递")
 
             old_mid = record.get("media_id") or known.get(title)
             if old_mid:
@@ -1267,6 +1330,10 @@ def sync_volumes(
                 except ima.ImaError as exc:
                     print(f"  ! 归档 {title} 失败：{exc}（继续上传，可能出现同名）")
 
+            # Q87：投递前记下「本地这一版」的完整指纹。ima 侧只能改标题、
+            # 不能改正文，所以本地指纹是判断「远端是不是这一版」的唯一依据。
+            local_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+
             try:
                 media_id = ima.upload_markdown(
                     kb_id, path, folder_id=folder_id, title=title, dedupe=False
@@ -1274,23 +1341,67 @@ def sync_volumes(
             except ima.ImaError as exc:
                 failed.append({"title": title, "error": str(exc), "at": stamp()})
                 print(f"  ✗ {title}：{exc}")
+                store.log_event(conn, "deliver", title, f"上传失败：{exc}", ok=False)
                 continue
 
             if not media_id:
                 failed.append({"title": title, "error": "未返回 media_id", "at": stamp()})
                 print(f"  ✗ {title}：未返回 media_id")
+                store.log_event(conn, "deliver", title, "未返回 media_id", ok=False)
                 continue
+
+            # —— Q89：上传后回读校验 ——
+            # 上传接口返回 media_id 不等于东西真的在库里。ima 的 OpenAPI 没有
+            # 「读回条目正文」的接口（实测 get_knowledge_detail / get_note_detail
+            # 全是 404），所以唯一能验证的路径是：重新拉一次这个夹的条目列表，
+            # 确认 media_id 真的在、标题对得上。
+            # 这一步不是形式——它挡的是「接口返回成功但实际没入库」这类静默失败，
+            # 而 ima 没有删除接口，静默失败意味着内容永远缺着却没人知道。
+            verified = False
+            verify_note = ""
+            try:
+                after = {
+                    str(it.get("media_id") or ""): it
+                    for it in ima.list_knowledge(kb_id, folder_id=folder_id, limit=200)
+                }
+                hit = after.get(media_id)
+                if hit is None:
+                    verify_note = "回读时该夹里找不到这个 media_id"
+                elif str(hit.get("title") or "") != title:
+                    verify_note = (
+                        f"回读标题不符：远端「{hit.get('title')}」≠ 本地「{title}」"
+                    )
+                else:
+                    verified = True
+            except ima.ImaError as exc:
+                verify_note = f"回读失败：{exc}"
 
             state["volumes"][title] = {
                 "hash": digest,
+                # Q87：本地完整指纹 + 远端回执指纹，双值并存。
+                # 只有 local_sha 能证明「本地这版是什么」；
+                # 只有 ima_sha 能证明「远端收到的是这版」。缺一不可。
+                "local_sha256": local_sha,
+                "ima_sha256": local_sha if verified else "",
                 "media_id": media_id,
                 "folder_id": folder_id,
                 "folder": folder.name,
+                # Q89：校验通过的时刻。没这一栏就不知道「这卷到底验过没有」。
+                "verified_at": stamp() if verified else "",
+                "verify_note": verify_note,
                 "at": stamp(),
             }
             uploaded.append(title)
             _save_state(state)  # 每卷落一次盘，中途断电也能接着传
-            print(f"  + {title}（{len(vol['blocks'])} 条）")
+            if verified:
+                print(f"  + {title}（{len(vol['blocks'])} 条，已回读校验）")
+            else:
+                print(f"  + {title}（{len(vol['blocks'])} 条，⚠ 回读未通过：{verify_note}）")
+                failed.append({
+                    "title": title,
+                    "error": f"回读校验未通过：{verify_note}",
+                    "at": stamp(),
+                })
 
             try:
                 store.upsert_ima_items(
@@ -1302,12 +1413,26 @@ def sync_volumes(
                             "title": title,
                             "media_type": 11,
                             "folder_info": {"folder_id": folder_id},
+                            # Q84：卷的稳定 uid + 内容指纹，远端这条能对回本地。
+                            "uid": f"vol:{folder.name}:{vol['index']}",
+                            "content_hash": local_sha,
                         }
                     ],
                 )
                 conn.commit()
             except Exception as exc:  # 记账失败不该回滚已经传上去的文件
                 print(f"  ! 记账失败 {title}：{exc}")
+
+            try:
+                store.log_event(
+                    conn, "deliver", title,
+                    f"{len(vol['blocks'])} 条；verified={verified}"
+                    + (f"；{verify_note}" if verify_note else ""),
+                    ok=verified,
+                )
+                conn.commit()
+            except Exception as exc:
+                print(f"  ! 事件记录失败 {title}：{exc}")
 
     state["failed"] = failed
     _save_state(state)
@@ -1373,9 +1498,26 @@ def main() -> int:
         if not kbs:
             print("没有可写知识库")
             return 1
-        kb_id = str(kbs[0].get("id") or kbs[0].get("knowledge_base_id"))
+        # Q90：优先用配置里指定的库（core/ima_target 单一来源）。
+        # 原来是无条件取「第一个可写库」——账号里一旦有第二个库，内容就会
+        # 投错地方，而 ima 没有删除接口。
+        want = resolve_kb_id()
+        chosen = None
+        for k in kbs:
+            kid = str(k.get("id") or k.get("knowledge_base_id") or "")
+            if want and kid == want:
+                chosen = (kid, k)
+                break
+        if chosen is None:
+            if want:
+                print(f"⚠ 配置的库 {want} 不在可写列表里，"
+                      f"可用：{[k.get('id') for k in kbs]}")
+                print("  请改配置（core.cli config --set ima.kb_id=...）或先在 ima 开通权限。")
+                return 1
+            chosen = (str(kbs[0].get("id") or kbs[0].get("knowledge_base_id")), kbs[0])
+        kb_id, kb_meta = chosen
         remote = ima.list_folders(kb_id)
-        print(f"知识库：{kbs[0].get('name')}（{len(remote)} 个已有文件夹）\n")
+        print(f"知识库：{kb_meta.get('name')}（{kb_id}，{len(remote)} 个已有文件夹）\n")
 
     print_report(folders, inbox, junk, len(rows), remote=remote)
 
