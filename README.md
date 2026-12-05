@@ -1,8 +1,11 @@
-# 抖音收藏 → 本地知识库
+# content-to-knowledge
 
-把你自己抖音账号里的收藏，批量抓下来、转录成文字、整理成一套本地可搜索的 Markdown 知识库。
+把你散在各个平台里的收藏（抖音、B 站、公众号、WPS 云盘），批量抓下来、转录成文字、整理成一套本地可搜索的 Markdown 知识库。
 
 全程跑在本地，不上传云端。产出的 `*.md` 可以直接用 Obsidian、VS Code 或任何 Markdown 编辑器打开。
+
+目前**抖音收藏一条链路已完整验证**（下载 → 转录 → 质检 → 摘要 → 分卷）。数据层从第一天起就是平台无关的（`uid = <platform>:<id>`），B 站、公众号、WPS 复用同一套编目、质检、摘要与分卷逻辑，号段按「十位=平台、个位=领域」预留（`1x` 抖音 / `2x` B 站 / `6x` 公众号 / `8x` WPS），接入时不需要改动既有结构。
+
 
 ---
 
@@ -34,8 +37,8 @@
 
 ```bat
 :: 1. 主项目
-git clone https://github.com/q85680329/douyin-knowledge-pipeline.git douyin-knowledge
-cd douyin-knowledge
+git clone https://github.com/q85680329/content-to-knowledge.git
+cd content-to-knowledge
 
 :: 2. 采集器（开源项目，负责登录与抓列表）
 git clone https://gitee.com/tars123/douyin-favorites-to-knowledge.git douyin-favorites-to-knowledge

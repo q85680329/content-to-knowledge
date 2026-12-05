@@ -30,14 +30,15 @@
 
 ```bat
 :: ① 主项目（编目 / 知识库 / 质检）
-git clone <主项目地址> douyin-knowledge
-cd douyin-knowledge
+git clone https://github.com/q85680329/content-to-knowledge.git
+cd content-to-knowledge
 
 :: ② 采集器（登录抖音、读收藏列表）
 git clone https://gitee.com/tars123/douyin-favorites-to-knowledge.git douyin-favorites-to-knowledge
 ```
 
 > 采集器的目录名必须是 `douyin-favorites-to-knowledge`，且与主项目同级（在主项目里面）。
+> 主项目目录名可以随便改，脚本全部使用相对路径，不依赖具体名字。
 
 ### 第 2 步：装环境（自动，中途停 1 次）
 

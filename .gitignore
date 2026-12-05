@@ -79,6 +79,7 @@ build/lib/
 
 # ---- 编辑器与工具 ----
 .workbuddy/
+*.genie
 .idea/
 .vscode/
 .DS_Store
