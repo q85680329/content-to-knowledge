@@ -197,10 +197,16 @@ def alerts(limit: int = 10) -> list[dict]:
     return out
 
 
-def review_page(limit: int = 20, offset: int = 0, source: str = "all") -> dict:
-    """复核列表：元信息 + 分页，不再一次性搬 981 条正文（原 4.9MB / 每次轮询）。"""
+def review_page(limit: int = 20, offset: int = 0, source: str = "all",
+                tier: str = "") -> dict:
+    """复核列表：元信息 + 分页，不再一次性搬 981 条正文（原 4.9MB / 每次轮询）。
+
+    **tier（Q69）**：疑点档位筛选。'C' = 必须人看（默认），'B' = 建议人看，
+    'A' = 高置信度误判（可批量放行）。
+    """
     import upload_review_queue as urq
-    return urq.suspect_page(limit=limit, offset=offset, source=source)
+    return urq.suspect_page(limit=limit, offset=offset, source=source,
+                             tier=tier)
 
 
 def review_detail(uid: str) -> dict | None:
@@ -471,6 +477,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(review_page(
                     limit=_int("limit", 20), offset=_int("offset", 0),
                     source=(q.get("source") or ["all"])[0],
+                    tier=(q.get("tier") or [""])[0],   # Q69 疑点档位
                 ))
                 return
             if path == "/api/review/detail":

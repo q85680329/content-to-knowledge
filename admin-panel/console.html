@@ -473,6 +473,11 @@
         <button data-src="faith" aria-pressed="false">摘要抽检<span class="c" id="cFaith">0</span></button>
         <button data-src="halluc" aria-pressed="false">转录核查<span class="c" id="cHalluc">0</span></button>
       </div>
+      <div class="seg" id="rvTier" role="group" aria-label="按疑点档位筛选">
+        <button data-tier="C" aria-pressed="true" title="转录疑似幻觉 / 数字类疑点 / 摘要与原文主题不符——必须逐条判断">必须人看<span class="c" id="tC">0</span></button>
+        <button data-tier="B" aria-pressed="false" title="摘要有一处具体疑点，多数是同音错字——扫一眼就能放行">建议人看<span class="c" id="tB">0</span></button>
+        <button data-tier="A" aria-pressed="false" title="高置信度误判——可批量放行">可自动放行<span class="c" id="tA">0</span></button>
+      </div>
       <div class="spacer"></div>
       <span class="hint"><kbd>j</kbd><kbd>k</kbd> 移动 · <kbd>1</kbd> 通过 · <kbd>2</kbd> 丢弃 · <kbd>x</kbd> 多选 · <kbd>Enter</kbd> 全文</span>
     </div>
@@ -616,6 +621,10 @@ const S = {
   tab: 'overview',
   review: {
     rows: [], total: 0, offset: 0, limit: 20, source: 'all',
+    // Q69：疑点档位。默认 'C'（必须人看）——一千条同质的疑点没人看，
+    // 分档之后首页只显示真正需要判断的那批。
+    tier: 'C',
+    tierCounts: { A: 0, B: 0, C: 0 },
     counts: { all: 0, faith: 0, halluc: 0 },
     selected: new Set(), open: new Set(), detail: new Map(), focus: 0, busy: false,
   },
@@ -886,6 +895,12 @@ function renderReview() {
   $('#cFaith').textContent = num(R.counts.faith);
   $('#cHalluc').textContent = num(R.counts.halluc);
   $$('#rvSeg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.src === R.source)));
+  // Q69：档位计数与选中态
+  const tc = R.tierCounts || {};
+  $('#tC').textContent = num(tc.C || 0);
+  $('#tB').textContent = num(tc.B || 0);
+  $('#tA').textContent = num(tc.A || 0);
+  $$('#rvTier button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.tier === R.tier)));
   $('#tabReviewCount').textContent = num(R.counts.all);
 
   if (!R.rows.length) {
@@ -912,11 +927,13 @@ async function loadReview(reset) {
   R.busy = true;
   try {
     if (reset) { R.offset = 0; R.rows = []; $('#rvList').innerHTML = '<div class="empty">加载中…</div>'; }
-    const q = `?limit=${R.limit}&offset=${R.offset}&source=${R.source}`;
+    const q = `?limit=${R.limit}&offset=${R.offset}&source=${R.source}` +
+      `&tier=${encodeURIComponent(R.tier || '')}`;
     const j = await getJSON('/api/review' + q, 15000);
     R.rows = j.rows || [];
     R.total = j.total || 0;
     R.counts = j.counts || { all: 0, faith: 0, halluc: 0 };
+    R.tierCounts = j.tier_counts || { A: 0, B: 0, C: 0 };
     R.focus = Math.min(R.focus, Math.max(0, R.rows.length - 1));
     renderReview();
   } catch (e) {
@@ -1134,6 +1151,16 @@ $('#rvSeg').addEventListener('click', ev => {
   if (!b) return;
   if (S.review.source === b.dataset.src) return;
   S.review.source = b.dataset.src;
+  S.review.selected.clear();
+  loadReview(true);
+});
+
+// Q69：疑点档位筛选。默认 C 档（必须人看）。
+$('#rvTier').addEventListener('click', ev => {
+  const b = ev.target.closest('button');
+  if (!b) return;
+  if (S.review.tier === b.dataset.tier) return;
+  S.review.tier = b.dataset.tier;
   S.review.selected.clear();
   loadReview(true);
 });

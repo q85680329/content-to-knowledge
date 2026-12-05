@@ -20,6 +20,8 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from core import review_tiers  # noqa: E402  Q69 疑点分级
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 STATE = ROOT / "config" / "state" / "review_upload_state.json"
 ENDPOINT = "https://douyin-kb-admin.app.workbuddy.host"
@@ -39,7 +41,8 @@ def log(msg: str) -> None:
 # 早先控制台另写了一套，一旦某边改了「排除 drop」的规则，两边就会给出
 # 不同的待复核数——控制台显示 981、云端队列 1000，人根本没法对账。
 _SUSPECT_COLS = ("i.uid, i.title, i.source_url, s.summary, s.faith_status, s.faith_note, "
-                 "t.halluc_status, t.halluc_note, t.text, t.polished")
+                 "t.halluc_status, t.halluc_note, t.text, t.polished, "
+                 "i.keep_status, t.polish_status")
 _SUSPECT_FROM = """
     from items i
     left join summaries s on s.uid=i.uid and s.status='ok'
@@ -52,6 +55,31 @@ _SOURCE_COND = {
     "all": "1=1",
     "faith": "s.faith_status='suspect'",
     "halluc": "t.halluc_status='suspect'",
+}
+
+# ---------------------------------------------------------------- Q69 疑点分档
+#
+# 分档必须在 SQL 里做（不能只在 Python 里筛），否则分页会错：
+# 先分页再筛 → 每页条数不对；先全量拉再分页 → 688 条全进内存。
+#
+# 档位判据与 core/review_tiers.py 一致（那边是权威定义，这里是它的 SQL 版）：
+#   C 必须人看：转录疑似幻觉 / 纠错被拒 / 数字类疑点 / 摘要与原文主题不符
+#   B 建议人看：摘要 suspect（其余情况）
+#   A 高置信度误判：其余
+_TIER_C = (
+    "(t.halluc_status = 'suspect'"
+    " or t.polish_status = 'rejected'"
+    " or (s.faith_note like '%数字%' and s.faith_note like '%漂移%')"
+    " or s.faith_note like '%完全未出现%'"
+    " or s.faith_note like '%毫无关联%'"
+    " or (s.faith_note like '%主题%' and s.faith_note like '%不符%'))"
+)
+_TIER_B = "(s.faith_status = 'suspect')"
+
+_TIER_COND = {
+    "A": f"not {_TIER_C} and not {_TIER_B}",
+    "B": f"{_TIER_B} and not {_TIER_C}",
+    "C": _TIER_C,
 }
 
 
@@ -78,12 +106,24 @@ def _reasons(row) -> tuple[str, str]:
 
 def _shape(row, *, with_text: bool) -> dict:
     reason, source = _reasons(row)
+    # Q69：疑点分三档。控制台首页默认只显示 C 档（必须人看），
+    # A 档（高置信度误判）可批量放行，B 档快速扫一眼。
+    tier, tier_reason = review_tiers.classify_tier(
+        faith_status=row["faith_status"] or "",
+        faith_note=row["faith_note"] or "",
+        halluc_status=row["halluc_status"] or "",
+        halluc_note=row["halluc_note"] or "",
+        polish_status=row["polish_status"] or "",
+        keep_status=row["keep_status"] or "",
+    )
     out = {
         "uid": row["uid"],
         "title": (row["title"] or "")[:200],
         "summary": (row["summary"] or "")[:4000 if with_text else 240],
         "reason": reason,
         "source": source,
+        "tier": tier,
+        "tier_reason": tier_reason,
         "note": "",
         "url": (row["source_url"] or "")[:500],
         # 正文字数给列表页做「值不值得点开」的参考，不必传正文
@@ -110,21 +150,32 @@ def fetch_suspects() -> list[dict]:
     return [_shape(r, with_text=True) for r in rows]
 
 
-def suspect_page(limit: int = 20, offset: int = 0, source: str = "all") -> dict:
+def suspect_page(limit: int = 20, offset: int = 0, source: str = "all",
+                 tier: str = "") -> dict:
     """控制台复核列表：只回元信息，正文点开再取。
 
     981 条 suspect 全量带正文时单次响应 4.9MB，页面要一次性渲染 981 张
     卡片、每 60 秒重传一遍——这是「一开复核页就卡」的真正原因，不是前端
     不会优化。分页后单页 20 条约 40KB。
+
+    **tier 参数（Q69）**：按疑点档位筛选。'C' = 必须人看（首页默认），
+    'B' = 建议人看，'A' = 高置信度误判（可批量放行）。
+    分档在 SQL 里做——先分页再筛会让每页条数不对，先全量拉再分页会让
+    688 条全进内存。
     """
     if source not in _SOURCE_COND:
         source = "all"
+    tier = (tier or "").strip().upper()
+    if tier and tier not in _TIER_COND:
+        tier = ""
     limit = max(1, min(int(limit), 100))
     offset = max(0, int(offset))
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         cond = _SOURCE_COND[source]
+        if tier:
+            cond = f"({cond}) and {_TIER_COND[tier]}"
         total = int(conn.execute(
             f"select count(*) {_SUSPECT_FROM} and {cond}"
         ).fetchone()[0])
@@ -139,6 +190,13 @@ def suspect_page(limit: int = 20, offset: int = 0, source: str = "all") -> dict:
             "       sum(case when t.halluc_status='suspect' then 1 else 0 end), "
             f"       count(*) {_SUSPECT_FROM}"
         ).fetchone()
+        # Q69：三档数量（前端做筛选标签用）
+        tier_counts = {}
+        for t_name, t_cond in _TIER_COND.items():
+            tier_counts[t_name] = int(conn.execute(
+                f"select count(*) {_SUSPECT_FROM} and {_SOURCE_COND[source]} "
+                f"and {t_cond}"
+            ).fetchone()[0])
     finally:
         conn.close()
     return {
@@ -147,6 +205,8 @@ def suspect_page(limit: int = 20, offset: int = 0, source: str = "all") -> dict:
         "offset": offset,
         "limit": limit,
         "source": source,
+        "tier": tier,
+        "tier_counts": tier_counts,
         "counts": {
             "all": int(both[2] or 0),
             "faith": int(both[0] or 0),
