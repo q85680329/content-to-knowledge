@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -123,23 +124,66 @@ def _tail(path: Path, lines: int = 12) -> list[str]:
     return [ln for ln in text.splitlines() if ln.strip()][-lines:]
 
 
+_proc_cache: dict = {"at": 0.0, "lines": []}
+
+
+def python_cmdlines(ttl: float = 5.0) -> list[str]:
+    """一次拿到所有 python 进程的命令行，5 秒内复用。
+
+    原本健康检查和「正在跑什么」各起一次 powershell，一次快照要 2 秒以上；
+    合并成一次后，两个问题共用同一份进程快照，结论也不会自相矛盾。
+    """
+    now = time.time()
+    if now - _proc_cache["at"] < ttl:
+        return _proc_cache["lines"]
+    lines: list[str] = []
+    try:
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" "
+             "| ForEach-Object { $_.CommandLine }"],
+            capture_output=True, text=True, timeout=25,
+        ).stdout
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    except Exception:
+        lines = []
+    _proc_cache["at"] = now
+    _proc_cache["lines"] = lines
+    return lines
+
+
+_SCRIPT_RE = re.compile(r"scripts[\\/]([a-z_0-9]+)\.py")
+
+
 def collect_latest() -> dict:
-    """当前正在跑什么 + 最近日志。"""
+    """当前正在跑什么 + 最近日志。
+
+    只看日志时间是不够的：脚本跑完，日志的 mtime 还会新 5 分钟，
+    于是「已结束」会被显示成「正在执行」。这里再对一遍进程，两边都成立才算在跑。
+    """
+    running = set()
+    for line in python_cmdlines():
+        m = _SCRIPT_RE.search(line)
+        if m:
+            running.add(m.group(1))
+
     active: list[dict] = []
+    finished: list[dict] = []
     for child in sorted(LOG_DIR.glob("child-*.log")):
         try:
             age = time.time() - child.stat().st_mtime
         except OSError:
             continue
-        if age < 300:   # 5 分钟内更新过 = 正在跑
-            active.append({
-                "script": child.stem.replace("child-", ""),
-                "秒前更新": int(age),
-                "尾部": _tail(child, 6),
-            })
+        if age >= 300:
+            continue
+        stem = child.stem.replace("child-", "")
+        item = {"script": stem, "秒前更新": int(age), "尾部": _tail(child, 6)}
+        (active if stem in running else finished).append(item)
+
     pipeline_tail = _tail(LOG_DIR / "pipeline.log", 10)
     return {
         "进行中": active,
+        "最近结束": finished,
         "流水线日志": pipeline_tail,
     }
 
@@ -157,17 +201,7 @@ def collect_health() -> dict:
             ollama_ok = r.status == 200
     except Exception:
         ollama_ok = False
-    daemon_alive = False
-    try:
-        out = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command",
-             "(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" "
-             "| Where-Object { $_.CommandLine -match 'pipeline_daemon' }).Count"],
-            capture_output=True, text=True, timeout=25,
-        ).stdout.strip()
-        daemon_alive = out.isdigit() and int(out) > 0
-    except Exception:
-        pass
+    daemon_alive = any("pipeline_daemon" in ln for ln in python_cmdlines())
     return {"磁盘剩余GB": free_gb, "ollama可达": ollama_ok, "守护在跑": daemon_alive}
 
 

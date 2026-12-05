@@ -1,0 +1,424 @@
+#!/usr/bin/env python
+"""本机控制台：把 admin-panel/index.html 挂到 127.0.0.1:18888，数据取自本机。
+
+为什么要有它
+------------
+原来的面板托管在云端（douyin-kb-admin.app.workbuddy.host），
+好处是人在外面能用手机看；代价是「云端一挂，本机就瞎」——
+2026-12-05 实测云端返回 502，而进度上报进程压根没启动过，
+于是「现在在跑哪一步、还剩多少」两个问题都答不出来。
+
+这个服务只做一件事：把同一张网页，换成**本机数据源**。
+- 不读云、不写云，断网可用
+- 只听 127.0.0.1，不对外暴露
+- 只读为主；start/stop/sync 三个动作走既有脚本，不新造逻辑
+
+路由
+----
+  GET  /                 面板页面（admin-panel/index.html）
+  GET  /api/progress     实时进度快照（复用 publish_progress.build_snapshot）
+  GET  /api/events       同步记录（ledger.promotions 按天汇总）
+  GET  /api/alerts       告警（从 logs 里捞 ERROR / Traceback / 守护退出）
+  GET  /api/review       待复核队列（复用 upload_review_queue.fetch_suspects）
+  POST /api/review/decide  {uid, decision}  本机落库（复用 apply_review_decisions）
+  GET  /api/log?name=&lines=   日志尾部
+  POST /api/action       {action: start|stop|sync}
+
+用法
+----
+  python scripts/console_server.py              # 前台，Ctrl+C 停
+  pythonw scripts/console_server.py             # 后台无窗口
+  console.cmd                                   # 后台 + 自动开浏览器
+
+端口被占用时的处理见 main()：直接复用已有实例，不重复起。
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+PANEL = ROOT / "admin-panel" / "index.html"
+LOG_DIR = ROOT / "logs"
+DB = ROOT / "config" / "state" / "catalog.sqlite3"
+LEDGER = ROOT / "config" / "state" / "ledger.sqlite3"
+ACTION_LOCK = ROOT / "config" / "state" / "console-actions.json"
+
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("KB_CONSOLE_PORT", "18888"))
+
+# pythonw 下 stdout/stderr 是 None，被 import 的模块若调用 sys.stdout.reconfigure
+# 会直接抛 AttributeError。先塞一个哑流兜住——注意它必须带 reconfigure，
+# 否则 publish_progress 那行 sys.stdout.reconfigure(...) 会照样炸。
+class _NullStream(io.StringIO):
+    def reconfigure(self, *args, **kwargs):    # noqa: D401 - 只需存在且不报错
+        return None
+
+
+if sys.stdout is None:
+    sys.stdout = _NullStream()
+if sys.stderr is None:
+    sys.stderr = _NullStream()
+
+sys.path.insert(0, str(SCRIPTS))
+
+_log_lock = threading.Lock()
+
+
+def log(msg: str) -> None:
+    line = f"[{datetime.now():%m-%d %H:%M:%S}] {msg}"
+    with _log_lock:
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            with open(LOG_DIR / "console.log", "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------- 数据
+_snap_cache: dict = {"at": 0.0, "data": None}
+_snap_lock = threading.Lock()
+SNAP_TTL = 8.0     # 秒。快照里含一次 powershell 探测，别每次都跑
+
+
+def progress_snapshot() -> dict:
+    with _snap_lock:
+        if _snap_cache["data"] and time.time() - _snap_cache["at"] < SNAP_TTL:
+            return _snap_cache["data"]
+        import publish_progress as pp   # 延迟导入：它模块级会 reconfigure stdout
+        snap = pp.build_snapshot()
+        _snap_cache["data"] = snap
+        _snap_cache["at"] = time.time()
+        return snap
+
+
+def sync_events(limit: int = 15) -> list[dict]:
+    """ledger.promotions 按天汇总。本机没有云端 events 表，这是等价物。"""
+    if not LEDGER.exists():
+        return []
+    today = datetime.now().strftime("%Y-%m-%d")
+    try:
+        conn = sqlite3.connect(f"file:{LEDGER.as_posix()}?mode=ro", uri=True, timeout=20)
+        try:
+            rows = conn.execute(
+                "select substr(promoted_at,1,10) d, count(*) n from promotions "
+                "group by 1 order by 1 desc limit ?", (limit,)
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        log(f"读 ledger 失败：{exc}")
+        return []
+    out = []
+    for day, n in rows:
+        head = "今天" if day == today else day[5:]
+        out.append({
+            "kind": "sync",
+            "status": "ok",
+            "created_at": f"{day}T00:00:00+08:00",
+            "message": f"{head} 同步：新增接入 {n} 条",
+            "promoted_count": n,
+            "skipped_count": 0,
+            "meta": {},
+            "tech": "",
+        })
+    return out
+
+
+_ALERT_PAT = re.compile(r"ERROR|Traceback|告警|守护进程退出|磁盘|登录失效|额度")
+
+
+def alerts(limit: int = 10) -> list[dict]:
+    """从日志里捞异常行。只认硬信号，避免把「转录失败 417 条」这种常态噪声刷上来。"""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for name in ("pipeline.log", "supervisor_console.log", "watchdog_console.log"):
+        path = LOG_DIR / name
+        if not path.exists():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        lines = [ln.strip() for ln in text.splitlines() if _ALERT_PAT.search(ln)]
+        stamp = datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat(timespec="seconds")
+        for ln in reversed(lines[-40:]):
+            key = re.sub(r"^\W*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\]?\s*", "", ln)[:120]
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "kind": "alert",
+                "status": "fail" if re.search(r"ERROR|Traceback", ln) else "warn",
+                "created_at": stamp,
+                "message": ln[:300],
+                "tech": name,
+            })
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def review_rows(limit: int = 60) -> list[dict]:
+    import upload_review_queue as urq
+    rows = urq.fetch_suspects()
+    out = []
+    for r in rows[:limit]:
+        r = dict(r)
+        r["decision"] = "pending"
+        r["created_at"] = ""
+        out.append(r)
+    return out
+
+
+def decide(uid: str, decision: str) -> bool:
+    if decision not in ("keep", "drop"):
+        raise ValueError("decision 必须是 keep 或 drop")
+    import apply_review_decisions as ard
+    return ard.apply_local(uid, decision)
+
+
+def tail_log(name: str, lines: int = 200) -> str:
+    safe = Path(name).name           # 只允许 logs 下的文件名，禁止 ../ 穿越
+    path = LOG_DIR / safe
+    if not path.exists():
+        return ""
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    return "\n".join(text.splitlines()[-lines:])
+
+
+# --------------------------------------------------------------------------- 动作
+_DETACH = 0
+if os.name == "nt":
+    _DETACH = (subprocess.DETACHED_PROCESS
+               | subprocess.CREATE_NO_WINDOW
+               | subprocess.CREATE_NEW_PROCESS_GROUP)
+
+
+def _pythonw() -> str:
+    exe = Path(sys.executable)
+    cand = exe.with_name("pythonw.exe")
+    return str(cand if cand.exists() else exe)
+
+
+def _last_action(name: str) -> float:
+    try:
+        data = json.loads(ACTION_LOCK.read_text(encoding="utf-8"))
+        return float(data.get(name, 0))
+    except (OSError, ValueError, TypeError):
+        return 0.0
+
+
+def _mark_action(name: str) -> None:
+    try:
+        data = json.loads(ACTION_LOCK.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    data[name] = time.time()
+    try:
+        ACTION_LOCK.parent.mkdir(parents=True, exist_ok=True)
+        ACTION_LOCK.write_text(json.dumps(data), encoding="utf-8")
+    except OSError as exc:
+        log(f"写动作时间戳失败：{exc}")
+
+
+MIN_GAP = {"start": 15, "stop": 15, "sync": 300}
+
+
+def run_action(action: str) -> dict:
+    gap = time.time() - _last_action(action)
+    need = MIN_GAP.get(action, 15)
+    if gap < need:
+        return {"ok": False, "message": f"{action} 刚执行过，{int(need - gap)} 秒后再试"}
+
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    out = open(LOG_DIR / "console-spawn.log", "a", encoding="utf-8")
+
+    if action == "start":
+        p = subprocess.Popen(
+            [_pythonw(), str(SCRIPTS / "start_daemon.py"), "--with-progress"],
+            cwd=str(ROOT), stdout=out, stderr=out,
+            stdin=subprocess.DEVNULL, creationflags=_DETACH, close_fds=True,
+        )
+        _mark_action(action)
+        log(f"action start → pid={p.pid}")
+        return {"ok": True, "message": f"已拉起守护（pid={p.pid}），10 秒后刷新看状态"}
+
+    if action == "stop":
+        ps = ("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "
+              + "'pipeline_supervisor|pipeline_daemon|publish_progress' }"
+              + " | ForEach-Object { $_.ProcessId }")
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                               capture_output=True, text=True, timeout=40)
+            pids = [x for x in r.stdout.split() if x.isdigit()]
+        except subprocess.SubprocessError as exc:
+            out.close()
+            return {"ok": False, "message": f"查进程失败：{exc}"}
+        killed = 0
+        for pid in pids:
+            k = subprocess.run(["taskkill", "/PID", pid, "/T", "/F"],
+                               capture_output=True, text=True, timeout=30)
+            if k.returncode == 0:
+                killed += 1
+        out.close()
+        _mark_action(action)
+        log(f"action stop → killed={killed} pids={pids}")
+        return {"ok": True, "message": f"已停止 {killed} 个进程"}
+
+    if action == "sync":
+        env = os.environ.copy()
+        env["DOUYIN_SKIP_PLAY_URL_REFRESH"] = "1"
+        env["DOUYIN_PAGE_DELAY"] = "2.0"
+        p = subprocess.Popen(
+            ["cmd", "/c", str(ROOT / "knowledge.cmd"), "sync", "--max-items", "300"],
+            cwd=str(ROOT), stdout=out, stderr=out, stdin=subprocess.DEVNULL,
+            env=env, creationflags=_DETACH, close_fds=True,
+        )
+        _mark_action(action)
+        log(f"action sync → pid={p.pid}")
+        return {"ok": True, "message": "已开始拉取收藏，进度看「实时进度」页（首次要扫码）"}
+
+    out.close()
+    return {"ok": False, "message": f"未知动作 {action}"}
+
+
+# --------------------------------------------------------------------------- HTTP
+class Handler(BaseHTTPRequestHandler):
+    server_version = "KBConsole/1.0"
+
+    def log_message(self, fmt, *args):     # 默认会往 stderr 刷，pythonw 下是空的
+        log("http " + (fmt % args))
+
+    def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code: int = 200):
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    def _guard(self) -> bool:
+        """只认本机来源：防 DNS rebinding 和跨站 POST。"""
+        host = (self.headers.get("Host") or "").split(":")[0]
+        if host not in ("127.0.0.1", "localhost"):
+            self._json({"error": "forbidden host"}, 403)
+            return False
+        origin = self.headers.get("Origin")
+        if origin:
+            ok = re.match(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$", origin)
+            if not ok:
+                self._json({"error": "forbidden origin"}, 403)
+                return False
+        return True
+
+    def do_GET(self):
+        if not self._guard():
+            return
+        path = self.path.split("?")[0]
+        try:
+            if path in ("/", "/index.html"):
+                html = PANEL.read_text(encoding="utf-8")
+                self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+                return
+            if path == "/api/progress":
+                self._json(progress_snapshot())
+                return
+            if path == "/api/events":
+                self._json({"rows": sync_events()})
+                return
+            if path == "/api/alerts":
+                self._json({"rows": alerts()})
+                return
+            if path == "/api/review":
+                self._json({"rows": review_rows()})
+                return
+            if path == "/api/log":
+                from urllib.parse import parse_qs
+                q = parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+                name = (q.get("name") or ["pipeline.log"])[0]
+                try:
+                    n = int((q.get("lines") or ["200"])[0])
+                except ValueError:
+                    n = 200
+                text = tail_log(name, max(1, min(n, 2000)))
+                self._send(200, text.encode("utf-8"), "text/plain; charset=utf-8")
+                return
+            self._json({"error": "not found"}, 404)
+        except Exception as exc:      # noqa: BLE001 - 面板不能因为一个接口崩掉整页
+            log("GET %s 失败：%s\n%s" % (path, exc, traceback.format_exc(limit=3)))
+            self._json({"error": str(exc)}, 500)
+
+    def do_POST(self):
+        if not self._guard():
+            return
+        path = self.path.split("?")[0]
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, json.JSONDecodeError):
+            self._json({"ok": False, "message": "请求体不是合法 JSON"}, 400)
+            return
+        try:
+            if path == "/api/action":
+                self._json(run_action(str(body.get("action", ""))))
+                return
+            if path == "/api/review/decide":
+                ok = decide(str(body.get("uid", "")), str(body.get("decision", "")))
+                self._json({"ok": ok, "message": "已保存" if ok else "没有匹配的记录"})
+                return
+            self._json({"error": "not found"}, 404)
+        except Exception as exc:      # noqa: BLE001
+            log("POST %s 失败：%s\n%s" % (path, exc, traceback.format_exc(limit=3)))
+            self._json({"ok": False, "message": str(exc)}, 500)
+
+
+def _port_busy() -> bool:
+    import socket
+    s = socket.socket()
+    try:
+        s.bind((HOST, PORT))
+        return False
+    except OSError:
+        return True
+    finally:
+        s.close()
+
+
+def main() -> int:
+    if _port_busy():
+        print(f"控制台已在运行： http://{HOST}:{PORT}/")
+        return 0
+    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    log(f"console started on http://{HOST}:{PORT}/")
+    print(f"控制台： http://{HOST}:{PORT}/    （Ctrl+C 停止）", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止")
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

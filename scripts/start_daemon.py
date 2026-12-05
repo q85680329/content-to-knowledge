@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import socket
 import subprocess
@@ -25,6 +26,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 LOG_DIR = ROOT / "logs"
+
+
+# pythonw 下 sys.stdout/stderr 是 None，reconfigure 直接抛 AttributeError，
+# 进程会在第一行就退出（表现为「点了启动没反应」）。用带 reconfigure 的哑流兜住。
+class _NullStream(io.StringIO):
+    def reconfigure(self, *args, **kwargs):
+        return None
+
+
+if sys.stdout is None:
+    sys.stdout = _NullStream()
+if sys.stderr is None:
+    sys.stderr = _NullStream()
 sys.stdout.reconfigure(encoding="utf-8")
 
 DAEMON_PORT = 18735

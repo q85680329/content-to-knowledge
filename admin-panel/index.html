@@ -147,6 +147,9 @@
   .rv-more { margin-top: 6px; padding: 7px 12px; font-size: 12px; color: var(--fg);
     background: rgba(255,255,255,0.08); border: 1px solid var(--border);
     border-radius: 8px; cursor: pointer; min-height: 32px; }
+  /* 本机模式才出现的操作条 */
+  .local-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .local-bar .rv-btn { flex: 1 1 110px; }
 </style>
 </head>
 <body>
@@ -154,6 +157,11 @@
   <header>
     <h1>抖音知识库管家</h1>
     <span class="refresh-info" id="refreshInfo">加载中…</span>
+    <div id="localBar" class="local-bar" style="display:none">
+      <button class="rv-btn" onclick="act('start')">▶ 启动流水线</button>
+      <button class="rv-btn" onclick="act('stop')">■ 停止</button>
+      <button class="rv-btn" onclick="act('sync')">⟳ 拉取收藏</button>
+    </div>
   </header>
 
   <div class="tabs">
@@ -205,7 +213,21 @@
     oauthRelayBaseUrl: "https://www.workbuddy.cn/v2/as/genie-baas/oauth",
     publishableKey: "wbpk_XwqGmW7zA25MSYh9jmIuEK_zimQFJ7oE5vhMn7l2Pnu0M7hPoAHILVs",
   };
-  const cloud = WorkBuddyCloud.createWorkBuddyCloud(PUBLIC_CONFIG);
+
+  // ---- 双模式 ----------------------------------------------------------------
+  // 云端模式：托管在 douyin-kb-admin…，适合手机在外面看
+  // 本机模式：由 scripts/console_server.py 提供 /api/*，只听 127.0.0.1，
+  //           断网可用、不需要云服务。同一张页面，两套数据源。
+  const LOCAL = ["127.0.0.1", "localhost"].includes(location.hostname);
+  const cloud = LOCAL || !window.WorkBuddyCloud
+    ? null
+    : WorkBuddyCloud.createWorkBuddyCloud(PUBLIC_CONFIG);
+
+  async function api(path, opts) {
+    const r = await fetch(path, opts);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return r.json();
+  }
 
   const ICONS = {
     ok: '<svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.7-9.3a1 1 0 00-1.4-1.4L9 10.6 7.7 9.3a1 1 0 00-1.4 1.4l2 2a1 1 0 001.4 0l4-4z" clip-rule="evenodd"/></svg>',
@@ -278,13 +300,18 @@
     const alertList = document.getElementById("alertList");
     let rows;
     try {
-      const { data, error } = await cloud.database
-        .from("events")
-        .select("*")
-        .order("created_at", { ascending: false })
-        .limit(80);
-      if (error) throw error;
-      rows = data || [];
+      if (LOCAL) {
+        const [ev, al] = await Promise.all([api("/api/events"), api("/api/alerts")]);
+        rows = (ev.rows || []).concat(al.rows || []);
+      } else {
+        const { data, error } = await cloud.database
+          .from("events")
+          .select("*")
+          .order("created_at", { ascending: false })
+          .limit(80);
+        if (error) throw error;
+        rows = data || [];
+      }
     } catch (e) {
       renderError(hero, "加载失败，网络或服务暂时不可用，稍后自动重试。");
       renderError(syncList, "");
@@ -379,6 +406,11 @@
         <details class="tech"><summary>查看输出</summary><pre>${esc((a["尾部"] || []).join("\n"))}</pre></details>`).join("");
     } else {
       html += `<div class="state">当前没有正在执行的子任务</div>`;
+      const fin = ((snap.latest && snap.latest["最近结束"]) || []);
+      if (fin.length) {
+        html += fin.map(a =>
+          `<div class="event-time">最近结束：${esc(a.script)}（${esc(a["秒前更新"])} 秒前）</div>`).join("");
+      }
     }
     if (logLines.length) {
       html += `<details class="tech" open><summary>流水线日志（最后 ${logLines.length} 行）</summary><pre>${esc(logLines.join("\n"))}</pre></details>`;
@@ -388,21 +420,25 @@
 
   async function loadProgress() {
     try {
-      const { data, error } = await cloud.database
-        .from("events")
-        .select("*")
-        .eq("kind", "progress")
-        .order("created_at", { ascending: false })
-        .limit(1);
-      if (error) throw error;
-      const row = (data || [])[0];
-      if (!row) {
-        document.getElementById("pgHero").innerHTML =
-          `<div class="state">还没有进度快照。<br>本机跑 scripts/publish_progress.py --loop 60 即可。</div>`;
-        return;
-      }
       let snap = {};
-      try { snap = JSON.parse(row.meta || "{}"); } catch (e) { snap = {}; }
+      if (LOCAL) {
+        snap = await api("/api/progress");
+      } else {
+        const { data, error } = await cloud.database
+          .from("events")
+          .select("*")
+          .eq("kind", "progress")
+          .order("created_at", { ascending: false })
+          .limit(1);
+        if (error) throw error;
+        const row = (data || [])[0];
+        if (!row) {
+          document.getElementById("pgHero").innerHTML =
+            `<div class="state">还没有进度快照。<br>本机跑 scripts/publish_progress.py --loop 60 即可。</div>`;
+          return;
+        }
+        try { snap = JSON.parse(row.meta || "{}"); } catch (e) { snap = {}; }
+      }
       renderProgress(snap);
     } catch (e) {
       document.getElementById("pgHero").innerHTML =
@@ -479,13 +515,22 @@
     btn.disabled = true;
     btn.textContent = "提交中…";
     try {
-      const { data, error } = await cloud.database
-        .from("review_queue")
-        .update({ decision, decided_at: new Date().toISOString() })
-        .eq("uid", uid)
-        .select();
-      if (error) throw error;
-      if (!Array.isArray(data) || data.length === 0) throw new Error("没有更新成功，请刷新后重试");
+      if (LOCAL) {
+        const j = await api("/api/review/decide", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ uid, decision }),
+        });
+        if (!j.ok) throw new Error(j.message || "保存失败");
+      } else {
+        const { data, error } = await cloud.database
+          .from("review_queue")
+          .update({ decision, decided_at: new Date().toISOString() })
+          .eq("uid", uid)
+          .select();
+        if (error) throw error;
+        if (!Array.isArray(data) || data.length === 0) throw new Error("没有更新成功，请刷新后重试");
+      }
       loadReview();
     } catch (e) {
       btn.disabled = false;
@@ -499,13 +544,17 @@
     const doneBox = document.getElementById("reviewDone");
     let rows;
     try {
-      const { data, error } = await cloud.database
-        .from("review_queue")
-        .select("*")
-        .order("created_at", { ascending: false })
-        .limit(120);
-      if (error) throw error;
-      rows = data || [];
+      if (LOCAL) {
+        rows = (await api("/api/review")).rows || [];
+      } else {
+        const { data, error } = await cloud.database
+          .from("review_queue")
+          .select("*")
+          .order("created_at", { ascending: false })
+          .limit(120);
+        if (error) throw error;
+        rows = data || [];
+      }
     } catch (e) {
       renderError(list, "复核列表加载失败，稍后自动重试。");
       return;
@@ -520,6 +569,36 @@
     doneBox.innerHTML = done.length
       ? done.slice(0, 10).map(reviewCard).join("")
       : `<div class="rv-empty">还没有处理记录</div>`;
+  }
+
+  async function act(name) {
+    if (name === "stop" && !confirm("确认停止流水线？正在跑的转录会中断。")) return;
+    if (name === "sync" && !confirm("确认开始拉取抖音收藏？需要已扫码登录。")) return;
+    const labels = {
+      start: "启动流水线", stop: "停止", sync: "拉取收藏",
+    };
+    document.getElementById("refreshInfo").textContent = `正在${labels[name] || name}…`;
+    try {
+      const j = await api("/api/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: name }),
+      });
+      alert(j.message || (j.ok ? "已执行" : "失败"));
+      if (j.ok) setTimeout(() => { loadProgress(); load(); }, 4000);
+    } catch (e) {
+      alert("执行失败：" + (e && e.message ? e.message : "网络异常"));
+    }
+  }
+
+  // 本机模式：显示操作条，并把页脚的数据来源说清楚
+  if (LOCAL) {
+    document.getElementById("localBar").style.display = "flex";
+    document.querySelector("footer").textContent =
+      `本机控制台 · 数据取自 127.0.0.1:${location.port}，不上云 · 每 60 秒自动刷新`;
+  } else if (!cloud) {
+    document.getElementById("hero").innerHTML =
+      `<div class="state error">云端 SDK 未加载（可能断网）。本机查看请运行 console.cmd。</div>`;
   }
 
   load();
