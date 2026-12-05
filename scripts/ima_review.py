@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import ima_openapi as ima  # noqa: E402
+from build_kb import SLOT_REVIEW  # noqa: E402  唯一来源，避免两处硬编码不同步
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -39,14 +40,24 @@ def digest(path: Path) -> str:
 
 
 def local_volumes() -> dict[str, dict]:
-    """本地卷：文件 → {title, size, hash}。"""
+    """本地卷：文件 → {title, size, hash, review_only}。
+
+    `review_only` = 待复核卷。**待复核卷不进 ima**（build_kb 投递时跳过
+    SLOT_REVIEW）：这些条目是质检判定为不可信的内容（疑似幻觉、数字漂移、
+    摘要不忠实），ima 的语义检索是全库范围的，混进去会污染正常答案。
+    复核在本机控制台做，不需要在 ima 里看。
+    """
     plan_path = OUT_DIR / "plan.json"
     titles: dict[str, str] = {}
+    review_files: set[str] = set()
     if plan_path.exists():
         plan = json.loads(plan_path.read_text(encoding="utf-8"))
         for f in plan.get("folders") or []:
+            slot = f.get("slot")
             for v in f.get("volumes") or []:
                 titles[v["file"]] = v.get("title") or v["file"]
+                if slot == SLOT_REVIEW:
+                    review_files.add(v["file"])
     out: dict[str, dict] = {}
     for p in sorted(OUT_DIR.glob("*.md")):
         out[p.name] = {
@@ -54,6 +65,7 @@ def local_volumes() -> dict[str, dict]:
             "size": p.stat().st_size,
             "hash": digest(p),
             "path": str(p),
+            "review_only": p.name in review_files,
         }
     return out
 
@@ -191,9 +203,13 @@ def main() -> int:
     pending = []
     unchanged = []
     archived = []
+    review_only = []
     for fname, meta in sorted(local.items()):
         title = meta["title"]
         record = state.get(title) or {}
+        if meta.get("review_only"):
+            review_only.append(title)
+            continue
         if record.get("hash") == meta["hash"] and title in remote_titles:
             unchanged.append(title)
         elif title in remote_titles:
@@ -204,6 +220,12 @@ def main() -> int:
     add(f"- 本地待投卷：**{len(pending)}** 个")
     add(f"- 内容已变（需归档旧版后重投）：**{len(archived)}** 个")
     add(f"- 内容未变（跳过）：**{len(unchanged)}** 个")
+    add(f"- ⛔ 待复核卷（**不进 ima**）：**{len(review_only)}** 个")
+    add("")
+    add("> **待复核卷为什么不投**：这些条目是质检判定为不可信的内容"
+        "（疑似幻觉、数字漂移、摘要不忠实）。ima 的语义检索是全库范围的，"
+        "混进去会污染正常答案。复核在本机控制台做（`/api/review`），"
+        "不需要在 ima 里看——本地 md 照常生成，照样能读。")
     add("")
     if archived:
         add("需重投的卷（旧版会改名成「[归档] 原名」并移进该分类的「· 归档」子夹）：")
@@ -219,27 +241,31 @@ def main() -> int:
         add("")
 
     # ---------------- 3. 图片 ----------------
-    add("## 三、图文原图投递差异")
+    add("## 三、图文卡片投递差异")
     add("")
-    img_state = {}
-    if IMG_STATE.exists():
-        img_state = json.loads(IMG_STATE.read_text(encoding="utf-8"))
-    uploaded = img_state.get("uploaded", {})
-    failed = img_state.get("failed", {})
-    add(f"- 已投递：**{len(uploaded)}** 张")
-    add(f"- 待投递：**{max(0, 428 - len(uploaded))}** 张（共 428 张）")
-    if failed:
-        add(f"- 失败：**{len(failed)}** 张")
-        for k, v in list(failed.items())[:10]:
-            add(f"  - {k} → {v[:80]}")
+    card_state = {}
+    card_path = ROOT / "config" / "state" / "ima_cards.json"
+    if card_path.exists():
+        card_state = json.loads(card_path.read_text(encoding="utf-8"))
+    cards_done = len(card_state.get("cards") or {})
+    add(f"- 图文卡片 md：**162** 张（图文收藏逐图 OCR + 内嵌原图）")
+    add(f"- 已投递：**{cards_done}** 张")
+    add(f"- 待投递：**{max(0, 162 - cards_done)}** 张")
     add("")
-    add("完整清单见 `config/state/ima_images_manifest.md`。")
+    add("**⛔ 不再投递裸图。** 原图一律以 md 形式交付——"
+        "图文收藏走「图文卡片 md」，正文卷里也内嵌原图与封面。")
+    add("")
+    add("> ⚠️ ima 里现有的「图片素材」独立夹是 **428 张无上下文的裸图**，"
+        "与「可读、可搜、有上下文」的目标冲突，且 ima 无删除接口——"
+        "**需要你在 ima 客户端手工删掉该夹**（9 个分类夹下各一个），"
+        "删完再执行 `python scripts/ima_review.py --reset-ledger` 清台账。")
     add("")
 
     # ---------------- 4. 建议动作 ----------------
     add("## 四、建议动作")
     add("")
-    add("确认无误后按顺序执行（都带闸门，不加 `--apply` 只出清单、不联网）：")
+    add("**投递闸门**：`--apply`（意图）+ `--confirm-upload`（本地已人工检查）"
+        "**两个开关同时给**才真投递。只给 `--apply` 会被拦下。")
     add("")
     add("```bash")
     add("cd /d/douyin-knowledge")
@@ -247,15 +273,18 @@ def main() -> int:
     add("python scripts/build_image_cards.py            # 重建图文卡片 md（不投递）")
     add("python scripts/ima_review.py                   # 出差异报告")
     add("# —— 人工检查通过后 ——")
-    add("python scripts/build_kb.py --apply              # 归档旧卷 + 投递新卷")
-    add("python scripts/build_image_cards.py --apply     # 投递图文卡片 md（图片内嵌在 md 里）")
+    add("python scripts/build_kb.py --apply --confirm-upload"
+        "      # 归档旧卷 + 投递新卷")
+    add("python scripts/build_image_cards.py --apply --confirm-upload"
+        " # 投递图文卡片 md")
     add("```")
     add("")
-    add("**不再投递裸图**：原图一律以 md 形式交付——图文收藏走「图文卡片 md」"
-        "（逐图 OCR + 内嵌原图），正文卷里也内嵌原图与封面。ima 里的"
-        "「图片素材」独立夹是 272 张无上下文的裸图，与「可读、可搜、有上下文」"
-        "的目标冲突，且 ima 无删除接口——**需要你在 ima 客户端手工删掉该夹**，"
-        "删完再执行 `python scripts/ima_review.py --reset-ledger` 清台账。")
+    add("**投递前你需要在 ima 客户端手工做的两件事**：")
+    add("")
+    add("1. 删掉 9 个分类夹下的「图片素材」子夹（428 张裸图）→ "
+        "然后 `python scripts/ima_review.py --reset-ledger`")
+    add("2. 删掉 20:45 那一版的旧卷（卷名是 `NN-分类名-N` 那种，"
+        "新卷名是 `分类名 · n/m`，标题对不上不会自动归档）")
     add("")
 
     out = Path(args.out)
@@ -263,7 +292,7 @@ def main() -> int:
     out.write_text("\n".join(lines), encoding="utf-8")
     print(f"报告：{out}")
     print(f"待投卷 {len(pending)}，需重投 {len(archived)}，未变 {len(unchanged)}，"
-          f"图片已投 {len(uploaded)}/428")
+          f"待复核不进 ima {len(review_only)}，图文卡片已投 {cards_done}/162")
     return 0
 
 
