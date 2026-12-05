@@ -35,10 +35,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "douyin-favorites-to-knowledge" / "src"))
 
 from core.llm_json import parse_llm_json  # noqa: E402
+from core.game_filter import (  # noqa: E402
+    game_content_reason,
+    in_game_scope,
+)
+from core.textutil import extract_tags  # noqa: E402
 from douyin_favorites_knowledge.shopping_filter import classify_reason  # noqa: E402
+from plan_structure import classify_item as plan_classify_item  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -213,6 +220,29 @@ def pick(conn: sqlite3.Connection, recheck: bool, limit: int, retry_errors: bool
     return conn.execute(sql).fetchall()
 
 
+def game_rule_reason(row) -> str:
+    """规则层：游戏实况/攻略不进知识库。
+
+    放在规则初筛而不是 LLM 终审，因为它是**结构化判定**——命中具体作品名
+    或玩法词（微调/配枪/阵容/心法/攻略/实况…）且没有硬件锚点，讲的就一定
+    是「怎么玩这个游戏」，不是可复用知识。零成本、结果稳定、不会随模型抖动。
+
+    只在「游戏」是首选领域时才生效：分类器把 domains[0] 判成 ai / hardware
+    的条目主体讲的是别的领域，不该被这条规则误伤。
+    """
+    title = row["title"] or ""
+    tags = extract_tags(title)
+    cls = plan_classify_item(title, tags=tags)
+    if (row["media_kind"] or "") == "image":
+        body = row["ocr"] or ""
+    else:
+        body = row["summary"] or ""
+    body = body[:800]
+    if not in_game_scope(cls["domains"], title, tags, body):
+        return ""
+    return game_content_reason(title, tags, body)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="知识价值审查过滤")
     parser.add_argument("--limit", type=int, default=0, help="本次最多审多少条（0=全部）")
@@ -257,9 +287,14 @@ def main() -> int:
             print(f"  ↻ [{index}/{len(rows)}] {(row['title'] or '')[:30]} → 人工复活，重置回待转录")
             continue
         # 第 1 层：规则初筛（购物硬信号，零成本）
-        # 图文复审例外：规则只看标题，而图文的价值可能全在画面里。
+        # 图文复审例外：购物规则只看标题，而图文的价值可能全在画面里。
         # 直接进 LLM（带画面文字）判定，否则规则会重复犯同样的误杀。
+        # 注意：例外只针对购物规则——游戏规则是结构化判定（作品名/玩法词），
+        # 对图文同样成立，不该被这个例外一起跳过。
         rule_reason = "" if args.recheck_images else classify_reason(row["title"] or "", "", [])
+        if not rule_reason:
+            # 规则层第 1b 层：游戏实况/攻略排除（结构化判定，见 game_rule_reason）
+            rule_reason = game_rule_reason(row)
         if rule_reason:
             status, score, reason = "drop", 0, f"规则:{rule_reason}"
             rule_drop += 1

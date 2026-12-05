@@ -82,6 +82,8 @@ STATE_FILE = OUT_DIR / "upload-state.json"
 
 sys.path.insert(0, str(ROOT))
 from core import store  # noqa: E402
+from core.textutil import ocr_lead  # noqa: E402
+from core.upload_gate import require_confirm  # noqa: E402
 
 # ---------------------------------------------------------------- 切卷参数
 MAX_ENTRIES = 600          # 单卷条数上限：ima 的检索在大文件上会变钝，600 条是实测可用的量级
@@ -111,6 +113,7 @@ GROUP_SLOT = {
 SLOT_BUY_TOOL = 17
 SLOT_OTHER = 20            # 装「条数不够单独建夹」的小领域，也留给以后的新平台溢出
 SLOT_REVIEW = 29           # 待复核隔离卷：幻觉/摘要抽检不合格的条目，不混入主卷
+SLOT_OVERVIEW = 10         # 综述与清单：自生长产出的主题综述卷（Q109）
 
 # 二级分类名（ima 里是「抖音」平台夹下的子夹）。带序号由 Folder.folder_name 拼。
 # 注意：这些夹建出来删不掉，只能改名重用，所以拼写一次定死。
@@ -139,6 +142,10 @@ GROUP_DESC = {
 }
 DESC_BUY_TOOL = "测评、开箱、平替、推荐、避坑、价格与链接"
 DESC_OTHER = "领域归属偏小众、样本还不足以单独建夹的内容"
+TITLE_OVERVIEW = "综述与简报"
+DESC_OVERVIEW = ("按主题（簇）自动生成的综述卷。主题由自生长流程维护："
+                 "新增收藏自动归属到主题，主题一变，综述跟着重写。"
+                 "每个卷 = 一个主题的综述正文 + 最近新增 + 全量索引。")
 
 
 def human_bytes(n: int) -> str:
@@ -206,6 +213,10 @@ def load_rows() -> list[dict]:
     items = conn.execute(
         "select uid, native_id, title, author, bucket, note_path, first_seen, "
         "source_url, seq, media_kind from items"
+        # 价值过滤判定为 drop 的条目不进卷。漏这一句的后果不是「少几条」，
+        # 而是 load_content 拿不到正文、条目仍以空壳身份被 plan 进卷——
+        # 2026-12-05 实测导出卷里混进 700 条已 drop 条目（含大量游戏攻略）。
+        " where keep_status is null or keep_status != 'drop'"
     ).fetchall()
     conn.close()
 
@@ -320,6 +331,25 @@ def load_content() -> dict[str, dict]:
                     slot[key] = json.loads(raw) or []
                 except (json.JSONDecodeError, TypeError):
                     slot[key] = []
+
+    # 图文条目的「口播」不可信：抖音图文带音轨但基本是背景音乐，ASR 出来
+    # 是歌词（「我要去看的最远的地方和你收租到了梦想像从来没有事…」），
+    # 拿它当正文与摘要，卷里就会出现一段莫名其妙的「口播原文」，
+    # 摘要也变成「转录内容语义混乱，无法提取具体要点或工具」。
+    # 图文的知识在画面里，所以：清掉口播与转录衍生的字段，导读改用 OCR。
+    for native_id, slot in out.items():
+        if slot.get("media_kind") != "image":
+            continue
+        slot["text"] = ""
+        slot["chars"] = 0
+        slot["summary"] = ocr_lead(slot.get("ocr") or "")
+        slot["points"] = ""
+        slot["value"] = ""
+        slot["questions"] = []
+        slot["concepts"] = []
+        slot["tools"] = []
+        slot["evidence"] = ""
+
     conn.close()
     return out
 
@@ -372,10 +402,48 @@ def related_map(entries: list[tuple[dict, dict]], top: int = 3) -> dict[int, lis
 # ---------------------------------------------------------------- 渲染
 
 
+def md_slug(text: str) -> str:
+    """标题 → markdown 锚点。
+
+    目录要能点（Q91）：ima 渲染的是标准 markdown，锚点按 GitHub 规则
+    取标题的小写、去标点、空格转连字符。中文保留（多数渲染器按字保留）。
+    """
+    s = (text or "").strip().lower()
+    s = re.sub(r"[^\w\u4e00-\u9fff\s-]", "", s)
+    s = re.sub(r"\s+", "-", s)
+    return s.strip("-")
+
+
+def split_paragraphs(text: str, limit: int = 300) -> str:
+    """长口播分段。
+
+    ASR 没带时间戳（transcripts 表只有正文），所以只能在句子边界硬断，
+    保证打开不是一整堵墙。断句点优先用句末标点，其次换行。
+    """
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    out: list[str] = []
+    buf = ""
+    for sentence in re.split(r"(?<=[。！？!?；;\n])", text):
+        if not sentence:
+            continue
+        if len(buf) + len(sentence) > limit and buf.strip():
+            out.append(buf.strip())
+            buf = ""
+        buf += sentence
+    if buf.strip():
+        out.append(buf.strip())
+    return "\n\n".join(out)
+
+
 def render_entry(no: str, row: dict, extra: dict) -> str:
     """一条收藏的正文块。有总结先给总结，再给口播原文——顺序影响检索权重。
-    Q59：no = 领域号-稳定seq（如 12-0417），不再用排序位置。"""
-    lines = [f"### {no}｜{row['title'].strip() or '（无标题）'}", ""]
+    Q59：no = 领域号-稳定seq（如 12-0417），不再用排序位置。
+    Q91~Q96：目录可点、字段排版不粘连、相关条目带标题、长口播分段、
+    卷头卷尾是读者视角而不是运维口径。"""
+    title = (row["title"].strip() or "（无标题）")
+    lines = [f"### {no}｜{title}", ""]
 
     images = extra.get("images") or []
     ocr = (extra.get("ocr") or "").strip()
@@ -389,12 +457,25 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
     elif ocr:
         meta.append(f"画面文字 {len(ocr)} 字")
     if not extra.get("chars") and not ocr:
-        meta.append("仅目录信息")
-    lines.append("- " + "　｜　".join(meta))
+        meta.append("仅标题与链接")
+    # Q93：分隔符用普通「 · 」，不用全角竖线——全角竖线在等宽字体里
+    # 像表格线，窄屏还会换行错位。
+    lines.append("- " + " · ".join(meta))
     if extra.get("source_url"):
         lines.append(f"- 原链接：{extra['source_url']}")
     if extra.get("suspect_reason"):
-        lines.append(f"- ⚠ 待复核：{extra['suspect_reason']}")
+        # Q92：正文里不写内部状态词（keep_status / transcripts / faith_status），
+        # 读者只需要知道「这条待复核」，具体原因在控制台与库里查。
+        lines.append("- ⚑ 待复核")
+
+    # 视频封面：只给「没有口播全文」的条目（Q95）。
+    # 有口播的条目正文已经说清一切，再插一张封面是纯冗余；
+    # 而没有口播的条目，封面是唯一的视觉线索。
+    # 全部 3000 多个封面都塞进卷会让导入下载几千张图（几十分钟），
+    # 按「无正文才配图」收敛到几百张。
+    cover = extra.get("cover_url") or ""
+    if cover and not extra.get("text"):
+        lines += ["", f"![{title[:24]} 封面]({cover})"]
 
     # 「可能问什么」放在最前：ima 按文本召回，用户提问的措辞先出现在正文里
     # 才能命中。这是 RAGFlow auto-question 的做法，顺序影响权重。
@@ -412,7 +493,13 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
                 if isinstance(c, dict) and c.get("term")
             )
             if rendered_c:
-                lines += ["", f"**概念**：{rendered_c}"]
+                # Q93：概念改成无序列表。原来用「；」拼，定义自带句号，
+                # 渲染出来是「…可控。；全局交互原则…」这种断句。
+                lines += ["", "**概念**："] + [
+                    f"- {c.get('term')}：{c.get('def')}"
+                    for c in extra["concepts"]
+                    if isinstance(c, dict) and c.get("term") and c.get("def")
+                ] or [f"- {rendered_c}"]
         if extra.get("value"):
             lines += ["", f"**适合谁**：{extra['value']}"]
         if extra.get("tools"):
@@ -422,25 +509,28 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
                 if isinstance(t, dict) and t.get("name")
             )
             if rendered:
-                lines.append(f"**提到的工具**：{rendered}")
+                # Q93：每个字段前统一留空行，否则「适合谁」会和下一行粘连
+                lines += ["", f"**提到的工具**：{rendered}"]
 
     tags = row.get("tags") or []
     if tags:
-        # 前面必须留空行：紧贴「- 原链接」会被 markdown 当成列表项的懒延续
         lines += ["", f"**标签**：{'、'.join(tags)}"]
     if extra.get("evidence"):
         lines += ["", f"*依据：{extra['evidence']}，以上摘要为模型归纳，核对请看口播原文。*"]
-    if extra.get("related"):
-        # 相关条目（Reor 自动关联思路）：命中一条后能顺藤摸到同主题的其余条目。
-        # Q59：引用的是稳定编号（领域号-seq），插入新条目后仍指向原条目。
-        lines += ["", f"**相关条目**：{'、'.join(f'#{n}' for n in extra['related'])}"]
+        if extra.get("related"):
+            # Q94：相关条目带标题，读者不看正文也知道那是什么。
+            # 纯编号（#0527）等于让读者猜。
+            lines += ["", "**相关条目**："]
+            for rel in extra["related"]:
+                lines.append(f"- [{rel['title']}](#{rel['slug']})　{rel['no']}")
 
     if extra.get("text"):
         body = extra["text"].strip()
         truncated = len(body) > MAX_TRANSCRIPT
         if truncated:
             body = body[:MAX_TRANSCRIPT]
-        lines += ["", "**口播原文**：", "", body]
+        # Q95：长口播分段，不再一整段
+        lines += ["", "**口播原文**：", "", split_paragraphs(body)]
         if truncated:
             lines += ["", f"（原文共 {extra['chars']} 字，此处截断至 {MAX_TRANSCRIPT} 字）"]
 
@@ -462,12 +552,17 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
         head += "）："
         lines += ["", head, "", body]
 
-    # 原图地址：命中后能一键回到抖音看原图；正文链接也便于外部检索回溯
+    # 原图：**内嵌**成 markdown 图片（Q91 之外的补充——用户明确要求图片出现在
+    # md 里）。以前只给链接，ima 打开是一串网址，图片不会显示。
     if images:
         shown = images[:MAX_IMAGE_LINKS]
-        links = "　".join(f"[图 {i + 1}]({u})" for i, u in enumerate(shown))
-        more = f"共 {len(images)} 张　" if len(images) > len(shown) else ""
-        lines += ["", f"**原图**：{more}{links}"]
+        # 张数说明永远有内容，避免出现「**原图**（）：」这种空括号
+        note = f"共 {len(images)} 张"
+        if len(images) > len(shown):
+            note += f"，此处列前 {len(shown)} 张"
+        lines += ["", f"**原图**（{note}）："]
+        for index, url in enumerate(shown, 1):
+            lines.append(f"![图 {index}]({url})")
 
     lines.append("")
     return "\n".join(lines)
@@ -533,11 +628,15 @@ class Folder:
     卷标题另算，见 volume_title()：`<分类名> · n/m`。
     """
 
-    def __init__(self, slot: int, title: str, desc: str, platform: str = "抖音"):
+    def __init__(self, slot: int, title: str, desc: str, platform: str = "抖音",
+                 kind: str = "normal"):
         self.slot = slot
         self.title = title
         self.platform = platform
         self.desc = desc
+        # kind=normal    常规分类卷：按用途分节，每条给完整正文
+        # kind=overview 主题综述卷：一个卷 = 一个主题，给综述正文 + 索引
+        self.kind = kind
         self.entries: list[tuple[dict, dict]] = []   # (row, extra)
         self.volumes: list[dict] = []
 
@@ -699,7 +798,15 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
         rmap = related_map(folder.entries)
         for i, (row, extra) in enumerate(folder.entries):
             if i in rmap:
-                extra["related"] = [nos[j] for j in rmap[i] if 0 <= j < len(nos)]
+                # Q94：带上标题与锚点，目录与正文里的编号一致
+                extra["related"] = [
+                    {
+                        "no": nos[j],
+                        "title": (folder.entries[j][0].get("title") or "（无标题）").strip()[:28],
+                        "slug": md_slug(f"{nos[j]}｜{folder.entries[j][0].get('title') or ''}"),
+                    }
+                    for j in rmap[i] if 0 <= j < len(nos)
+                ]
         blocks = [(row, extra, no, render_entry(no, row, extra))
                   for (row, extra), no in zip(folder.entries, nos)]
         for vol_index, vol in enumerate(split_volumes(blocks), 1):
@@ -712,44 +819,207 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
     return result, inbox, junk
 
 
-def volume_title(folder: Folder, index: int, total: int) -> str:
+def build_overview_folder(folders: list[Folder], conn: sqlite3.Connection) -> Folder | None:
+    """从 topics / topic_entries 生成「综述与清单」夹（自生长的产出层）。
+
+    这一层是「生长」对外可见的地方：主题变 → 综述卷跟着变。
+    一个主题 = 一个卷，卷里给三样东西：
+      1. 综述正文（LLM 主编，模型不可用时退回规则版，保证不断更）
+      2. 最近新增（按归属时间倒序，是「自生长」的证据）
+      3. 全量索引（编号 + 标题，可被 ima 全文检索命中）
+
+    条目的稳定编号沿用它原本所属分类的编号（领域号-seq），
+    这样从综述卷点回分类卷时指向的还是同一个条目。
+    """
+    try:
+        topics = conn.execute(
+            "select id, name, desc, entry_count, last_seen from topics order by id"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return None                      # 还没迁移到 schema v4，没有主题表
+    if not topics:
+        return None
+
+    # uid → (原分类号, 稳定编号)。不在任何分类卷里的条目（领域判不出）
+    # 在综述里只给标题，不给编号——编号必须指向一个真实存在的卷内条目。
+    number_of: dict[str, tuple[int, str]] = {}
+    for f in folders:
+        for row, _ in f.entries:
+            number_of[row["uid"]] = (f.slot, f"{f.slot:02d}-{row['seq']:04d}")
+
+    rows = conn.execute(
+        "select e.uid, e.topic_id, e.score, e.reason, e.assigned_at,"
+        " i.title, i.author, i.first_seen, i.source_url, i.seq,"
+        " (select s.summary from summaries s where s.uid=i.uid and s.status='ok') as summary"
+        " from topic_entries e join items i on i.uid = e.uid"
+        # 已 drop 的条目不进综述索引：ima 不可删，索引里挂一条判废的条目
+        # 就是永久污染。topic_grow.purge_dropped 会清，但这里是最后一道闸。
+        " where i.keep_status is null or i.keep_status != 'drop'"
+    ).fetchall()
+    by_topic: dict[int, list] = {}
+    for r in rows:
+        by_topic.setdefault(r["topic_id"], []).append(r)
+
+    folder = Folder(SLOT_OVERVIEW, TITLE_OVERVIEW, DESC_OVERVIEW, kind="overview")
+    for t in topics:
+        items = by_topic.get(t["id"]) or []
+        if not items:
+            continue
+        items.sort(key=lambda r: (r["assigned_at"] or "", r["uid"]), reverse=True)
+        blocks = []
+        for r in items:
+            slot, no = number_of.get(r["uid"], (0, ""))
+            head = (r["summary"] or "").strip().split("\n")[0][:120]
+            meta = [f"作者：{(r['author'] or '未知')[:30]}"]
+            if r["first_seen"]:
+                meta.append(f"收录于 {(r['first_seen'] or '')[:7]}")
+            if no:
+                meta.append(f"编号 {no}")
+            lines = [f"### {no or r['uid']}｜{(r['title'] or '（无标题）').strip()}", ""]
+            lines.append("- " + "　｜　".join(meta))
+            if head:
+                lines.append(f"- {head}")
+            if r["reason"]:
+                lines.append(f"- 归属依据：{r['reason'][:60]}")
+            blocks.append((
+                {"title": r["title"] or "", "author": r["author"] or "",
+                 "seq": r["seq"], "uid": r["uid"], "_cls": {"intent": "topic"}},
+                {"text": "", "chars": 0, "ocr": "", "summary": head},
+                no or r["uid"],
+                "\n".join(lines),
+            ))
+            folder.entries.append(({"title": r["title"] or "", "seq": r["seq"],
+                                    "uid": r["uid"], "_cls": {"intent": "topic"}},
+                                   {"text": "", "chars": 0, "ocr": ""}))
+        overview_text = store.get_app_state(
+            conn, f"topic_overview:{t['name']}"
+        ) or "（本主题暂无综述正文，模型不可用时用规则版兜底）"
+        folder.volumes.append({
+            "index": len(folder.volumes) + 1,
+            "topic": t["name"],
+            "topic_desc": t["desc"] or "",
+            "topic_count": len(items),
+            "last_seen": t["last_seen"] or "",
+            "overview": overview_text,
+            "blocks": blocks,
+        })
+    return folder if folder.volumes else None
+
+
+def vol_title(folder: Folder, vol: dict, total: int) -> str:
+    """卷的最终标题。综述卷的主题名优先，其余走 `<分类名> · n/m`。"""
+    override = ""
+    if folder.kind == "overview":
+        override = f"{vol.get('topic') or folder.title} · 综述"
+    return volume_title(folder, vol["index"], total, override)
+
+
+def volume_title(folder: Folder, index: int, total: int, override: str = "") -> str:
     """卷标题：`<分类名> · n/m`。
 
     分类已由二级夹表达，标题里仍保留分类名，是为了让搜索结果自解释、
     卷跨夹移动不丢语义（卷名本身不再带平台与领域号）。
+
+    override 用于综述卷——它一个卷就是一个主题，主题名才是主标题，
+    套 n/m 反而说不清是哪个主题的第几卷。
     """
+    if override:
+        return override
     return f"{folder.title} · {index}/{max(1, total)}"
 
 
+def overview_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
+    """主题综述卷。
+
+    和常规卷的结构完全不同：常规卷按「用途」分节给全量正文，
+    综述卷给的是「这个主题是什么、这轮长出了什么、里面有哪些条目」。
+    """
+    topic = vol.get("topic") or folder.title
+    title = f"{topic} · 综述"
+    blocks = vol["blocks"]
+    recent = blocks[:20]
+    now = datetime.now()
+    head = [
+        f"# {title}",
+        "",
+        f"> {vol.get('topic_desc') or folder.desc}",
+        f"> 本主题 {vol.get('topic_count', len(blocks))} 条，"
+        f"最近更新 {(vol.get('last_seen') or '')[:16] or '—'}。",
+        f"> 来源：抖音收藏 · 生成于 {now:%Y-%m-%d}",
+        "",
+        "## 主题综述",
+        "",
+        vol.get("overview") or "",
+        "",
+        f"## 最近新增（{len(recent)} 条）",
+        "",
+    ]
+    for _, _, _, block in recent:
+        head.append(block)
+        head.append("")
+    # 索引给「编号 + 短标题」：只给编号的话读者还得回卷里翻，索引等于没有。
+    head += ["## 全部条目索引", ""]
+    for row, _, no, _ in blocks:
+        item_title = (row["title"].strip() or "（无标题）")
+        short = item_title[:40] + ("…" if len(item_title) > 40 else "")
+        head.append(f"- [{short}](#{md_slug(f'{no}｜{item_title}')})　{no}")
+    head += ["", "---", "",
+             f"共 {len(blocks)} 条 · 生成于 {now:%Y-%m-%d %H:%M} · 源：抖音收藏", ""]
+    return "\n".join(head)
+
+
 def volume_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
+    if folder.kind == "overview":
+        return overview_markdown(folder, vol, total_vols)
     body_count = sum(1 for _, e, _, _ in vol["blocks"] if e.get("text"))
     ocr_count = sum(1 for _, e, _, _ in vol["blocks"]
                     if not e.get("text") and e.get("ocr"))
+    now = datetime.now()
+
+    # ---------------------------------------------------------------- 卷头
+    # Q92：卷头是给读者看的，不是给运维看的。
+    # 实现口径（编号规则、分节规则）不进正文，放 docs/。
+    #
+    # 布局（2026-12-05 按 ima 实测渲染结果重排）：
+    # 旧版把 60~90 行目录紧跟在标题后面，而且是**不带空行的裸行**——
+    # Markdown 里那就是一整个巨型段落。ima 的转换器把这段切碎后重排，
+    # 结果笔记**开头是一堵没有标题的条目墙**，真正的标题掉到半页以下
+    # （实测「影视与读书 · 1/1」笔记：开头是 17 行无标题条目，
+    #  第 18 行才出现 "# 影视与读书 · 1/1"）。
+    # 现在改成：**卷头只放标题 + 概要 + 分节速览（≤8 行）**，
+    # 全量索引挪到卷尾——索引本来就该在末尾，翻到底还能当检索表用。
+    #
+    # 元信息不用 markdown 表格：没有证据表明 ima 会渲染表格，
+    # 万一不渲染，卷头第一眼就是一堆竖线。引用块（`>`）是实测能渲染的。
     head = [
-        f"# {volume_title(folder, vol['index'], total_vols)}",
+        f"# {vol_title(folder, vol, total_vols)}",
         "",
         f"> {folder.desc}",
-        f"> 平台：{folder.platform}｜分类：{folder.title}（第 {folder.slot:02d} 号）",
-        f"> 本卷 {len(vol['blocks'])} 条（第 {vol['index']}/{total_vols} 卷），"
-        f"其中 {body_count} 条带口播全文、{ocr_count} 条以画面文字为主体，"
-        f"其余为目录信息。",
-        f"> 条目编号 = 领域号-稳定序号（如 12-0417），编号绑定条目不随增删变化；"
-        f"卷内按用途分节、同作者相邻。",
-        "",
-        "## 本卷目录",
+        f"> 本卷 {len(vol['blocks'])} 条"
+        + (f" · 有口播全文 {body_count} 条" if body_count else "")
+        + (f" · 以画面文字为主体 {ocr_count} 条" if ocr_count else "")
+        + f" · 更新于 {now:%Y-%m-%d}",
+        f"> 来源：抖音收藏 · 分类 {folder.title}",
         "",
     ]
-    for row, extra, no, _ in vol["blocks"]:
-        if extra.get("text"):
-            mark = "〔全文〕"
-        elif extra.get("ocr"):
-            mark = "〔图文〕" if extra.get("media_kind") == "image" else "〔画面〕"
+
+    # 分节速览：短到一眼扫完，告诉读者这卷里有什么
+    sections: list[tuple[str, int]] = []
+    for row, _, _, _ in vol["blocks"]:
+        intent = row["_cls"]["intent"]
+        label = INTENT_SECTION_CN.get(intent, intent)
+        if not sections or sections[-1][0] != label:
+            sections.append((label, 1))
         else:
-            mark = ""
-        # 目录与正文读同一个编号（Q58：此前目录按卷重数，正文按全夹连续，
-        # 两个号对不上）。全角空格分隔，避免 markdown 把编号解析成有序列表。
-        head.append(f"{no}　{row['title'].strip()[:56]} {mark}")
-    head += ["", "---", ""]
+            sections[-1] = (label, sections[-1][1] + 1)
+    if sections:
+        head.append("## 分节速览")
+        head.append("")
+        for idx, (label, n) in enumerate(sections):
+            head.append(f"- {'一二三四五六七八九十'[min(idx, 9)]}、{label}　{n} 条")
+        head.append("")
+
+    head += ["---", ""]
 
     parts = ["\n".join(head)]
     current = None
@@ -763,6 +1033,30 @@ def volume_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
             parts.append(f"\n## {'一二三四五六七八九十'[min(section_no - 1, 9)]}、{label}\n")
             current = intent
         parts.append(block)
+
+    # ---------------------------------------------------------------- 卷尾索引
+    # 放末尾有两个好处：卷头干净（ima 笔记开头就是标题与概要），
+    # 翻到底还能当「这一卷有什么」的检索表用。
+    # 每条单独成行（`- ` 列表项），不要写成不带空行的裸行——
+    # 裸行在 Markdown 里是同一个段落，正是旧版布局崩掉的原因。
+    index = ["\n---\n", "## 全卷索引", ""]
+    for row, extra, no, _ in vol["blocks"]:
+        if extra.get("text"):
+            mark = "〔全文〕"
+        elif extra.get("ocr"):
+            mark = "〔图文〕" if extra.get("media_kind") == "image" else "〔画面〕"
+        else:
+            mark = ""
+        title = (row["title"].strip() or "（无标题）")
+        # Q91：截断到 40 字并补省略号（原来 [:56] 无省略号，句子断在半截）
+        short = title[:40] + ("…" if len(title) > 40 else "")
+        index.append(f"- [{short}](#{md_slug(f'{no}｜{title}')})　{no}"
+                     + (f" · {mark}" if mark else ""))
+    parts.append("\n".join(index))
+
+    # Q96：卷尾给一行统计与生成时间，翻到末尾能看到卷的规模
+    parts.append(f"\n共 {len(vol['blocks'])} 条 · "
+                 f"生成于 {now:%Y-%m-%d %H:%M} · 源：抖音收藏\n")
     return "\n".join(parts)
 
 
@@ -776,7 +1070,10 @@ def print_report(folders: list[Folder], inbox: list[dict], junk: list[dict],
     print(f"上传计划　生成于 {datetime.now():%Y-%m-%d %H:%M}")
     print(line)
     print(f"收藏总数 {total}")
-    planned = sum(f.count for f in folders)
+    # 综述卷是同一批条目的**派生视图**，不是新增内容，不能算进「进 ima」。
+    # 早期版本把它算进去，报表一度显示「进 ima 5175 条（154.2%）」。
+    content_folders = [f for f in folders if f.kind != "overview"]
+    planned = sum(f.count for f in content_folders)
     print(f"进 ima {planned} 条（{planned / total * 100:.1f}%）")
     print(f"留本地 inbox {len(inbox)} 条（{len(inbox) / total * 100:.1f}%）—— 领域判不出，不硬塞")
     if junk:
@@ -793,6 +1090,8 @@ def print_report(folders: list[Folder], inbox: list[dict], junk: list[dict],
             state = "—"
         else:
             state = "已存在" if folder.folder_name in remote else "新建"
+        if folder.kind == "overview":
+            state = "综述（派生视图）"
         print(f"{folder.folder_name:<26}{folder.count:>6}{len(folder.volumes):>4}"
               f"{human_bytes(size):>10}{folder.with_body:>6}  {state}")
     print("-" * 74)
@@ -801,7 +1100,7 @@ def print_report(folders: list[Folder], inbox: list[dict], junk: list[dict],
     )
     total_vols = sum(len(f.volumes) for f in folders)
     print(f"{'合计':<26}{planned:>6}{total_vols:>4}{human_bytes(total_bytes):>10}"
-          f"{sum(f.with_body for f in folders):>6}")
+          f"{sum(f.with_body for f in content_folders):>6}")
 
     demoted = getattr(plan, "demoted", [])
     if demoted:
@@ -816,7 +1115,7 @@ def print_report(folders: list[Folder], inbox: list[dict], junk: list[dict],
             body = sum(1 for _, e, _, _ in vol["blocks"] if e.get("text"))
             pic = sum(1 for _, e, _, _ in vol["blocks"]
                       if not e.get("text") and e.get("ocr"))
-            print(f"  {volume_title(folder, vol['index'], len(folder.volumes))}  "
+            print(f"  {vol_title(folder, vol, len(folder.volumes))}  "
                   f"{len(vol['blocks']):>4} 条  {human_bytes(b):>8}  全文 {body}  画面 {pic}")
 
     if inbox:
@@ -941,7 +1240,7 @@ def sync_volumes(
 
         for vol in folder.volumes:
             path = OUT_DIR / f"{folder.name}-{vol['index']}.md"
-            title = volume_title(folder, vol["index"], len(folder.volumes))
+            title = vol_title(folder, vol, len(folder.volumes))
             digest = _digest(path)
             record = state["volumes"].get(title) or {}
 
@@ -1024,6 +1323,8 @@ def sync_volumes(
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true", help="真建夹、真上传")
+    parser.add_argument("--confirm-upload", action="store_true",
+                        help="确认本地卷已人工检查过。与 --apply 同时给才会真投递")
     parser.add_argument("--remote", action="store_true", help="查一次远端已有文件夹")
     parser.add_argument("--only", default="", help="只处理名字含该串的文件夹")
     parser.add_argument("--export", action="store_true", help="把卷写到 ima-export/，不联网")
@@ -1049,6 +1350,19 @@ def main() -> int:
         print(f"已从 {stripped} 条标题里剥掉采集残留的「版本过低」后缀，条目保留\n")
 
     folders, inbox, junk = plan(rows, content)
+
+    # 综述与清单（自生长产出层，Q109）：主题表不存在时静默跳过——
+    # 老库没迁移到 schema v4 也不该让整条构建挂掉。
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        store.migrate(conn)
+        overview = build_overview_folder(folders, conn)
+        if overview:
+            folders.append(overview)
+            folders.sort(key=lambda f: f.slot)
+    finally:
+        conn.close()
 
     remote: dict[str, str] | None = None
     kb_id = ""
@@ -1086,7 +1400,7 @@ def main() -> int:
                         "volumes": [
                             {
                                 "file": f"{f.name}-{v['index']}.md",
-                                "title": volume_title(f, v["index"], len(f.volumes)),
+                                "title": vol_title(f, v, len(f.volumes)),
                                 "count": len(v["blocks"]),
                             }
                             for v in f.volumes
@@ -1105,6 +1419,7 @@ def main() -> int:
 
     if args.export or args.apply:
         written = 0
+        fresh: set[str] = set()
         for folder in folders:
             if args.only and args.only not in folder.name:
                 continue
@@ -1112,12 +1427,29 @@ def main() -> int:
                 text = volume_markdown(folder, vol, len(folder.volumes))
                 path = OUT_DIR / f"{folder.name}-{vol['index']}.md"
                 path.write_bytes(text.encode("utf-8"))  # 必须保留 LF
+                fresh.add(path.name)
                 written += 1
         print(f"已写出 {written} 个卷文件到 {OUT_DIR}")
+
+        # 过期卷清理：卷数变少时（上一版 16 卷、本版 15 卷），旧卷文件会留在
+        # 目录里变成「幽灵卷」——内容还是旧排版，人工检查时看不出来，勾稽对不上。
+        # 只在处理全部文件夹时清理（--only 是局部跑，清了会误删别人的卷）。
+        if not args.only:
+            stale = sorted(
+                p.name for p in OUT_DIR.glob("*.md") if p.name not in fresh
+            )
+            if stale:
+                print(f"清理过期卷 {len(stale)} 个：{'、'.join(stale)}")
+                for name in stale:
+                    (OUT_DIR / name).unlink(missing_ok=True)
 
     if not args.apply:
         print("dry-run 结束，未改动 ima。确认无误后加 --apply。")
         return 0
+
+    # 投递闸门：--apply 只是意图，还得确认「本地卷已人工检查过」。
+    if not require_confirm("build_kb.py", args.apply, args.confirm_upload):
+        return 3
 
     import ima_openapi as ima
 

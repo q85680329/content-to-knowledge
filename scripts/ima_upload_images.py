@@ -1,21 +1,25 @@
 #!/usr/bin/env python
-"""把图文收藏的原图直传进 ima（批次 D / L3）。
+"""【已弃用】把原图直传到 ima 的「图片素材」独立夹。
 
-背景（2026-12-05 实测修正）：
-- 289 条 media_kind='image' 的收藏此前只以标题进卷，画面内容完全没进知识库。
-- ima 的笔记线（note）装不了图片；文件线（media）可以：
-  create_media 拿 COS 临时凭证 → PUT 二进制 → add_knowledge 入库。
-  实测 add_knowledge **必须带 media_type**，否则报 220001 参数错误。
-- 条目标题恒等于 file_name（传 title 参数无效），所以可读名字要塞进 file_name。
+为什么弃用（2026-12-05，用户拍板）
+----------------------------------
+原图在 ima 里以 272 张**裸图**形式躺在「<分类>/图片素材/」子夹里，代价有三：
 
-目标位置：`抖音/<NN 分类名>/图片素材/`。
-分类沿用 build_kb 的口径（同一套 classify/DOMAIN_GROUP/GROUP_SLOT），
-这样图片和卷一定落在同一个分类下，不会出现「卷在 A 夹、图片在 B 夹」。
+1. 裸图没有上下文——搜得到图，读不出「这张图在讲什么」；
+2. 同一个信息出现两次（md 卷 + 裸图夹），检索时互相稀释；
+3. ima 没有删除接口，一旦投进去就是永久污染（只能靠人工在客户端删）。
 
-只传保留条目（keep_status != 'drop'）——被判低价值的内容不进知识库。
-本地图片缺失的条目跳过并记账，不猜、不补。
+现在的口径：**图片一律以 md 形式交付**
+- 图文收藏 → 「图文卡片 md」（`scripts/build_image_cards.py`）：
+  标题 + 元信息表 + 逐图 OCR + 内嵌原图；
+- 正文卷 → `scripts/build_kb.py` 在条目里内嵌原图与封面。
 
-断点续传：台账 config/state/ima_images.json 逐条落盘，中断后重跑自动跳过已传。
+所以本脚本不再进入投递流程，保留它只是因为
+`config/state/ima_images.json` 台账要靠它解释来历（哪些裸图投过、投到哪）。
+**不要再用 --apply。** 脚本里保留 --apply 分支只为不破坏历史调用，
+但已不在 R 批次的投递清单内。
+
+技术细节见 `docs/ima-capability-map.md` 2.5.1（文件线实测）。
 """
 from __future__ import annotations
 
@@ -34,7 +38,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import ima_openapi as ima  # noqa: E402
 from build_kb import GROUP_SLOT, GROUP_TITLE, SLOT_BUY_TOOL, NAME_BUY_TOOL  # noqa: E402
-from plan_structure import DOMAIN_GROUP, classify  # noqa: E402
+from plan_structure import DOMAIN_GROUP, classify_item  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -109,8 +113,11 @@ def row_for_classify(item: dict) -> dict:
 
 
 def target_slot(item: dict) -> tuple[int, str] | None:
-    """判定这条图文该进哪个分类夹。判不出领域就不进 ima（与 build_kb 同口径）。"""
-    cls = classify(row_for_classify(item))
+    """判定这条图文该进哪个分类夹。判不出领域就不进 ima（与 build_kb 同口径）。
+
+    统一走 plan_structure.classify_item：标签从标题提，与 build_kb 一致。
+    """
+    cls = classify_item(item.get("title") or "")
     domains = cls.get("domains") or []
     if not domains:
         return None
@@ -163,13 +170,74 @@ def needed_slots() -> dict[int, str]:
     return _NEEDED
 
 
+def write_manifest(plan: list[tuple[dict, int, str, list[Path]]],
+                   state: dict) -> Path:
+    """生成投递清单（只写本地，不联网）。
+
+    ima 没有删除接口，投进去就是永久的。所以默认只出清单让人过目，
+    确认无误再加 --apply 真传——闸门做进命令行，不靠自觉。
+    """
+    lines = [
+        "# 图文原图投递清单（待确认）",
+        "",
+        f"生成时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
+        "",
+        f"可投递条目 **{len(plan)}** 条，图片 **{sum(len(x[3]) for x in plan)}** 张。",
+        f"已成功投递（台账记账）：{len(state['uploaded'])} 张"
+        + (f"，失败 {len(state['failed'])} 张" if state["failed"] else ""),
+        "",
+        "确认无误后执行：",
+        "",
+        "```bash",
+        "cd /d/douyin-knowledge && python scripts/ima_upload_images.py --apply",
+        "```",
+        "",
+        "---",
+        "",
+    ]
+    current = None
+    for item, slot, title, imgs in plan:
+        if (slot, title) != current:
+            current = (slot, title)
+            lines.append(f"## {slot:02d} {title} / 图片素材")
+            lines.append("")
+        base = clean_name(item["title"]) or f"图文-{item['native_id']}"
+        done = 0
+        pending = []
+        for index, img in enumerate(imgs, 1):
+            key = f"{item['native_id']}/{img.name}"
+            if key in state["uploaded"]:
+                done += 1
+            else:
+                pending.append(f"{base} · 图 {index:02d}{img.suffix.lower()}")
+        if done:
+            lines.append(f"- {base}　（{done}/{len(imgs)} 张已投递）")
+        for name in pending:
+            lines.append(f"- {name}")
+        lines.append("")
+    out = ROOT / "config" / "state" / "ima_images_manifest.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines), encoding="utf-8")
+    return out
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="图文原图批量上传 ima")
+    parser = argparse.ArgumentParser(description="【已弃用】图文原图批量上传 ima")
     parser.add_argument("--limit", type=int, default=0, help="本次最多传多少张（0=不限）")
+    parser.add_argument("--apply", action="store_true",
+                        help="真投递。不加这个参数只出清单，不联网")
     parser.add_argument("--dry-run", action="store_true", help="只列出计划，不真传")
-    parser.add_argument("--skip-existing", action="store_true",
-                        help="跳过台账里已成功的条目（默认就会跳，此参数只为语义清晰）")
+    parser.add_argument("--i-know-it-is-deprecated", action="store_true",
+                        help="明确知道脚本已弃用仍然投递时才加（默认拒绝投递）")
     args = parser.parse_args()
+
+    if args.apply and not args.i_know_it_is_deprecated:
+        print("本脚本已弃用：裸图夹与「可读、可搜、有上下文」的目标冲突，"
+              "且 ima 无删除接口。\n"
+              "图片现在走 md 交付（图文卡片 md + 正文卷内嵌图）：\n"
+              "  python scripts/build_image_cards.py --apply   # 图文卡片 md\n"
+              "如确需恢复裸图投递，请显式加 --i-know-it-is-deprecated。")
+        return 2
 
     kb_id = os.environ.get("IMA_KB_ID", "").strip() or "ima_kb_TZadH1yS"
     kb_file = ROOT / "config" / "ima_kb.txt"
@@ -211,6 +279,21 @@ def main() -> int:
         return 0
 
     state = load_state()
+
+    # 默认只出清单：ima 没有删除接口，投进去就是永久的。
+    # 确认无误再加 --apply。
+    if not args.apply:
+        manifest = write_manifest(plan, state)
+        pending = sum(len(x[3]) for x in plan) - sum(
+            1 for item, _, _, imgs in plan for img in imgs
+            if f"{item['native_id']}/{img.name}" in state["uploaded"]
+        )
+        print(f"未指定 --apply，只出清单不投递。")
+        print(f"清单：{manifest}")
+        print(f"待投递 {pending} 张（已投递 {len(state['uploaded'])} 张）。")
+        print("确认后执行：python scripts/ima_upload_images.py --apply")
+        return 0
+
     folders = ensure_tree(kb_id)
 
     done = 0

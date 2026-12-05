@@ -25,6 +25,9 @@ sys.stdout.reconfigure(encoding="utf-8")
 
 ROOT = Path(__file__).resolve().parents[1]
 ROWS = ROOT / "scripts" / "rows.json"
+sys.path.insert(0, str(ROOT))
+
+from core.textutil import extract_tags  # noqa: E402  单一来源，别再各写一份正则
 
 # ---------------------------------------------------------------- 分类词表
 # 领域词：只放能定位领域的词。教程/技巧/设置/电脑 这类泛词一律不进，
@@ -62,7 +65,11 @@ DOMAIN_KEYS: dict[str, tuple[str, ...]] = {
     "game": ("游戏", "ps5", "switch", "steam", "手游", "电竞", "xbox", "xgp", "xgpu", "单机",
              "金会员", "燕云", "万象棋", "王者", "战地", "三角洲", "使命召唤", "英雄联盟",
              "原神", "崩坏", "黑神话", "蛋仔", "逆水寒", "永劫", "魔兽", "csgo", "apex",
-             "下棋", "副本", "开黑", "攻略组"),
+             "下棋", "副本", "开黑", "攻略组",
+             # 足球游戏（EA FC / FIFA）此前被「足球」判成体育领域，
+             # 结果一堆「战术板/角球套路/设置教程」混进体育与竞技。
+             # 这些是电子游戏，不是真足球——单列出来让游戏排除规则管得住。
+             "fifa", "fc24", "fc25", "fc26", "eafc", "gta", "夜莺传说"),
     # 下面四个是 2026-12 补的：inbox 抽样里体育、影视、手工、读书各有一批，
     # 原来的词表一个都没有，全部落到「判不出」。
     "sports": ("足球", "篮球", "中超", "世界杯", "欧冠", "nba", "球员", "联赛", "球迷",
@@ -221,6 +228,26 @@ def classify(row: dict) -> dict:
         "d_score": top_d[0][1] if top_d else 0,
         "i_score": top_i[0][1] if top_i else 0,
     }
+
+
+def classify_item(title: str, desc: str = "", tags=None) -> dict:
+    """统一入口：按 build_kb 的口径构造行再分类。
+
+    此前 build_image_cards / ima_upload_images 传 `tags=[]` 分类，而 build_kb
+    是从标题+描述里提 # 话题（W_TAG=6，权重最高的信号）。同一张图文在两个
+    脚本里会落进不同分类——口径必须只有一份。
+
+    参数
+    ----
+    title : 条目标题
+    desc  : 描述段；留空则用标题兜底（与 build_kb 一致）
+    tags  : 已提好的标签；None 表示自己从 title+desc 提
+    """
+    title = (title or "").strip()
+    desc = desc or title
+    if tags is None:
+        tags = extract_tags(f"{title} {desc}")
+    return classify({"title": title, "desc": desc, "tags": list(tags)})
 
 
 # ---------------------------------------------------------------- 分卷规划

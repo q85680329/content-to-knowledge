@@ -243,6 +243,23 @@ def clear_rebuild_flag() -> None:
         conn.close()
 
 
+def set_rebuild_flag() -> None:
+    """置位卷重建标记（app_state.needs_rebuild）。
+
+    自生长改完主题归属后要重建卷（综述卷的内容依赖主题），
+    走的是 Q79 已有的同一套标记，不必另造一个。
+    """
+    if not DB.exists():
+        return
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        store_mod.set_app_state(conn, "needs_rebuild", "1")
+    except sqlite3.OperationalError:
+        pass
+    finally:
+        conn.close()
+
+
 def count_pending_filter() -> int:
     """待知识价值审查的条目（未转录未审 + 已转录未审的存量补审）。"""
     if not DB.exists():
@@ -253,6 +270,27 @@ def count_pending_filter() -> int:
             "select count(*) from items where (keep_status = '' or keep_status is null) "
             "and transcript_status in ('not_requested', 'ok', 'empty')"
         ).fetchone()[0])
+    finally:
+        conn.close()
+
+
+def count_pending_topics() -> int:
+    """待归属的条目（保留但还没落进任何主题）。
+
+    自生长闭环的入口：新增条目落库后，这里会变成非零，守护就会
+    跑一轮 topic_grow 把它归进主题，主题一变，综述卷跟着重写。
+    """
+    if not DB.exists():
+        return 0
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        return int(conn.execute(
+            "select count(*) from items i"
+            " where (i.keep_status = '' or i.keep_status is null or i.keep_status = 'keep')"
+            " and not exists (select 1 from topic_entries e where e.uid = i.uid)"
+        ).fetchone()[0])
+    except sqlite3.OperationalError:
+        return 0          # 还没迁移到 schema v4，没有 topic_entries 表
     finally:
         conn.close()
 
@@ -699,6 +737,9 @@ def run(args: argparse.Namespace) -> int:
             # 全部加工完成：先重建卷（新字段/新OCR内容进 md），再退出。
             # 卷重建失败不阻塞退出——明天交付前还会手动重建一次兜底。
             log("全部加工完成，自动重建 ima 卷…")
+            # 收工前把综述刷新一遍（只重写条目数变过的主题，代价很低），
+            # 否则最后一轮归属的结果不会进综述卷。
+            call("topic_grow.py", "overview")
             rc = call("build_kb.py", "--export")
             if rc == 0:
                 log("卷重建完成，流水线退出")
@@ -816,6 +857,26 @@ def run(args: argparse.Namespace) -> int:
                 log(f"关键帧OCR推进 {to_keyframes - after} 条，剩余 {after} 条")
             else:
                 log("关键帧OCR本轮无进展")
+
+        # 自生长（Q109）：把新条目归进主题，主题变了综述卷就重写。
+        # 位置在价值审查与摘要之后——drop 的条目不该进主题，
+        # 而 LLM 判定要用到摘要信号。
+        # --limit 50：判定是逐条 LLM 调用，限流避免一轮把 GPU 占满。
+        to_topics = count_pending_topics()
+        if to_topics > 0 and not ollama_alert:
+            rc = call("topic_grow.py", "assign", "--limit", "50")
+            any_call_ok = any_call_ok or rc == 0
+            after_topics = count_pending_topics()
+            if after_topics < to_topics:
+                progressed = True
+                log(f"主题归属推进 {to_topics - after_topics} 条，剩余 {after_topics} 条")
+                # 主题变了，综述卷的内容就变了 → 置位重建标记，
+                # 轮末的 rebuild 分支会把新综述写进卷。
+                set_rebuild_flag()
+            # 综述只在主题条目数变化时重写（topic_grow 内部按计数判断），
+            # 所以这里每轮调用都很便宜——没变化就全部跳过。
+            rc = call("topic_grow.py", "overview")
+            any_call_ok = any_call_ok or rc == 0
 
         # Q79（2026-12-05）：复核裁决后的卷重建联动。手机/控制台每次
         # keep/drop/redo 都会置位 needs_rebuild；守护在轮末重建一次卷

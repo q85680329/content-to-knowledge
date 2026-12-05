@@ -193,7 +193,7 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
 # 注意：改表走 VERSIONED（SQLite 无 add column if not exists，同一条
 # alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # Q79（2026-12-05）：跨进程联动标记。复核裁决（keep/drop/redo）后置位
 # needs_rebuild，守护轮末读到即重建知识库卷，裁决结果 1 小时内进交付卷。
@@ -205,6 +205,26 @@ VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
     (3, "create table if not exists app_state ("
         "key text primary key, value text not null default '', "
         "updated_at text not null default '')"),
+    # Q109（2026-12-05）：自生长的主题层。
+    # topics          主题（簇）。aliases 存旧名/同义词，手机端旧引用仍能命中。
+    # topic_entries   条目 ↔ 主题 的归属关系。一条可落多簇，靠 score 排主次。
+    (4, "create table if not exists topics ("
+        "id integer primary key autoincrement, "
+        "name text not null unique, "
+        "aliases text not null default '', "
+        "keywords text not null default '', "
+        "desc text not null default '', "
+        "entry_count integer not null default 0, "
+        "created_at text not null default '', "
+        "last_seen text not null default '')"),
+    (4, "create table if not exists topic_entries ("
+        "uid text primary key, "
+        "topic_id integer not null, "
+        "score real not null default 0, "
+        "reason text not null default '', "
+        "assigned_at text not null default '')"),
+    (4, "create index if not exists idx_topic_entries_topic "
+        "on topic_entries(topic_id)"),
 )
 
 
