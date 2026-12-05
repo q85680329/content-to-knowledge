@@ -46,7 +46,6 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import shutil
 import sqlite3
 import sys
 from datetime import datetime
@@ -59,6 +58,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 from core.hallucination import KNOWN_PHRASES  # noqa: E402
 from core.md_report import Report  # noqa: E402
 from core.numeric import normalize_numeric_tokens  # noqa: E402
+from core.store import backup_database  # noqa: E402
 
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 REPORT = ROOT / "output" / "致幻分级处置报告.md"
@@ -243,7 +243,7 @@ def main() -> int:
     # 备份放在任何写操作之前——这是自动改正文，必须有回滚点
     if args.apply:
         backup = DB.with_suffix(f".sqlite3.bak-triage-{datetime.now():%H%M%S}")
-        shutil.copy2(DB, backup)
+        backup_database(DB, backup)
         print(f"已备份数据库 → {backup.name}")
 
     groups = {"A": [], "B": [], "C": []}

@@ -30,7 +30,6 @@
 from __future__ import annotations
 
 import argparse
-import shutil
 import sqlite3
 import sys
 from datetime import datetime
@@ -41,6 +40,7 @@ DB = ROOT / "config" / "state" / "catalog.sqlite3"
 sys.path.insert(0, str(ROOT))
 sys.stdout.reconfigure(encoding="utf-8")
 
+from core.store import backup_database  # noqa: E402,F401  (Q81: WAL 安全备份)
 from core.transcript_clean import clean_transcript  # noqa: E402
 
 MIN_CHARS = 20       # 净化后低于这个字数视为异常，不写回
@@ -109,7 +109,7 @@ def main() -> int:
         return 0
 
     backup = DB.with_suffix(f".sqlite3.bak-clean-{datetime.now():%H%M%S}")
-    shutil.copy2(DB, backup)
+    backup_database(DB, backup)
     print(f"\n已备份数据库 → {backup.name}")
 
     conn = sqlite3.connect(DB, timeout=60)

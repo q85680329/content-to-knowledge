@@ -39,12 +39,21 @@ PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 SUPERVISOR = ROOT / "scripts" / "pipeline_supervisor.py"
 
 
-def log(msg: str) -> None:
-    line = f"[{datetime.now():%m-%d %H:%M:%S}] {msg}"
+def log(msg: str, level: str = "info", **fields) -> None:
+    # Q85（2026-12-05）：走 core/logio 双写轮转；logio 不可用退回裸追加
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
     print(line, flush=True)
-    LOG.parent.mkdir(parents=True, exist_ok=True)
-    with LOG.open("a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+    try:
+        sys.path.insert(0, str(ROOT))
+        from core.logio import DualLogger
+        DualLogger(LOG, step="watchdog").write(msg, level=level, **fields)
+    except Exception:
+        try:
+            LOG.parent.mkdir(parents=True, exist_ok=True)
+            with LOG.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except Exception:
+            pass
 
 
 def alert(msg: str) -> None:

@@ -86,9 +86,22 @@ def cleanup_trash(now: datetime) -> None:
         log(f"_trash 归档 {moved} 个过期文件到 {expired_dir.name}（保留期 {TRASH_KEEP_DAYS} 天已过，请人工清空释放磁盘）")
 
 
-def log(message: str) -> None:
+_DUAL = None  # Q85：DualLogger 延迟单例（log() 首次调用时创建）
+
+
+def _dual():
+    global _DUAL
+    if _DUAL is None:
+        from core.logio import DualLogger
+        _DUAL = DualLogger(LOG_FILE, step="daemon")
+    return _DUAL
+
+
+def log(message: str, level: str = "info", **fields) -> None:
     """同时写 stdout 和日志文件。计划任务用 pythonw 启动时没有 stdout，
-    所以文件是唯一可靠的落点。"""
+    所以文件是唯一可靠的落点。
+    Q85（2026-12-05）：txt 走 10MB×5 轮转；并双写 pipeline.jsonl 结构化
+    行（ts/level/step/msg + 额外字段），jq 可筛。"""
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{stamp}] {message}"
     try:
@@ -96,11 +109,15 @@ def log(message: str) -> None:
     except Exception:
         pass
     try:
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        with open(LOG_FILE, "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        _dual().write(message, level=level, **fields)
     except Exception:
-        pass
+        # logio 不可用时退回裸追加（老行为），绝不因日志拖垮守护
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            with open(LOG_FILE, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        except Exception:
+            pass
 
 
 def count_pending_images() -> int:
@@ -583,6 +600,21 @@ def run(args: argparse.Namespace) -> int:
 
     log("=" * 60)
     log("常驻流水线启动")
+    # Q83（2026-12-05）：启动打印生效配置（config/settings.py 单一入口），
+    # 配置坏键当场可见，不再等到半夜行为不对才排查
+    try:
+        from config.settings import load_settings
+        _s = load_settings()
+        log(f"生效配置：mode={_s.mode} "
+            f"transcription={_s.transcription_provider}/{_s.transcription_whisper_model} "
+            f"sync.max_items={_s.sync_max_items} enrich.plan_limit={_s.enrich_plan_limit} "
+            f"notification.enabled={_s.notification_enabled} "
+            f"knowledge_dir={_s.knowledge_dir}")
+        _problems = _s.validate()
+        if _problems:
+            log("⚠ 配置校验警告：" + "；".join(_problems))
+    except Exception as _exc:  # noqa: BLE001 — 配置读取失败不拦启动
+        log(f"⚠ 配置加载失败（{_exc}），沿用脚本内默认值")
     stall_rounds = 0
     round_no = 0
 

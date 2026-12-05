@@ -40,6 +40,7 @@ sys.path.insert(0, str(ROOT / "douyin-favorites-to-knowledge" / "src"))
 from core import store  # noqa: E402
 from core.hallucination import SegmentSignal, detect_segments  # noqa: E402
 from core.transcript_clean import clean_transcript  # noqa: E402
+from config.settings import load_settings  # noqa: E402  (Q83 配置单入口)
 
 DOWNLOAD_WORKERS = 6  # 并发下载数。抖音 CDN 无明显限流，6 并发实测稳定；调高可能触发风控
 
@@ -274,6 +275,16 @@ def transcribe_file(model, path: Path) -> tuple[str, float, list]:
 # ---------------------------------------------------------------- 主流程
 
 def run(args: argparse.Namespace) -> int:
+    # Q83（2026-12-05）：模型名与引擎标识走 config/settings.py 单一入口。
+    # provider 语义：none/faster_whisper 都走 faster-whisper 引擎（当前唯一
+    # 后端），其他值在开工前 fail-fast，避免夜间批次静默跑错引擎。
+    settings = load_settings()
+    if args.model is None:
+        args.model = settings.transcription_whisper_model
+    if settings.transcription_provider not in ("none", "faster_whisper"):
+        log(f"✗ transcription.provider={settings.transcription_provider!r} "
+            "不支持（可用 none / faster_whisper），请改 config.json")
+        return 2
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.executescript(store.SCHEMA)
@@ -513,10 +524,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, default=50, help="本批条数")
     parser.add_argument("--bucket", default="", help="只转某个分类")
     parser.add_argument("--native-id", default="", help="只转指定视频")
-    parser.add_argument("--model", default="large-v3", help="faster-whisper 模型"
-                        "（2026-12-04 A/B 实测：长视频专有名词正确率明显优于 small，"
-                        "如 GPT系列/Gemini 308 Flash small 会错成 GbD系列/JimmyNight；"
-                        "速度约 2.5 倍实时，可接受）")
+    # Q83（2026-12-05）：模型名默认走 config.json 的 transcription.whisper_model
+    # （经 config/settings.py），缺省回退 large-v3（2026-12-04 A/B 实测：
+    # 长视频专有名词正确率明显优于 small，速度约 2.5 倍实时，可接受）
+    parser.add_argument("--model", default=None, help="faster-whisper 模型"
+                        "（默认取 config: transcription.whisper_model，缺省 large-v3）")
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--url-delay", type=float, default=8.0,
                         help="取地址间隔秒（默认 8s：账号级风控下温柔节奏约 7 次/分钟，"

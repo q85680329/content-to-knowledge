@@ -26,7 +26,6 @@
 from __future__ import annotations
 
 import argparse
-import shutil
 import sqlite3
 import sys
 from datetime import datetime
@@ -35,6 +34,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 sys.stdout.reconfigure(encoding="utf-8")
+
+
+def _backup_db(target: Path) -> None:
+    """SQLite backup API 备份（Q81 WAL 安全：快照含 -wal 未合并数据）。"""
+    src = sqlite3.connect(f"file:{DB.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        dst = sqlite3.connect(target)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
 
 # 旧上限：note 长度达到这个值就说明是被截断的
 OLD_LIMIT = 300
@@ -84,7 +97,7 @@ def main() -> int:
         return 0
 
     backup = DB.with_suffix(f".sqlite3.bak-faithreset-{datetime.now():%H%M%S}")
-    shutil.copy2(DB, backup)
+    _backup_db(backup)
     print(f"\n已备份数据库 → {backup.name}")
 
     conn = sqlite3.connect(DB, timeout=60)

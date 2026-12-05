@@ -29,6 +29,11 @@ from typing import Any
 from . import catalog, store
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from config.settings import load_settings, set_config_key  # noqa: E402
+
 CONFIG_PATH = ROOT / "config" / "config.json"
 DB_PATH = ROOT / "config" / "state" / "catalog.sqlite3"
 BACKUP_DIR = ROOT / "config" / "backup"
@@ -41,11 +46,12 @@ def _load_config() -> dict[str, Any]:
 
 
 def knowledge_dir() -> Path:
-    return Path(_load_config()["knowledge_dir"])
+    # Q83（2026-12-05）：改走 config.settings 单一入口（缺字段回默认值）
+    return load_settings().knowledge_dir
 
 
 def ledger_path() -> Path:
-    return Path(_load_config()["ledger_path"])
+    return load_settings().ledger_path
 
 
 def _print(payload: dict[str, Any]) -> None:
@@ -392,14 +398,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sync = sub.add_parser("sync", help="封装同步并用结果更新编目")
-    sync.add_argument("--max-items", type=int, default=300)
+    # Q83：默认值改由 config.settings 提供（config.json 的 sync.max_items）
+    sync.add_argument("--max-items", type=int, default=load_settings().sync_max_items)
     sync.add_argument("--list-drift", action="store_true")
 
     enrich = sub.add_parser("enrich", help="富化队列")
     enrich_sub = enrich.add_subparsers(dest="enrich_command", required=True)
     plan = enrich_sub.add_parser("plan", help="把待转录条目加入队列")
-    plan.add_argument("--limit", type=int, default=200)
+    # Q83：默认值改由 config.settings 提供（config.json 的 enrich.plan_limit）
+    plan.add_argument("--limit", type=int, default=load_settings().enrich_plan_limit)
     plan.add_argument("--out", default="")
+
+    config = sub.add_parser("config", help="查看/修改生效配置（Q83 单一入口）")
+    config.add_argument("--set", dest="set", default="", metavar="K=V",
+                        help="如 --set transcription.whisper_model=small")
 
     ima = sub.add_parser("ima", help="ima 知识库本地镜像与标题检索")
     ima_sub = ima.add_subparsers(dest="ima_command", required=True)
@@ -418,6 +430,31 @@ def build_parser() -> argparse.ArgumentParser:
     ima_sub.add_parser("status", help="查看镜像规模")
 
     return parser
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    """Q83：查看生效配置 / --set 修改。修改即时写盘并回显生效值。"""
+    if args.set:
+        key, sep, raw_value = args.set.partition("=")
+        if not sep:
+            _print({"status": "error", "error": "--set 需要 K=V 形式，"
+                    "如 --set transcription.whisper_model=small"})
+            return 2
+        try:
+            effective = set_config_key(key.strip(), raw_value.strip())
+        except (KeyError, ValueError) as exc:
+            _print({"status": "error", "error": str(exc)})
+            return 2
+        _print({"status": "ok", "action": "set", "key": key.strip(),
+                "value": raw_value.strip(), "effective": effective})
+        return 0
+    settings = load_settings()
+    problems = settings.validate()
+    payload: dict[str, Any] = {"status": "ok", "effective": settings.summary()}
+    if problems:
+        payload["warnings"] = problems
+    _print(payload)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -439,6 +476,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.ima_command == "search":
             return cmd_ima_search(args)
         return cmd_ima_status(args)
+    if args.command == "config":
+        return cmd_config(args)
     raise SystemExit(f"unknown command: {args.command}")
 
 

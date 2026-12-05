@@ -50,11 +50,21 @@ CHECK_INTERVAL = 60      # 存活探测间隔（秒）
 MAX_TOTAL_HOURS = 24     # 看护总时长上限，防止永远挂机
 
 
-def log(msg: str) -> None:
-    line = f"[{datetime.now():%m-%d %H:%M:%S}] {msg}"
+def log(msg: str, level: str = "info", **fields) -> None:
+    # Q85（2026-12-05）：走 core/logio 双写轮转（txt 10MB×5 + JSONL 侧车）；
+    # 时间戳统一为完整日期，控制台告警的时间解析（console_server.py:184）
+    # 正好匹配该格式。logio 不可用时退回裸追加。
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
     print(line, flush=True)
-    with LOG_FILE.open("a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+    try:
+        from core.logio import DualLogger
+        DualLogger(LOG_FILE, step="supervisor").write(msg, level=level, **fields)
+    except Exception:
+        try:
+            with LOG_FILE.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except Exception:
+            pass
 
 
 def daemon_alive() -> bool:

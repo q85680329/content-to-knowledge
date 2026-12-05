@@ -37,7 +37,9 @@ def rescan(conn: sqlite3.Connection) -> int:
         """
     ).fetchall()
     clean = suspect = 0
-    for row in rows:
+    # Q81（2026-12-05）：循环里每条都调 LLM，原先整批一个事务到最后才
+    # commit，写锁窗横跨几十次模型调用。改每 10 条一 commit，锁窗收窄。
+    for i, row in enumerate(rows, 1):
         result = detect_text(row["text"] or "")
         conn.execute(
             "update transcripts set halluc_status=?, halluc_note=? where uid=?",
@@ -47,6 +49,8 @@ def rescan(conn: sqlite3.Connection) -> int:
             suspect += 1
         else:
             clean += 1
+        if i % 10 == 0:
+            conn.commit()
     conn.commit()
     print(f"补扫 {len(rows)} 条：clean {clean}，suspect {suspect}")
 

@@ -187,6 +187,33 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
      "alter table transcripts add column polish_attempts integer not null default 0"),
 )
 
+# Q82（2026-12-05）：schema 版本号与版本化迁移队列。
+# SCHEMA_VERSION 必须与 SCHEMA + MIGRATIONS 的最终形态一致；存量库
+# （user_version=0）首次经 connect() 访问时补齐并盖章。之后每次改表：
+# SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
+SCHEMA_VERSION = 1
+
+VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = ()
+
+
+def backup_database(db_path: Path, target: Path) -> None:
+    """用 SQLite backup API 备份库文件（WAL 安全）。
+
+    shutil.copy2 直接复制文件在 WAL 模式下会漏掉 -wal 里未合并的数据，
+    得到缺尾备份。backup API 通过源连接读完整快照（含 -wal 内容），
+    且备份期间源库可继续被其他进程读写。
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    src = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        dst = sqlite3.connect(target)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
 
 def backfill_media_kind(conn: sqlite3.Connection) -> int:
     """按处理痕迹推断 media_kind，只填空值，不覆盖已有判断。
@@ -216,11 +243,21 @@ def backfill_media_kind(conn: sqlite3.Connection) -> int:
 
 
 def migrate(conn: sqlite3.Connection) -> None:
+    # Q82（2026-12-05）：schema 版本化管理。SCHEMA_VERSION 是代码期望的版本；
+    # 存量库 user_version=0 时按幂等列迁移（MIGRATIONS）补齐后盖章为当前版本。
+    # 此后改表结构：SCHEMA_VERSION += 1，并在 VERSIONED_MIGRATIONS 追加
+    # (目标版本, ddl)。库版本高于代码版本时拒绝访问，防旧代码写坏新库。
+    version = conn.execute("pragma user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"数据库 schema 版本({version})高于代码期望({SCHEMA_VERSION})，"
+            "请先升级代码再访问数据库"
+        )
     for table, column, ddl in MIGRATIONS:
         existing = {row[1] for row in conn.execute(f"pragma table_info({table})")}
         if column not in existing:
-            # 守护子进程常持写锁（审查脚本的事务横跨约 50 次 LLM 调用，
-            # 每 50 条才 commit，锁窗只在 commit 瞬间出现）。带退避重试：
+            # 守护子进程常持写锁（审查脚本的事务横跨多次 LLM 调用，
+            # 每 10 条才 commit，锁窗只在 commit 瞬间出现）。带退避重试：
             # 每 30s 试一次，最多 20 次（约 10 分钟）——总能在某个 commit
             # 窗口挤进去。非锁类错误立即抛出。
             for attempt in range(20):
@@ -231,6 +268,20 @@ def migrate(conn: sqlite3.Connection) -> None:
                     if "locked" not in str(exc) or attempt == 19:
                         raise
                     time.sleep(30)
+    for target, ddl in VERSIONED_MIGRATIONS:
+        if version < target <= SCHEMA_VERSION:
+            for attempt in range(20):
+                try:
+                    conn.execute(ddl)
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc) or attempt == 19:
+                        raise
+                    time.sleep(30)
+    if version < SCHEMA_VERSION:
+        # pragma user_version 不支持绑定参数；SCHEMA_VERSION 是代码内 int
+        # 常量，无注入面。
+        conn.execute(f"pragma user_version={SCHEMA_VERSION}")
     conn.commit()
 
 
@@ -245,6 +296,17 @@ def connect(db_path: Path) -> Iterator[sqlite3.Connection]:
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("pragma busy_timeout=30000")
+        # Q81（2026-12-05）：WAL 让读写不再互斥——守护写库时 status/控制台
+        # 只读查询不会被阻塞到超时。journal_mode 是库级持久设置（首次执行即
+        # 写入库头，后续所有连接包括绕过本函数直连的脚本都生效）；
+        # synchronous=NORMAL 是连接级设置，WAL 下掉 fsync 换吞吐且不牺牲
+        # 崩溃一致性（事务完整性仍有保证，只丢最近一个检查点后的电力持久性）。
+        conn.execute("pragma journal_mode=WAL")
+        conn.execute("pragma synchronous=NORMAL")
+        # Q82：当前 SCHEMA 尚未声明任何外键约束，此开关暂时是零操作。先打开，
+        # 外键约束随 VERSIONED_MIGRATIONS 落地时自动生效。删除路径已确认只按
+        # uid/主键删（catalog.py:136 / cli.py:149 / store.py ima_items 清理）。
+        conn.execute("pragma foreign_keys=ON")
         conn.executescript(SCHEMA)
         migrate(conn)
         yield conn

@@ -34,11 +34,23 @@ ALERT_LOG = ROOT / "logs" / "sync_alerts.log"
 MAX_WAIT_MINUTES = 40  # 转录轮次（下载300+批量转录）最长约 30 分钟，超时放弃本轮
 
 
-def log(msg: str) -> None:
-    line = f"[{datetime.now():%m-%d %H:%M:%S}] {msg}"
-    print(line)
-    with LOG.open("a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+def log(msg: str, level: str = "info", **fields) -> None:
+    # Q85（2026-12-05）：走 core/logio 双写轮转；logio 不可用退回裸追加
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
+    try:
+        print(line)
+    except Exception:
+        pass
+    try:
+        sys.path.insert(0, str(ROOT))
+        from core.logio import DualLogger
+        DualLogger(LOG, step="refresh").write(msg, level=level, **fields)
+    except Exception:
+        try:
+            with LOG.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except Exception:
+            pass
 
 
 def alert(msg: str, tech: str | None = None) -> None:

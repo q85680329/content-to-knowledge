@@ -30,7 +30,6 @@ faithfulness_check.py 的校验口径原来有两个错：
 from __future__ import annotations
 
 import argparse
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -41,6 +40,19 @@ ROOT = Path(__file__).resolve().parents[1]
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 sys.stdout.reconfigure(encoding="utf-8")
+
+
+def _backup_db(target: Path) -> None:
+    """SQLite backup API 备份（Q81 WAL 安全：快照含 -wal 未合并数据）。"""
+    src = sqlite3.connect(f"file:{DB.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        dst = sqlite3.connect(target)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
 
 
 def main() -> int:
@@ -84,7 +96,7 @@ def main() -> int:
         return 0
 
     backup = DB.with_suffix(f".sqlite3.bak-faith-{datetime.now():%H%M%S}")
-    shutil.copy2(DB, backup)
+    _backup_db(backup)
     print(f"已备份数据库 → {backup.name}")
 
     conn = sqlite3.connect(DB, timeout=60)

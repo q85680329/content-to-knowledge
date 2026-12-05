@@ -242,7 +242,9 @@ def main() -> int:
                     "update items set keep_status=?, keep_score=?, keep_reason=? where uid=?",
                     (status, score, reason, row["uid"]),
                 )
-            if index % 50 == 0:
+            # Q81（2026-12-05）：每 10 条一 commit（原 50），缩短写锁窗口；
+            # 配合 store 的 WAL 模式，守护写库期间只读查询不再被阻塞
+            if index % 10 == 0:
                 conn.commit()
         mark = "✗" if status == "drop" else "✓"
         print(f"  {mark} [{index}/{len(rows)}] {(row['title'] or '')[:30]} → {reason[:60]}")
