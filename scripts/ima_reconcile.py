@@ -86,29 +86,84 @@ def _local_volume_titles() -> dict[str, str]:
     return out
 
 
-def pull_remote(kb_id: str) -> tuple[dict[str, dict], dict[str, dict]]:
-    """拉取远端全量。
+def pull_remote(kb_id: str) -> tuple[dict[str, dict], dict[str, dict], set[str]]:
+    """拉取远端全量（单次遍历）。
 
-    返回 (条目镜像, 文件夹树)：
-    - 条目镜像：media_id → {title, media_type, folder_id, path}
-    - 文件夹树：folder_id → {name, path, parent_id}
+    返回 (条目镜像, 文件夹树, 受保护区条目数)：
+    - 条目镜像：media_id → {title, media_type, folder_id, path}（**只有我们区的**）
+    - 文件夹树：folder_id → {name, path, parent_id}（含受保护区，但只记结构）
+    - 受保护区 id 集合：只用来判定「远端是否还存在」，**不记标题、不落明细**
+
+    **【2026-12-06 重写为单次遍历】**
+    原写法先 `list_folder_tree()`（递归列一遍所有夹），再对每个夹
+    `list_knowledge()` 拉一遍内容——**每个夹查了两遍**，
+    178 个夹 × 2 次 × 0.4s 限流 = 实测 **9 分钟**。
+    现在每个夹只查一次，从同一份响应里同时取
+    「子夹条目（media_type=99）」与「内容条目」，子夹直接拿来递归。
+
+    **两个必须注意的口径**：
+    ① `list_knowledge(limit=50)` 会**截断**——单夹超过 50 条就数不全。
+       旧版报告里的「远端 454 条 / 受保护区 427 条」就是这么来的，
+       **数字偏小**。现在自己翻页取全（上限 200/夹）。
+       实测完整遍历 = 178 夹 / 626 条内容（旧口径 454，少了 172 条）。
+    ② 子夹条目（media_type=99）也是 media_id，会和内容混在一起，
+       **必须按 media_id 去重**。
     """
     import ima_openapi as ima
 
-    tree = ima.list_folder_tree(kb_id)
-    folders: dict[str, dict] = {t["folder_id"]: t for t in tree}
-
     items: dict[str, dict] = {}
+    folders: dict[str, dict] = {}
+    protected_ids: set[str] = set()
+    visited: set[str] = set()
+    protected_folders = 0
 
-    def walk(folder_id: str, path_prefix: str) -> None:
-        for row in ima.list_knowledge(kb_id, folder_id=folder_id, limit=50):
+    def list_dir(folder_id: str) -> list[dict]:
+        """列一个目录，翻页取全（单夹上限 200）。"""
+        out: list[dict] = []
+        cursor = ""
+        while True:
+            body: dict = {"knowledge_base_id": kb_id, "cursor": cursor,
+                          "limit": 50}
+            if folder_id:
+                body["folder_id"] = folder_id
+            data = ima.call(f"{ima.WIKI}/get_knowledge_list", body)
+            out.extend(data.get("knowledge_list") or [])
+            cursor = data.get("next_cursor") or ""
+            if data.get("is_end", True) or not cursor or len(out) >= 200:
+                return out
+
+    def walk(folder_id: str, path_prefix: str, depth: int = 0) -> None:
+        """递归遍历。子夹与内容从同一次列表里取。"""
+        nonlocal protected_folders
+        if folder_id in visited or depth > 8:
+            return
+        visited.add(folder_id)
+        # 路径首段落在禁碰清单里 → 整棵子树都是用户的东西
+        protected = _is_protected_path(path_prefix)
+        for row in list_dir(folder_id):
             media_id = str(row.get("media_id") or "")
             if not media_id:
                 continue
             title = str(row.get("title") or "")
             media_type = int(row.get("media_type") or 0)
             if media_type == FOLDER_TYPE:
-                # 文件夹条目：list_knowledge 里也会出现，不重复收录
+                if media_id in folders:
+                    continue
+                folders[media_id] = {
+                    "name": title,
+                    "folder_id": media_id,
+                    "parent_id": folder_id,
+                    "path": f"{path_prefix}{title}",
+                    "depth": depth,
+                }
+                if protected:
+                    protected_folders += 1
+                walk(media_id, f"{path_prefix}{title} / ", depth + 1)
+                continue
+            # 内容条目
+            if protected:
+                # 用户区：只记 id 计数，不记标题、不落镜像
+                protected_ids.add(media_id)
                 continue
             items[media_id] = {
                 "title": title,
@@ -117,16 +172,16 @@ def pull_remote(kb_id: str) -> tuple[dict[str, dict], dict[str, dict]]:
                 "path": path_prefix,
             }
 
-    # 根级条目
     walk("", "")
-    for fid, meta in folders.items():
-        walk(fid, meta.get("path", ""))
 
-    return items, folders
+    print(f"  遍历完成：{len(folders)} 个夹 / 我们区 {len(items)} 条内容 / "
+          f"受保护区 {len(protected_ids)} 条", flush=True)
+    return items, folders, protected_ids
 
 
 def reconcile(kb_id: str, *, dry_run: bool) -> dict:
-    items, folders = pull_remote(kb_id)
+    items, folders, protected_ids = pull_remote(kb_id)
+    protected_count = len(protected_ids)
 
     conn = sqlite3.connect(DB, timeout=60)
     conn.row_factory = sqlite3.Row
@@ -181,12 +236,20 @@ def reconcile(kb_id: str, *, dry_run: bool) -> dict:
         ]
 
         # 本地有、远端已删 → 标「远端已删」（不物理删）
-        remote_ids = set(items)
+        #
+        # ⚠️ 比对基准必须是**远端全部 id**（我们区 + 受保护区），
+        # 不能只用我们区的 items。否则本地镜像表里上一轮灌进去的
+        # 用户区条目会被误判成「远端已删」——实测报出 505 条，
+        # 而实际上那些文件好好地在用户目录里。
+        remote_ids = set(items) | protected_ids
         gone = [
             {"media_id": mid, "title": row["title"]}
             for mid, row in local.items()
             if mid not in remote_ids
         ]
+        # 用户区在本地镜像表里的行数（历史灌入的）——单列，不算「丢失」
+        protected_local_rows = sum(
+            1 for mid in local if mid in protected_ids)
         if gone and not dry_run:
             for g in gone:
                 conn.execute(
@@ -194,10 +257,9 @@ def reconcile(kb_id: str, *, dry_run: bool) -> dict:
                     (store.utc_now(), g["media_id"]))
             conn.commit()
 
-        # 受保护区的统计（只报数量，不列标题）
-        protected_count = sum(
-            1 for meta in items.values() if _is_protected_path(meta["path"]))
-
+        # 受保护区的统计（只报数量，不列标题）。
+        # 数量由 pull_remote 单独数出来（受保护区条目不进 items，
+        # 见 pull_remote 里的提速说明）。
         local_titles = _local_volume_titles()
         remote_titles = {meta["title"] for meta in items.values() if meta["title"]}
 
@@ -213,6 +275,9 @@ def reconcile(kb_id: str, *, dry_run: bool) -> dict:
             "orphans": orphans[:50],
             "gone_count": len(gone),
             "gone": gone[:50],
+            "protected_local_rows": protected_local_rows,
+            "protected_local_rows_note":
+                "本地镜像表里属于用户资料区的行（历史灌入），远端都在，不算丢失",
             "duplicate_groups": len(dup_groups),
             "duplicates": [
                 {"title": t, "count": len(ids), "media_ids": ids}
@@ -237,6 +302,9 @@ def print_summary(report: dict) -> None:
           f"（{report['protected_note']}）")
     print(f"远端有本地无    {report['orphan_count']}  ← 本地台账没记过")
     print(f"本地有远端无    {report['gone_count']}  ← 远端已被人工删除")
+    if report.get("protected_local_rows"):
+        print(f"用户区镜像行    {report['protected_local_rows']}  "
+              f"（{report['protected_local_rows_note']}）")
     print(f"同名重复组      {report['duplicate_groups']}  ← 需要人工决定保留哪个"
           f"（已排除用户资料区的 {report.get('protected_duplicate_groups_excluded', 0)} 组）")
     missing = report["local_titles_not_on_remote"]
