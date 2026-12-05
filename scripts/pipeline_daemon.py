@@ -431,6 +431,22 @@ def count_pending() -> tuple[int, int, int]:
         conn.close()
 
 
+def count_pending_rewrite() -> int:
+    """待重写摘要数（Q70：质检 suspect → 重写 → 再质检）。
+
+    必须调 store.count_rewrites，**不能在这里另写 SQL**：
+    口径一旦和 claim_rewrites 分叉，就会出现「触发器看到有活、
+    子脚本却认领不到」或反过来的空转。
+    """
+    if not DB.exists():
+        return 0
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        return store.count_rewrites(conn)
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------- 健康检查
 
 
@@ -687,6 +703,7 @@ def write_progress_report(round_no: int) -> None:
         cur.execute("select coalesce(sum(chars),0) from transcripts where status='ok'")
         total_chars = cur.fetchone()[0]
         to_polish, to_summarize = _stage_counts(conn)
+        to_rewrite = store.count_rewrites(conn)
         conn.close()
 
         ok = item_stats.get("ok", 0)
@@ -696,7 +713,7 @@ def write_progress_report(round_no: int) -> None:
         failed = item_stats.get("failed", 0)
         pending = item_stats.get("not_requested", 0)
         processed = ok + empty + skipped
-        pending_all = (pending + to_polish + to_summarize
+        pending_all = (pending + to_polish + to_summarize + to_rewrite
                        + count_pending_images() + count_pending_keyframes()
                        + count_pending_faith())
 
@@ -717,6 +734,7 @@ def write_progress_report(round_no: int) -> None:
                 ["待转录", f"{pending} 条", f"含标记失败 {failed} 条"],
                 ["待纠错", f"{to_polish} 条", "模型改写正文"],
                 ["待摘要", f"{to_summarize} 条", "写索引卡片"],
+                ["待重写", f"{to_rewrite} 条", "摘要被判可疑，用纠错后正文重写"],
                 ["待图片OCR", f"{count_pending_images()} 条", "图集文字"],
                 ["待关键帧", f"{count_pending_keyframes()} 条", "视频画面补信息"],
                 ["待忠实度抽检", f"{count_pending_faith()} 条", "10% 抽样校验"],
@@ -814,13 +832,14 @@ def run(args: argparse.Namespace) -> int:
             return 1
 
         to_transcribe, to_polish, to_summarize = count_pending()
+        to_rewrite = count_pending_rewrite()
         to_images = count_pending_images()
         to_keyframes = count_pending_keyframes()
         to_faith = count_pending_faith()
         round_no += 1
         log(f"第 {round_no} 轮：待转录 {to_transcribe} 条，待纠错 {to_polish} 条，"
-            f"待摘要 {to_summarize} 条，待图片OCR {to_images} 条，待关键帧 {to_keyframes} 条，"
-            f"待忠实度抽检 {to_faith} 条")
+            f"待摘要 {to_summarize} 条，待重写 {to_rewrite} 条，待图片OCR {to_images} 条，"
+            f"待关键帧 {to_keyframes} 条，待忠实度抽检 {to_faith} 条")
 
         # 每轮自检：口径漂移是最隐蔽的 bug 类型，挂进主循环能自动发现
         selfcheck_msg = run_selfcheck()
@@ -828,6 +847,7 @@ def run(args: argparse.Namespace) -> int:
             log(selfcheck_msg)
 
         if (to_transcribe == 0 and to_polish == 0 and to_summarize == 0
+                and to_rewrite == 0
                 and to_images == 0 and to_keyframes == 0 and to_faith == 0
                 and count_pending_filter() == 0):
             # 全部加工完成：先重建卷（新字段/新OCR内容进 md），再退出。
@@ -904,7 +924,7 @@ def run(args: argparse.Namespace) -> int:
                 log("图片OCR本轮无进展")
 
         _, to_polish, _ = count_pending()
-        ollama_alert = check_ollama() if (to_polish or to_summarize) else None
+        ollama_alert = check_ollama() if (to_polish or to_summarize or to_rewrite) else None
         if ollama_alert:
             log(f"⚠ 告警：{ollama_alert}")
         if to_polish > 0 and not ollama_alert:
@@ -918,16 +938,26 @@ def run(args: argparse.Namespace) -> int:
             else:
                 log("纠错本轮无进展")
 
+        # Q70 重写闭环：判 suspect 的摘要靠 summarize_batch 用纠错后正文重写。
+        # 这批条目**本来就都有 ok 摘要**，不会被 count_pending 算作「待摘要」——
+        # 只看 to_summarize 的话，触发器从上线起就没看过重写队列（Q70 断在触发器）。
         _, _, to_summarize = count_pending()
-        if to_summarize > 0 and not ollama_alert:
+        to_rewrite_now = count_pending_rewrite()
+        if (to_summarize > 0 or to_rewrite_now > 0) and not ollama_alert:
             rc = call("summarize_batch.py", "--limit", "400", "--max-minutes", str(args.summarize_minutes))
             any_call_ok = any_call_ok or rc == 0
-            _, after, _ = count_pending()
-            if after < to_summarize:
+            _, after_sum, _ = count_pending()
+            after_rw = count_pending_rewrite()
+            if after_sum < to_summarize:
                 progressed = True
-                log(f"摘要推进 {to_summarize - after} 条，剩余 {after} 条")
-            else:
-                log("摘要本轮无进展")
+                log(f"摘要推进 {to_summarize - after_sum} 条，剩余 {after_sum} 条")
+            if after_rw < to_rewrite_now:
+                progressed = True
+                log(f"重写推进 {to_rewrite_now - after_rw} 条，剩余 {after_rw} 条")
+            if after_sum >= to_summarize and after_rw >= to_rewrite_now:
+                # 重写后仍 suspect 会重新打标记、次数 +1，计数暂时不降；
+                # 次数到 MAX_REWRITE 后才退出队列（转人工），所以不会无限空转。
+                log("摘要/重写本轮无进展")
 
         # 摘要忠实度抽检：10% 抽样验证摘要没有编造原文没有的内容。
         # suspect 由 build_kb 挪进待复核卷，不混主卷。跟着摘要阶段跑。

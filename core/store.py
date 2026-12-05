@@ -917,20 +917,49 @@ def clear_needs_rewrite(conn: sqlite3.Connection, uid: str) -> None:
     conn.commit()
 
 
+# 重写候选的**唯一口径**：认领（claim_rewrites）、计数（count_rewrites）、
+# 守护触发器（pipeline_daemon.count_pending_rewrite）必须共用这一句。
+# 历史上这三处各写各的，导致「标记了但没人取」和「取到了但触发器不看」两种断链。
+_REWRITE_WHERE = (
+    "s.needs_rewrite = 1 "
+    "and coalesce(s.rewrite_attempts, 0) < ? "
+    "and t.status = 'ok' and t.chars > 0 "
+    "and coalesce(i.keep_status, '') != 'drop'"
+)
+
+
 def claim_rewrites(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
     """取出待重写的条目（needs_rewrite=1 且没超次数）。
 
     返回的条目会被 summarize_batch 用**纠错后正文**重写。
+    keep_status='drop' 的条目不再重写——它们不进 kb，重写只是白烧 GPU。
     """
     rows = conn.execute(
         "select s.uid, s.native_id, s.summary, s.rewrite_attempts "
-        "from summaries s join transcripts t on t.uid = s.uid "
-        "where s.needs_rewrite = 1 and s.rewrite_attempts < ? "
-        "and t.status = 'ok' and t.chars > 0 "
-        "order by s.rewrite_attempts, s.uid limit ?",
+        "from summaries s "
+        "join transcripts t on t.uid = s.uid "
+        "join items i on i.uid = s.uid "
+        f"where {_REWRITE_WHERE} "
+        "order by coalesce(s.rewrite_attempts, 0), s.uid limit ?",
         (MAX_REWRITE, max(1, int(limit))),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def count_rewrites(conn: sqlite3.Connection) -> int:
+    """待重写候选数（口径与 claim_rewrites 完全一致）。
+
+    守护用这个数决定「要不要跑摘要环节」：只看「从未摘要」的条目时，
+    已有 ok 摘要但被判 suspect 的重写候选永远不会被触发（Q70 闭环断在触发器）。
+    """
+    row = conn.execute(
+        "select count(*) from summaries s "
+        "join transcripts t on t.uid = s.uid "
+        "join items i on i.uid = s.uid "
+        f"where {_REWRITE_WHERE}",
+        (MAX_REWRITE,),
+    ).fetchone()
+    return int(row[0] if row else 0)
 
 
 def bump_rewrite_attempts(conn: sqlite3.Connection, uid: str) -> int:

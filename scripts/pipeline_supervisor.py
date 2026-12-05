@@ -34,6 +34,7 @@ import proc_flags  # noqa: E402  统一的无窗口启动方式，见 proc_flags
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from core.failure_class import classify_failure  # noqa: E402  Q50 失败三分类
+from core import store  # noqa: E402  重写队列唯一口径（count_rewrites）
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 LOG_FILE = ROOT / "logs" / "supervisor.log"
@@ -121,11 +122,16 @@ def pending_counts() -> dict[str, int]:
             "and image_urls != '' and image_urls is not null "
             "and (image_ocr_status = '' or image_ocr_status is null)"
         ).fetchone()[0]
+        # 待重写：判 suspect 的摘要（都有 ok 摘要，所以 summarize 计数看不到它们）。
+        # 必须走 store.count_rewrites 这个唯一口径——看护若漏了它，会在重写
+        # 队列还有 384 条时宣布「全部待办清零」并停掉看护（2026-12-06 实测）。
+        to_rewrite = store.count_rewrites(conn)
         return {
             "transcribe": int(to_transcribe),
             "failed": int(failed),
             "polish": int(to_polish),
             "summarize": int(to_summarize),
+            "rewrite": int(to_rewrite),
             "images": int(to_images),
         }
     finally:
@@ -134,7 +140,7 @@ def pending_counts() -> dict[str, int]:
 
 def has_work(counts: dict[str, int]) -> bool:
     return bool(counts["transcribe"] or counts["polish"]
-                or counts["summarize"] or counts["images"])
+                or counts["summarize"] or counts["rewrite"] or counts["images"])
 
 
 def reset_failed_for_retry() -> int:
@@ -156,6 +162,7 @@ def reset_failed_for_retry() -> int:
       terminal  终态 → **不重试**
     """
     conn = sqlite3.connect(DB, timeout=30)
+    conn.row_factory = sqlite3.Row   # 下面按列名取 uid/error；tuple 索引会 TypeError
     try:
         rows = conn.execute(
             "select t.uid, t.error from transcripts t "
@@ -323,7 +330,8 @@ def main() -> int:
             log(f"第 {waves_used}/{retry_waves} 波重试：{n} 条失败转录重置回待转录")
 
         run_started = time.time()
-        before = counts["transcribe"] + counts["failed"] + counts["polish"] + counts["summarize"] + counts["images"]
+        before = (counts["transcribe"] + counts["failed"] + counts["polish"]
+                  + counts["summarize"] + counts["rewrite"] + counts["images"])
         proc = start_daemon()
         rc: int | None = None
         # 等 daemon 起来并持有端口，之后由它自己干活；它退出（或被看护循环

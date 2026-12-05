@@ -44,6 +44,9 @@ DB = ROOT / "config" / "state" / "catalog.sqlite3"
 LOG_DIR = ROOT / "logs"
 sys.stdout.reconfigure(encoding="utf-8")
 
+sys.path.insert(0, str(ROOT))
+from core import store  # noqa: E402  待重写口径唯一来源（与守护/看护共用）
+
 CLOUD_ENDPOINT = "https://douyin-kb-admin.app.workbuddy.host"
 CLOUD_KEY = "wbpk_XwqGmW7zA25MSYh9jmIuEK_zimQFJ7oE5vhMn7l2Pnu0M7hPoAHILVs"
 
@@ -74,6 +77,9 @@ def collect_counts(conn: sqlite3.Connection) -> dict[str, int]:
             select count(*) from transcripts t join items i on i.uid=t.uid
             where t.status='ok' and t.chars>0 and coalesce(i.keep_status,'')!='drop'
               and not exists (select 1 from summaries s where s.uid=t.uid and s.status='ok')"""),
+        # 待重写：判 suspect 的摘要。这批都有 ok 摘要，上面的「待摘要」看不到它们，
+        # 所以必须单列——否则面板显示待办 0 而守护在跑重写，人无法判断进度。
+        "待重写": store.count_rewrites(conn),
         "待价值审查": _scalar(conn, """
             select count(*) from items
             where (keep_status='' or keep_status is null)
@@ -233,7 +239,8 @@ def build_snapshot() -> dict:
     finally:
         conn.close()
     counts = snap["counts"]
-    pending = sum(counts[k] for k in ("待转录", "待纠错", "待摘要", "待忠实度抽检", "待关键帧"))
+    pending = sum(counts[k] for k in ("待转录", "待纠错", "待摘要", "待重写",
+                                      "待忠实度抽检", "待关键帧"))
     snap["message"] = (
         f"待办 {pending} 条｜已转录 {counts['已转录']}｜已摘要 {counts['已摘要']}"
         f"｜待复核 {counts['待复核']}"

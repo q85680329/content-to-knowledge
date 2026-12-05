@@ -658,10 +658,13 @@ def check_q70_rewrite_loop() -> None:
             """, (store.MAX_REWRITE,)).fetchone()[0])
         n_flagged = int(conn.execute(
             "select count(*) from summaries where needs_rewrite = 1").fetchone()[0])
-        # 标了 needs_rewrite 却 claim 不到 = 标记与认领口径不一致
-        check("G14 needs_rewrite 标记与认领口径一致",
-              n_flagged - n_claimable == 0,
-              f"标记 {n_flagged} 条，可认领 {n_claimable} 条，差 {n_flagged - n_claimable}")
+        # 实际认领：用真函数取全量，验证「统计口径」与「认领函数」没有分叉。
+        # 不能只比两个 count——两个 count 各自写 SQL 的话，一起写错也照样「相等」。
+        claimed = len(store.claim_rewrites(conn, limit=1_000_000))
+        held = n_flagged - n_claimable  # 超次数 / 无正文 / 已 drop → 转人工，不再自动重写
+        check("G14 重写认领数与标记口径一致",
+              claimed == n_claimable,
+              f"标记 {n_flagged} 条 = 可认领 {n_claimable} + 转人工 {held}；实际认领 {claimed} 条")
     finally:
         conn.close()
 
@@ -683,6 +686,53 @@ def check_q70_rewrite_loop() -> None:
               bool(rewrites), f"选出 {len(rewrites)} 条重写候选（共 {len(rows)} 条）")
     finally:
         conn.close()
+
+    # 触发器：重写候选**本来就都有 ok 摘要**，所以 count_pending 的
+    # 「待摘要」永远是 0 —— 守护若只看 to_summarize，这批条目永远不会被跑。
+    # G14/G15 验证的是「能取到」，这里验证「主循环真的会去看」。
+    spec2 = importlib.util.spec_from_file_location(
+        "_pd_probe", str(ROOT / "scripts" / "pipeline_daemon.py"))
+    pd = importlib.util.module_from_spec(spec2)
+    try:
+        spec2.loader.exec_module(pd)
+    except Exception as exc:  # noqa: BLE001
+        check("G16 守护模块可导入", False, f"{type(exc).__name__}: {exc}")
+        return
+    conn = ro()
+    try:
+        direct = store.count_rewrites(conn)
+    finally:
+        conn.close()
+    via_daemon = pd.count_pending_rewrite()
+    check("G16 守护能看到重写队列（Q70 触发器接通）",
+          via_daemon == direct,
+          f"守护计数 {via_daemon} 条，库内口径 {direct} 条")
+
+    src = (ROOT / "scripts" / "pipeline_daemon.py").read_text(encoding="utf-8")
+    wired = ("to_rewrite == 0" in src and "to_rewrite_now > 0" in src)
+    check("G17 守护空转判定与摘要触发都接了待重写", wired,
+          "" if wired else "主循环没把 to_rewrite 接进空转判定或摘要触发条件")
+
+    # 看护侧同款：has_work() 漏掉 rewrite 时，看护会在重写队列还有几百条时
+    # 宣布「全部待办清零」、停掉看护并退出（2026-12-06 实测，重写队列 384 条）。
+    spec3 = importlib.util.spec_from_file_location(
+        "_ps_probe", str(ROOT / "scripts" / "pipeline_supervisor.py"))
+    ps = importlib.util.module_from_spec(spec3)
+    try:
+        spec3.loader.exec_module(ps)
+    except Exception as exc:  # noqa: BLE001
+        check("G18 看护模块可导入", False, f"{type(exc).__name__}: {exc}")
+        return
+    counts = ps.pending_counts()
+    has_rewrite_key = "rewrite" in counts
+    same = has_rewrite_key and counts["rewrite"] == direct
+    check("G18 看护待办口径包含重写队列且与库一致",
+          bool(same),
+          f"看护 rewrite 计数 {counts.get('rewrite')} 条，库内 {direct} 条")
+    if direct > 0:
+        ok_work = ps.has_work(counts)
+        check("G19 有重写待办时看护不会误判完工", ok_work,
+              "" if ok_work else "has_work() 为假，看护会提前停掉")
 
 
 def check_port_semantics() -> None:
