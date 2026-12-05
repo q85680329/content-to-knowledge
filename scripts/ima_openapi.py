@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -97,6 +98,22 @@ class ImaError(RuntimeError):
 RETRY_CODES = {3, 500, 502, 503, 504, -1, 200001}
 MAX_ATTEMPTS = 4
 
+# 频控退避：ima 对同一账号的调用频率有硬限制，密集连打会 200001。
+# 单进程内做最小间隔节流，递归扫目录这类连续请求才不会被顶掉。
+_MIN_INTERVAL = float(os.environ.get("IMA_MIN_INTERVAL", "0.4"))
+_last_call_at = 0.0
+_throttle_lock = threading.Lock()
+
+
+def _throttle() -> None:
+    global _last_call_at
+    with _throttle_lock:
+        now = time.monotonic()
+        wait = _MIN_INTERVAL - (now - _last_call_at)
+        if wait > 0:
+            time.sleep(wait)
+        _last_call_at = time.monotonic()
+
 
 def call(path: str, body: dict[str, Any], *, timeout: int = 60) -> dict[str, Any]:
     """发一个 POST，返回 data 字段。非 0 业务码抛 ImaError。"""
@@ -105,6 +122,8 @@ def call(path: str, body: dict[str, Any], *, timeout: int = 60) -> dict[str, Any
         raise ImaError(
             path, "credential", "缺少凭证：需要 ima-openapi-clientid 与 ima-openapi-apikey 两个值"
         )
+
+    _throttle()
 
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
     headers = {
@@ -123,12 +142,23 @@ def call(path: str, body: dict[str, Any], *, timeout: int = 60) -> dict[str, Any
                 raw = resp.read().decode("utf-8", "ignore")
                 parsed = json.loads(raw)
         except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", "ignore")
+            try:
+                raw = exc.read().decode("utf-8", "ignore")
+            except OSError as read_exc:
+                # 读错误响应体时连接也可能被重置，别让它变成裸异常
+                last = read_exc
+                if attempt < MAX_ATTEMPTS:
+                    time.sleep(1.5 * attempt)
+                    continue
+                raise ImaError(path, "network", f"{type(read_exc).__name__}: {read_exc}") from read_exc
             try:
                 parsed = json.loads(raw)
             except json.JSONDecodeError:
                 raise ImaError(path, exc.code, raw[:200]) from exc
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+            # OSError 必须显式列出：连接在读响应阶段被重置时抛的是
+            # ConnectionResetError（属 OSError，不属 URLError），
+            # 漏掉它会让一次网络抖动直接打断整条链路。
             last = exc
             if attempt < MAX_ATTEMPTS:
                 time.sleep(1.5 * attempt)
@@ -145,8 +175,9 @@ def call(path: str, body: dict[str, Any], *, timeout: int = 60) -> dict[str, Any
 
         if code in RETRY_CODES and attempt < MAX_ATTEMPTS:
             last = ImaError(path, code, msg)
-            # 频控要退得久一点，普通抖动 1.5s 起够了
-            time.sleep(3.0 * attempt if code == 200001 else 1.5 * attempt)
+            # 频控要退得久一点（按次翻倍），普通抖动 1.5s 起够了
+            time.sleep(min(30.0, 5.0 * (2 ** (attempt - 1))) if code == 200001
+                       else 1.5 * attempt)
             continue
         raise ImaError(path, code, msg)
 
@@ -215,33 +246,69 @@ def check_repeated_names(kb_id: str, names: list[str], folder_id: str = "") -> d
 # ---------------------------------------------------------------- 文件夹
 #
 # 官方文档没写这三个端点，是实测打出来的（2026-12-03）：
-#   create_folder      {knowledge_base_id, name}                     -> {media_id}
+#   create_folder      {knowledge_base_id, name, folder_id?}         -> {media_id}
 #   rename_knowledge   {knowledge_base_id, media_id, name}            -> {}
 #   move_knowledge     {src_knowledge_base_id, dst_knowledge_base_id,
 #                       media_id, dst_folder_id}                      -> {}
 #
-# 三条实测到的硬约束，设计结构时必须先认：
+# 四条实测到的硬约束，设计结构时必须先认：
 #   1. 没有 delete。建错的文件夹删不掉，只能改名重用。
-#   2. 只有一级。parent_folder_id / parent_media_id / parent_id / pid 全部被忽略，
-#      建出来的夹一律落在根目录。所以层级只能靠「名字前缀」表达。
-#   3. move_knowledge 对文件夹无效（返回成功但不动），对文件是否有效尚未验证。
+#   2. **支持多级**（2026-12-05 20:15 更正）。父参数只认 `folder_id`：
+#      `parent_folder_id` / `parent_media_id` / `parent_id` / `pid` 四个名字
+#      全部被忽略（建出来一律落根目录），此前「ima 只能一级夹」的结论是错的。
+#      正确写法是 create_folder{knowledge_base_id, name, folder_id: 父夹id}，
+#      已实测建到第三级成功。
+#   3. move_knowledge 对文件夹无效（返回 220001 不支持文件夹），对文件有效。
+#   4. rename_knowledge 对文件夹有效——这是唯一能把误建的夹「归位」的手段。
 
 
 FOLDER_TYPE = 99
 
 
-def list_folders(kb_id: str) -> dict[str, str]:
-    """根目录下的文件夹，返回 {名字: folder_id}。"""
+def list_folders(kb_id: str, folder_id: str = "") -> dict[str, str]:
+    """列出某目录下的文件夹，返回 {名字: folder_id}。folder_id 留空表示根目录。"""
     out: dict[str, str] = {}
-    for item in list_knowledge(kb_id):
+    for item in list_knowledge(kb_id, folder_id=folder_id, limit=50):
         if item.get("media_type") == FOLDER_TYPE:
             out[str(item.get("title"))] = str(item.get("media_id"))
     return out
 
 
-def create_folder(kb_id: str, name: str) -> str:
-    """建一个根级文件夹，返回 folder_id。同名会报 220001。"""
-    data = call(f"{WIKI}/create_folder", {"knowledge_base_id": kb_id, "name": name})
+def list_folder_tree(kb_id: str, root_id: str = "") -> list[dict[str, Any]]:
+    """递归列出全部文件夹（含层级路径），返回按深度排序的列表。
+
+    每项：{name, folder_id, parent_id, path, depth}。path 用 ' / ' 连接，
+    便于在日志和 JSON 台账里看清真实归属（根目录的 path 就是文件夹名）。
+    """
+    tree: list[dict[str, Any]] = []
+
+    def walk(parent_id: str, prefix: str, depth: int) -> None:
+        if depth > 8:          # 防御：远端若出现环，别把进程挂死
+            return
+        for name, fid in sorted(list_folders(kb_id, parent_id).items()):
+            path = f"{prefix}{name}"
+            tree.append({
+                "name": name,
+                "folder_id": fid,
+                "parent_id": parent_id,
+                "path": path,
+                "depth": depth,
+            })
+            walk(fid, f"{path} / ", depth + 1)
+
+    walk(root_id, "", 0)
+    return tree
+
+
+def create_folder(kb_id: str, name: str, parent_id: str = "") -> str:
+    """建文件夹，返回 folder_id。parent_id 非空则建在该夹之下（子夹）。
+
+    同名会报 220001；parent_id 非空时同名判断的作用域是那个父夹。
+    """
+    body: dict[str, Any] = {"knowledge_base_id": kb_id, "name": name}
+    if parent_id:
+        body["folder_id"] = parent_id
+    data = call(f"{WIKI}/create_folder", body)
     return str(data.get("media_id") or "")
 
 
@@ -254,7 +321,8 @@ def move_knowledge(src_kb: str, media_ids: list[str] | str, dst_folder_id: str,
                    dst_kb: str = "") -> dict[str, Any]:
     """移动条目（可批量）。**必须用 infos 数组形状**——2026-12-05 实测：
     单数 media_id 会被静默忽略（返回 move_results:{} 但条目不动）；
-    infos:[{"media_id":...}] 才真移。对文件/笔记有效，对文件夹无效。
+    infos:[{"media_id":...}] 才真移。对文件/笔记有效；
+    **对文件夹无效（返回 220001 不支持文件夹）**，夹只能靠 rename 归位。
     返回 {media_id: {ret_code, err_msg}}，调用方应检查 ret_code。"""
     if isinstance(media_ids, str):
         media_ids = [media_ids]
@@ -269,8 +337,22 @@ def move_knowledge(src_kb: str, media_ids: list[str] | str, dst_folder_id: str,
     )
 
 
-def ensure_folder(kb_id: str, name: str, known: dict[str, str] | None = None) -> str:
-    """有就返回，没有就建。known 可传入一次扫描的结果，避免每次多打一次列表请求。"""
+def ensure_folder(kb_id: str, name: str, known: dict[str, str] | None = None,
+                  parent_id: str = "") -> str:
+    """有就返回，没有就建。
+
+    known 是**同一父目录下**的 {名字: folder_id} 缓存。parent_id 非空时表示
+    建子夹，此时 known 必须来自该父夹（作用域错了会误判已存在）。
+    """
+    if parent_id:
+        mapping = known if known is not None else list_folders(kb_id, parent_id)
+        if name in mapping:
+            return mapping[name]
+        folder_id = create_folder(kb_id, name, parent_id)
+        if known is not None:
+            known[name] = folder_id
+        return folder_id
+
     mapping = known if known is not None else list_folders(kb_id)
     if name in mapping:
         return mapping[name]

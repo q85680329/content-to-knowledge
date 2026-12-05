@@ -110,11 +110,11 @@ SLOT_BUY_TOOL = 17
 SLOT_OTHER = 20            # 装「条数不够单独建夹」的小领域，也留给以后的新平台溢出
 SLOT_REVIEW = 29           # 待复核隔离卷：幻觉/摘要抽检不合格的条目，不混入主卷
 
-# 夹名必须逐字匹配远端已存在的夹，差一个字就会建出同义重复夹（ima 删不掉）。
-# 远端实测：11-AI与效率 / 12-音乐与乐器 / 13-数码与工具 / 17-购物与种草。
+# 二级分类名（ima 里是「抖音」平台夹下的子夹）。带序号由 Folder.folder_name 拼。
+# 注意：这些夹建出来删不掉，只能改名重用，所以拼写一次定死。
 GROUP_TITLE = {
-    "AI与效率": "AI与效率",
-    "音乐乐器": "音乐与乐器",   # 远端用的是「与」，不是「音乐乐器」
+    "AI与效率": "AI 与效率",
+    "音乐乐器": "音乐与乐器",
     "数码与工具": "数码与工具",
     "设计与影像": "设计与影像",
     "生活与形象": "生活与形象",
@@ -122,8 +122,8 @@ GROUP_TITLE = {
     "影视与读书": "影视与读书",
     "体育与竞技": "体育与竞技",
 }
-# 17 号在远端叫「购物与种草」，沿用原名，避免同一件东西建出两个夹
-NAME_BUY_TOOL = "17-抖音-购物与种草"
+# 17 号沿用旧名「购物与种草」，避免同义重复夹（ima 删不掉夹）
+NAME_BUY_TOOL = "购物与种草"
 
 GROUP_DESC = {
     "AI与效率": "大模型、智能体、编程、自动化工作流与效率工具",
@@ -422,20 +422,28 @@ def split_volumes(entries: list[tuple[dict, dict, str, str]]) -> list[list[tuple
         return []
     volumes_needed = max(
         math.ceil(len(entries) / MAX_ENTRIES),
-        math.ceil(total / MAX_BYTES),
+        # 留 10% 余量：ceil(total/MAX_BYTES) 在总字节贴着上限时会少算一卷
+        # （实测 586KB/300KB → 2 卷，但逐条累加后 2 卷装不下，实际切出 88/196/1，
+        #  末卷只剩 1 条）。宁可多一卷，也别留一卷没法用。
+        math.ceil(total / (MAX_BYTES * 0.9)),
         1,
     )
     target = total / volumes_needed
+    # 条数也要均分。只按字节贪心会让「前两卷撑满上限、最后一卷只剩 1 条」
+    # （实测：数码与工具 285 条切成 88/196/1），末卷在 ima 上几乎不可用。
+    target_n = len(entries) / volumes_needed
 
     volumes: list[list[tuple[dict, dict, str]]] = []
     current: list[tuple[dict, dict, str]] = []
     current_bytes = 0
     for item, size in zip(entries, sizes):
         hard_limit = current and (len(current) >= MAX_ENTRIES or current_bytes + size > MAX_BYTES)
-        # 越过目标的一半就切，且给后面的卷留够位置
+        # 以**条数**均衡为主。字节上限交给 hard_limit 兜底就够了——
+        # 再加一条字节 soft_limit 只会让它提前切，末卷反而变肥
+        # （实测 音乐与乐器 曾切出 80/69/131/131/217，末卷 217 条）。
         soft_limit = (
             current
-            and current_bytes + size / 2 > target
+            and len(current) + 1 > target_n * 1.05
             and len(volumes) < volumes_needed - 1
         )
         if hard_limit or soft_limit:
@@ -452,12 +460,33 @@ def split_volumes(entries: list[tuple[dict, dict, str, str]]) -> list[list[tuple
 
 
 class Folder:
-    def __init__(self, slot: int, name: str, desc: str):
+    """一个分类夹。
+
+    三层概念要分清（2026-12-05 20:15 重做）：
+      platform  一级：平台（抖音 / 微信 / B站…）——ima 里是根级文件夹
+      title     二级：分类名——ima 里是平台夹下的子文件夹
+      name      内部名 `{slot:02d}-{title}`——只用于本地文件名与台账
+    卷标题另算，见 volume_title()：`<分类名> · n/m`。
+    """
+
+    def __init__(self, slot: int, title: str, desc: str, platform: str = "抖音"):
         self.slot = slot
-        self.name = name
+        self.title = title
+        self.platform = platform
         self.desc = desc
         self.entries: list[tuple[dict, dict]] = []   # (row, extra)
         self.volumes: list[dict] = []
+
+    @property
+    def name(self) -> str:
+        """内部名。本地文件名与台账用它，不带平台（平台已由父夹表达）。"""
+        return f"{self.slot:02d}-{self.title}"
+
+    @property
+    def folder_name(self) -> str:
+        """ima 二级夹名。两位号控排序——ima 夹列表按创建时间倒序，
+        纯中文名排序不可控，而建夹不可逆、夹也不能移动，只能靠号段稳定。"""
+        return f"{self.slot:02d} {self.title}"
 
     @property
     def count(self) -> int:
@@ -511,17 +540,17 @@ def junk_reason(row: dict) -> str:
 
 def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list[dict], list[dict]]:
     folders: dict[int, Folder] = {
-        GROUP_SLOT[g]: Folder(
-            GROUP_SLOT[g], f"{GROUP_SLOT[g]}-抖音-{GROUP_TITLE.get(g, g)}", GROUP_DESC[g]
-        )
+        GROUP_SLOT[g]: Folder(GROUP_SLOT[g], GROUP_TITLE.get(g, g), GROUP_DESC[g])
         for g in GROUP_SLOT
     }
     folders[SLOT_BUY_TOOL] = Folder(SLOT_BUY_TOOL, NAME_BUY_TOOL, DESC_BUY_TOOL)
+    # 待复核卷是根级隔离夹，不挂在平台夹下——它跨平台，装在「抖音」里会误导
     folders[SLOT_REVIEW] = Folder(
-        SLOT_REVIEW, f"{SLOT_REVIEW}-抖音-待复核",
+        SLOT_REVIEW, "待复核",
         "自动质检标记的待复核条目（转录疑似幻觉、纠错数字漂移、摘要忠实度抽检不合格）。"
         "标记不删除，人工逐条确认后：没问题就把 items/transcripts 的标记状态改回，"
         "下次重建自然回主卷；有问题直接 keep_status 改 drop。",
+        platform="",
     )
 
     spill: list[tuple[dict, dict]] = []   # 条数不足 MIN_GROUP 的领域，最后并进 20
@@ -579,7 +608,7 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
             del folders[slot]
 
     if spill:
-        other = Folder(SLOT_OTHER, f"{SLOT_OTHER}-抖音-其他", DESC_OTHER)
+        other = Folder(SLOT_OTHER, "其他", DESC_OTHER)
         other.entries = spill
         folders[SLOT_OTHER] = other
 
@@ -617,12 +646,22 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
     return result, inbox, junk
 
 
+def volume_title(folder: Folder, index: int, total: int) -> str:
+    """卷标题：`<分类名> · n/m`。
+
+    分类已由二级夹表达，标题里仍保留分类名，是为了让搜索结果自解释、
+    卷跨夹移动不丢语义（卷名本身不再带平台与领域号）。
+    """
+    return f"{folder.title} · {index}/{max(1, total)}"
+
+
 def volume_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
     body_count = sum(1 for _, e, _, _ in vol["blocks"] if e.get("text"))
     head = [
-        f"# {folder.name}-{vol['index']}",
+        f"# {volume_title(folder, vol['index'], total_vols)}",
         "",
         f"> {folder.desc}",
+        f"> 平台：{folder.platform}｜分类：{folder.title}（第 {folder.slot:02d} 号）",
         f"> 本卷 {len(vol['blocks'])} 条（第 {vol['index']}/{total_vols} 卷），"
         f"其中 {body_count} 条带口播全文，其余为目录信息。",
         f"> 条目编号 = 领域号-稳定序号（如 12-0417），编号绑定条目不随增删变化；"
@@ -672,15 +711,15 @@ def print_report(folders: list[Folder], inbox: list[dict], junk: list[dict],
         print(f"剔除脏数据 {len(junk)} 条（{len(junk) / total * 100:.1f}%）—— {detail}")
     print()
 
-    print(f"{'文件夹':<26}{'条数':>6}{'卷':>4}{'字节':>10}{'全文':>6}  状态")
+    print(f"{'分类夹':<26}{'条数':>6}{'卷':>4}{'字节':>10}{'全文':>6}  状态")
     print("-" * 74)
     for folder in folders:
         size = sum(len(volume_markdown(folder, v, len(folder.volumes)).encode()) for v in folder.volumes)
         if remote is None:
             state = "—"
         else:
-            state = "已存在" if folder.name in remote else "新建"
-        print(f"{folder.name:<26}{folder.count:>6}{len(folder.volumes):>4}"
+            state = "已存在" if folder.folder_name in remote else "新建"
+        print(f"{folder.folder_name:<26}{folder.count:>6}{len(folder.volumes):>4}"
               f"{human_bytes(size):>10}{folder.with_body:>6}  {state}")
     print("-" * 74)
     total_bytes = sum(
@@ -694,14 +733,14 @@ def print_report(folders: list[Folder], inbox: list[dict], junk: list[dict],
     if demoted:
         print("\n【条数不足已合流】")
         for f in demoted:
-            print(f"  {f.name}（{f.count} 条 < {MIN_GROUP}）→ 并入 {SLOT_OTHER}-抖音-其他")
+            print(f"  {f.folder_name}（{f.count} 条 < {MIN_GROUP}）→ 并入 {SLOT_OTHER:02d} 其他")
 
     print("\n【卷明细】")
     for folder in folders:
         for vol in folder.volumes:
             b = sum(len(x[3].encode()) for x in vol["blocks"])
             body = sum(1 for _, e, _, _ in vol["blocks"] if e.get("text"))
-            print(f"  {folder.name}-{vol['index']}.md  "
+            print(f"  {volume_title(folder, vol['index'], len(folder.volumes))}  "
                   f"{len(vol['blocks']):>4} 条  {human_bytes(b):>8}  全文 {body}")
 
     if inbox:
@@ -763,25 +802,60 @@ def sync_volumes(
     failed: list[dict] = []
     stamp = lambda: datetime.now().isoformat(timespec="seconds")  # noqa: E731
 
+    # 一级平台夹只查一次；二级分类夹按平台缓存子夹列表，避免重复打远端
+    # （ima 有频控，请求量翻倍会直接顶到 200001）。
+    platform_ids: dict[str, str] = {}
+    child_cache: dict[str, dict[str, str]] = {}
+
     for folder in folders:
         if only and only not in folder.name:
             continue
-        folder_id = ima.ensure_folder(kb_id, folder.name, remote)
-        if folder.name not in (remote or {}):
-            created.append(folder.name)
+
+        # 待复核卷不进 ima：这些条目是质检判定为不可信的内容（疑似幻觉、
+        # 数字漂移、摘要不忠实）。ima 的语义检索是全库范围的，混进去会污染
+        # 正常答案。复核在本机控制台做（Q79 的 /api/review），不需要在 ima 看。
+        # 本地 md 照常生成（main 里的 export 分支独立），复核时仍可读。
+        if folder.slot == SLOT_REVIEW:
+            print(f"  - 跳过「{folder.folder_name}」"
+                  f"（待复核卷不进 ima，{folder.count} 条）")
+            continue
+
+        # 二级分类夹的父夹：平台夹（根级）。platform 为空的走根级隔离区。
+        if folder.platform:
+            if folder.platform not in platform_ids:
+                platform_ids[folder.platform] = ima.ensure_folder(
+                    kb_id, folder.platform, remote
+                )
+            parent_id = platform_ids[folder.platform]
+            child_known = child_cache.get(parent_id)
+            if child_known is None:
+                child_known = ima.list_folders(kb_id, parent_id)
+                child_cache[parent_id] = child_known
+            folder_id = ima.ensure_folder(
+                kb_id, folder.folder_name, child_known, parent_id=parent_id
+            )
+        else:
+            folder_id = ima.ensure_folder(kb_id, folder.folder_name, remote)
+
+        existed = folder.folder_name in (remote or {})
+        if folder.platform:
+            existed = existed or folder.folder_name in child_cache.get(parent_id, {})
+        if not existed:
+            created.append(folder.folder_name)
 
         # 拉一次该夹的现有标题，作为台账缺失时的兜底（历史手工上传的卷也在里面）
+        # limit 给 200：待复核夹可能有几百个卷，list_knowledge 内部会分页。
         known: dict[str, str] = {}
         try:
             for it in ima.list_knowledge(kb_id, folder_id=folder_id, limit=200):
                 if it.get("media_id"):
                     known[str(it.get("title") or "")] = str(it["media_id"])
         except ima.ImaError as exc:
-            print(f"  ! 读取「{folder.name}」条目失败：{exc}")
+            print(f"  ! 读取「{folder.folder_name}」条目失败：{exc}")
 
         for vol in folder.volumes:
             path = OUT_DIR / f"{folder.name}-{vol['index']}.md"
-            title = path.stem
+            title = volume_title(folder, vol["index"], len(folder.volumes))
             digest = _digest(path)
             record = state["volumes"].get(title) or {}
 
@@ -906,12 +980,19 @@ def main() -> int:
                 "folders": [
                     {
                         "slot": f.slot,
+                        "platform": f.platform,
+                        "title": f.title,
                         "name": f.name,
+                        "folder_name": f.folder_name,
                         "desc": f.desc,
                         "count": f.count,
                         "with_body": f.with_body,
                         "volumes": [
-                            {"file": f"{f.name}-{v['index']}.md", "count": len(v["blocks"])}
+                            {
+                                "file": f"{f.name}-{v['index']}.md",
+                                "title": volume_title(f, v["index"], len(f.volumes)),
+                                "count": len(v["blocks"]),
+                            }
                             for v in f.volumes
                         ],
                     }
