@@ -188,12 +188,47 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 )
 
 # Q82（2026-12-05）：schema 版本号与版本化迁移队列。
-# SCHEMA_VERSION 必须与 SCHEMA + MIGRATIONS 的最终形态一致；存量库
+# SCHEMA_VERSION 必须与 SCHEMA + 迁移的最终形态一致；存量库
 # （user_version=0）首次经 connect() 访问时补齐并盖章。之后每次改表：
 # SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
-SCHEMA_VERSION = 1
+# 注意：改表走 VERSIONED（SQLite 无 add column if not exists，同一条
+# alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
+SCHEMA_VERSION = 2
 
-VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = ()
+# Q59（2026-12-05）：稳定序号。编号 = 领域号 + seq（如 12-0417），
+# seq 建库时一次性分配、只增不改——插入新条目不再让后面全部后移。
+VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
+    (2, "alter table items add column seq integer"),
+    # seq 唯一性约束（部分索引：NULL 不参与，未分配的行不受限）
+    (2, "create unique index if not exists idx_items_seq on items(seq) "
+        "where seq is not null"),
+)
+
+
+def ensure_seq(conn: sqlite3.Connection) -> int:
+    """Q59：为 items 一次性分配稳定序号（只增不改）。
+
+    按 uid 排序分配保证确定性；已有 seq 的行绝不重排。新条目由
+    同步流程插入（seq 为空），下次 build 前调用本函数补齐。
+    返回本次新分配的条数。
+    """
+    row = conn.execute("select max(seq) from items").fetchone()
+    nxt = (row[0] or 0) + 1
+    changed = 0
+    for r in conn.execute("select uid from items where seq is null order by uid").fetchall():
+        for attempt in range(20):
+            try:
+                conn.execute("update items set seq=? where uid=?", (nxt, r["uid"]))
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or attempt == 19:
+                    raise
+                time.sleep(30)
+        nxt += 1
+        changed += 1
+    if changed:
+        conn.commit()
+    return changed
 
 
 def backup_database(db_path: Path, target: Path) -> None:

@@ -179,9 +179,11 @@ def load_rows() -> list[dict]:
     """从编目库重建条目清单，字段与旧的 rows.json 兼容，额外带 collected。"""
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
+    store.migrate(conn)
+    store.ensure_seq(conn)  # Q59：稳定序号，一次性分配、只增不改
     items = conn.execute(
-        "select uid, native_id, title, author, bucket, note_path, first_seen, source_url"
-        " from items"
+        "select uid, native_id, title, author, bucket, note_path, first_seen, "
+        "source_url, seq from items"
     ).fetchall()
     conn.close()
 
@@ -199,6 +201,9 @@ def load_rows() -> list[dict]:
             continue
         rows.append(
             {
+                "uid": it["uid"],
+                # Q59：稳定序号，编号 = 领域号-seq，与排序位置解耦
+                "seq": it["seq"],
                 "file": note_path.name if note_path else "",
                 "native_id": str(it["native_id"]),
                 "title": title,
@@ -334,9 +339,10 @@ def related_map(entries: list[tuple[dict, dict]], top: int = 3) -> dict[int, lis
 # ---------------------------------------------------------------- 渲染
 
 
-def render_entry(index: int, row: dict, extra: dict) -> str:
-    """一条收藏的正文块。有总结先给总结，再给口播原文——顺序影响检索权重。"""
-    lines = [f"### {index:04d}｜{row['title'].strip() or '（无标题）'}", ""]
+def render_entry(no: str, row: dict, extra: dict) -> str:
+    """一条收藏的正文块。有总结先给总结，再给口播原文——顺序影响检索权重。
+    Q59：no = 领域号-稳定seq（如 12-0417），不再用排序位置。"""
+    lines = [f"### {no}｜{row['title'].strip() or '（无标题）'}", ""]
 
     meta = [f"作者：{row.get('author') or '未知'}"]
     if row.get("collected"):
@@ -386,8 +392,9 @@ def render_entry(index: int, row: dict, extra: dict) -> str:
     if extra.get("evidence"):
         lines += ["", f"*依据：{extra['evidence']}，以上摘要为模型归纳，核对请看口播原文。*"]
     if extra.get("related"):
-        # 相关条目（Reor 自动关联思路）：命中一条后能顺藤摸到同主题的其余条目
-        lines += ["", f"**相关条目**：{'、'.join(f'#{n:04d}' for n in extra['related'])}"]
+        # 相关条目（Reor 自动关联思路）：命中一条后能顺藤摸到同主题的其余条目。
+        # Q59：引用的是稳定编号（领域号-seq），插入新条目后仍指向原条目。
+        lines += ["", f"**相关条目**：{'、'.join(f'#{n}' for n in extra['related'])}"]
 
     if extra.get("text"):
         body = extra["text"].strip()
@@ -402,13 +409,14 @@ def render_entry(index: int, row: dict, extra: dict) -> str:
     return "\n".join(lines)
 
 
-def split_volumes(entries: list[tuple[dict, dict, str]]) -> list[list[tuple[dict, dict, str]]]:
+def split_volumes(entries: list[tuple[dict, dict, str, str]]) -> list[list[tuple[dict, dict, str, str]]]:
     """切卷。先按上限算出「最少要几卷」，再均分。
 
     贪心填满 600 条会把 707 条切成 600+107——第二卷薄得没法用，
     检索时命中稀疏卷的机会也小。均分后两卷各 ~354 条，权重一致。
+    元组形状（Q59）：(row, extra, no, rendered)。
     """
-    sizes = [len(item[2].encode("utf-8")) for item in entries]
+    sizes = [len(item[3].encode("utf-8")) for item in entries]
     total = sum(sizes)
     if not entries:
         return []
@@ -577,6 +585,8 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
 
     # 卷内排序：先按用途分节（教程 → 工具 → 购物 → 未标注 → 灵感娱乐），
     # 节内「有正文优先 + 同作者相邻」。作者聚拢能让检索一次命中同一人的系列内容。
+    # Q59：条目编号 = 领域号-稳定 seq（如 12-0417），与排序位置解耦——
+    # 插入新条目只影响它自己，其余编号零变化。
     ordered = sorted(folders.values(), key=lambda f: f.slot)
     for folder in ordered:
         folder.entries.sort(
@@ -588,13 +598,15 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
                 pair[0].get("title") or "",
             )
         )
-        # 相关条目先按夹级序号算好，注入每条的 extra（渲染时按编号引用）
+        nos = [f"{folder.slot:02d}-{row['seq']:04d}" for row, _ in folder.entries]
+        # 相关条目按标签重叠算好后，翻译成稳定编号注入（Q59：按编号引用
+        # 不再随位置漂移，插入新条目后旧引用仍指向原条目）
         rmap = related_map(folder.entries)
         for i, (row, extra) in enumerate(folder.entries):
             if i in rmap:
-                extra["related"] = rmap[i]
-        blocks = [(row, extra, render_entry(i, row, extra))
-                  for i, (row, extra) in enumerate(folder.entries, 1)]
+                extra["related"] = [nos[j] for j in rmap[i] if 0 <= j < len(nos)]
+        blocks = [(row, extra, no, render_entry(no, row, extra))
+                  for (row, extra), no in zip(folder.entries, nos)]
         for vol_index, vol in enumerate(split_volumes(blocks), 1):
             folder.volumes.append({"index": vol_index, "blocks": vol})
 
@@ -606,28 +618,30 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
 
 
 def volume_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
-    body_count = sum(1 for _, e, _ in vol["blocks"] if e.get("text"))
+    body_count = sum(1 for _, e, _, _ in vol["blocks"] if e.get("text"))
     head = [
         f"# {folder.name}-{vol['index']}",
         "",
         f"> {folder.desc}",
         f"> 本卷 {len(vol['blocks'])} 条（第 {vol['index']}/{total_vols} 卷），"
         f"其中 {body_count} 条带口播全文，其余为目录信息。",
-        f"> 条目编号按全夹连续，卷内按用途分节、同作者相邻。",
+        f"> 条目编号 = 领域号-稳定序号（如 12-0417），编号绑定条目不随增删变化；"
+        f"卷内按用途分节、同作者相邻。",
         "",
         "## 本卷目录",
         "",
     ]
-    for number, (row, extra, _) in enumerate(vol["blocks"], 1):
+    for row, extra, no, _ in vol["blocks"]:
         mark = "〔全文〕" if extra.get("text") else ""
-        # 用全角空格而不是「.」：markdown 会把 001. 解析成有序列表，编号被重排成 1.
-        head.append(f"{number:03d}　{row['title'].strip()[:56]} {mark}")
+        # 目录与正文读同一个编号（Q58：此前目录按卷重数，正文按全夹连续，
+        # 两个号对不上）。全角空格分隔，避免 markdown 把编号解析成有序列表。
+        head.append(f"{no}　{row['title'].strip()[:56]} {mark}")
     head += ["", "---", ""]
 
     parts = ["\n".join(head)]
     current = None
     section_no = 0
-    for row, _, block in vol["blocks"]:
+    for row, _, _, block in vol["blocks"]:
         intent = row["_cls"]["intent"]
         if intent != current:
             # 同一个用途跨卷时，第二卷开头会再起一次标题，标「续」更清楚
@@ -685,8 +699,8 @@ def print_report(folders: list[Folder], inbox: list[dict], junk: list[dict],
     print("\n【卷明细】")
     for folder in folders:
         for vol in folder.volumes:
-            b = sum(len(x[2].encode()) for x in vol["blocks"])
-            body = sum(1 for _, e, _ in vol["blocks"] if e.get("text"))
+            b = sum(len(x[3].encode()) for x in vol["blocks"])
+            body = sum(1 for _, e, _, _ in vol["blocks"] if e.get("text"))
             print(f"  {folder.name}-{vol['index']}.md  "
                   f"{len(vol['blocks']):>4} 条  {human_bytes(b):>8}  全文 {body}")
 
