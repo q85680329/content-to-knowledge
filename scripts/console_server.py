@@ -141,7 +141,10 @@ def sync_events(limit: int = 15) -> list[dict]:
 
 
 _ALERT_FAIL = re.compile(r"Traceback|\bERROR\b|\bCRITICAL\b")
-_ALERT_WARN = re.compile(r"磁盘剩余|登录失效|login_required|不可达|告警|额度不足")
+# Q102（2026-12-05）：加「投递失败」——投递失败不能只写在台账里，
+# 控制台的告警页必须能看见，否则失败了没人知道。
+_ALERT_WARN = re.compile(
+    r"磁盘剩余|登录失效|login_required|不可达|告警|额度不足|投递失败")
 
 
 def _alert_level(line: str) -> str | None:

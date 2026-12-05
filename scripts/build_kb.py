@@ -1444,6 +1444,45 @@ def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
+def _report_deliver_failure(conn, title: str, error: str) -> None:
+    """Q102：投递失败要「看得见」。
+
+    三个地方各记一份：
+    - **死信表**：控制台「死信」页签能翻到，能人工处理；
+    - **events 表**：时间序列里能统计「今天投失败了几条」；
+    - **告警日志**：控制台的告警正则会匹配到（`投递失败`），
+      不用专门去翻死信页签。
+
+    写死信用卷标题当 uid（投递的最小单位是卷，不是条目）。
+    """
+    try:
+        store.add_deadletter(
+            conn,
+            uid=f"vol:{title}",
+            platform="ima",
+            native_id=title,
+            kind="deliver_failed",
+            detail=error[:500],
+        )
+    except Exception:      # noqa: BLE001  记死信失败不该打断投递
+        pass
+    try:
+        store.log_event(conn, "deliver", title, f"上传失败：{error}", ok=False)
+    except Exception:      # noqa: BLE001
+        pass
+    # 告警日志：写进 pipeline.log（控制台的 alerts() 从这里捞，
+    # 「投递失败」已加进它的告警正则）→ 直接进控制台告警页。
+    try:
+        log_path = ROOT / "logs" / "pipeline.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                f"[{datetime.now():%Y-%m-%d %H:%M:%S}] "
+                f"⚠ 投递失败：{title} —— {error}\n")
+    except Exception:      # noqa: BLE001
+        print(f"⚠ 投递失败：{title} —— {error}")
+
+
 def sync_volumes(
     folders: list[Folder],
     kb_id: str,
@@ -1588,13 +1627,17 @@ def sync_volumes(
             except ima.ImaError as exc:
                 failed.append({"title": title, "error": str(exc), "at": stamp()})
                 print(f"  ✗ {title}：{exc}")
-                store.log_event(conn, "deliver", title, f"上传失败：{exc}", ok=False)
+                # Q102（2026-12-05）：投递失败不能只 print。
+                # 之前失败只写在台账的 failed 列表里，控制台的「死信」页签
+                # 看不到、控制台告警也不认——等于失败了没人知道。
+                # 现在写死信表（控制台可见）+ 记事件（可查）+ 打告警日志。
+                _report_deliver_failure(conn, title, str(exc))
                 continue
 
             if not media_id:
                 failed.append({"title": title, "error": "未返回 media_id", "at": stamp()})
                 print(f"  ✗ {title}：未返回 media_id")
-                store.log_event(conn, "deliver", title, "未返回 media_id", ok=False)
+                _report_deliver_failure(conn, title, "未返回 media_id")
                 continue
 
             # —— Q89：上传后回读校验 ——
