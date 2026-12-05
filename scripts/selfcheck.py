@@ -801,6 +801,56 @@ def check_syntax() -> None:
           "；".join(broken)[:300] if broken else f"{len(files)} 个文件全部通过")
 
 
+def check_venv_compat() -> None:
+    """守护用的 venv（Python 3.11）必须也能编译全部脚本。
+
+    为什么加这项：**守护的子进程用 venv 的 Python 跑，不是默认的 3.13**。
+    两边语法能力不同——3.12 才允许 f-string 表达式里带反斜杠，
+    而 `build_preview.py` 用了 `f"{re.sub(r'\\s+', '', x)}"` 这种写法：
+    在 3.13 下编译通过、在守护的 3.11 下直接 SyntaxError。
+
+    这类问题在开发机上完全看不见（我只跑默认 python），
+    但守护一跑就崩。I1 用默认 python 编译，查不到它。
+
+    这里直接用 venv 的 python 逐个编译，缺 venv 就跳过。
+    """
+    venv_py = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
+    if not venv_py.exists():
+        check("I2 守护 venv 下的脚本可编译（3.11 语法兼容）", True,
+              "跳过：venv 不存在")
+        return
+    import subprocess
+    broken: list[str] = []
+    files = sorted(ROOT.glob("core/*.py")) + sorted(ROOT.glob("scripts/*.py"))
+    for path in files:
+        try:
+            r = subprocess.run(
+                [str(venv_py), "-m", "py_compile", str(path)],
+                capture_output=True, text=True, timeout=60,
+            )
+            if r.returncode != 0:
+                last = [ln for ln in r.stderr.strip().splitlines() if ln.strip()]
+                broken.append(f"{path.relative_to(ROOT).as_posix()}: "
+                              f"{(last[-1] if last else '')[:90]}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            broken.append(f"{path.relative_to(ROOT).as_posix()}: {type(exc).__name__}")
+    check("I2 守护 venv 下的脚本可编译（3.11 语法兼容）", not broken,
+          "；".join(broken)[:300] if broken else f"{len(files)} 个文件全部通过")
+    # 顺便确认 venv 里守护需要的依赖齐了（tenacity 曾缺失导致全线崩）
+    try:
+        r = subprocess.run(
+            [str(venv_py), "-c",
+             "import sys; sys.path.insert(0, r'%s');"
+             "import core.store, core.db_retry; print('IMPORT_OK')" % str(ROOT)],
+            capture_output=True, text=True, timeout=90,
+        )
+        ok = "IMPORT_OK" in (r.stdout or "")
+        detail = "" if ok else (r.stderr.strip().splitlines() or ["?"])[-1][:120]
+    except (OSError, subprocess.SubprocessError) as exc:
+        ok, detail = False, type(exc).__name__
+    check("I3 守护 venv 能导入核心模块（依赖齐全）", ok, detail)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="项目口径与状态机自检")
     ap.add_argument("--verbose", action="store_true", help="打印全部明细")
@@ -834,6 +884,7 @@ def main() -> int:
         check_delivery_state(conn)
         print("\n[I] 代码可编译性")
         check_syntax()
+        check_venv_compat()
         print("\n[J] 投递闸门与重写闭环")
         check_auto_deliver_gate()
         check_q70_rewrite_loop()

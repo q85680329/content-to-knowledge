@@ -21,6 +21,19 @@
 - 固定 30s 间隔（tenacity 的 wait_fixed）；
 - 最多 20 次；
 - 非锁类错误立即抛出。
+
+**【2026-12-06 修】tenacity 变成可选依赖**
+
+守护的子进程用 `douyin-favorites-to-knowledge/.venv/Scripts/python.exe`
+跑，而那个 venv **没装 tenacity**。结果：`from .db_retry import ...`
+直接 `ModuleNotFoundError` → **每个子脚本一启动就崩**，
+守护主日志里累计 104 轮「No module named 'tenacity'」。
+
+而这个依赖是「等写锁重试」这种**基础设施**，不是业务功能——
+让它把整条流水线拖停是本末倒置。所以：
+- 装了 tenacity → 用 tenacity（行为完全一样）；
+- 没装 → 用等价的手写退避（同样的 20 次 × 30s、同样只重试 locked 类）。
+两条路的行为一致，缺依赖不再等于全线瘫痪。
 """
 
 from __future__ import annotations
@@ -28,12 +41,17 @@ from __future__ import annotations
 import sqlite3
 import time
 
-from tenacity import (
-    retry,
-    retry_if_exception,
-    stop_after_attempt,
-    wait_fixed,
-)
+try:
+    from tenacity import (
+        retry,
+        retry_if_exception,
+        stop_after_attempt,
+        wait_fixed,
+    )
+    HAS_TENACITY = True
+except ImportError:      # noqa: BLE001 — 缺 tenacity 走等价的手写退避
+    HAS_TENACITY = False
+
 
 # 等写锁的退避参数：20 次 × 30s ≈ 10 分钟。
 # 守护的 commit 窗口很窄，总能在某个窗口挤进去。
@@ -50,14 +68,27 @@ def _is_locked(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc)
 
 
-retry_on_lock = retry(
-    retry=retry_if_exception(_is_locked),
-    wait=wait_fixed(LOCK_WAIT_SECONDS),
-    stop=stop_after_attempt(LOCK_ATTEMPTS),
-    reraise=True,      # 重试用尽后抛原异常（不包成 RetryError）
-)
+if HAS_TENACITY:
+    retry_on_lock = retry(
+        retry=retry_if_exception(_is_locked),
+        wait=wait_fixed(LOCK_WAIT_SECONDS),
+        stop=stop_after_attempt(LOCK_ATTEMPTS),
+        reraise=True,      # 重试用尽后抛原异常（不包成 RetryError）
+    )
 
+    @retry_on_lock
+    def _execute_locked(conn: sqlite3.Connection, sql: str, params=()) -> None:
+        conn.execute(sql, params)
 
-@retry_on_lock
-def _execute_locked(conn: sqlite3.Connection, sql: str, params=()) -> None:
-    conn.execute(sql, params)
+else:
+    # 等价的手写退避：同样的 20 次上限、同样的 30s 间隔、
+    # 同样只重试 "locked" 类、同样在耗尽后抛原异常。
+    def _execute_locked(conn: sqlite3.Connection, sql: str, params=()) -> None:
+        for attempt in range(LOCK_ATTEMPTS):
+            try:
+                conn.execute(sql, params)
+                return
+            except sqlite3.OperationalError as exc:
+                if not _is_locked(exc) or attempt == LOCK_ATTEMPTS - 1:
+                    raise
+                time.sleep(LOCK_WAIT_SECONDS)

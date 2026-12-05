@@ -140,7 +140,10 @@ def md_to_html(text: str) -> str:
             if not in_list:
                 out.append("<ul>")
                 in_list = True
-            out.append(f"<li>{_inline(re.sub(r'^\s*[-*]\s+', '', line))}</li>")
+            # 反斜杠不能出现在 f-string 表达式里（Python 3.11 语法错误，
+            # 3.12+ 才允许）。守护用的 venv 是 3.11 → 先算再插值。
+            item = _inline(re.sub(r"^\s*[-*]\s+", "", line))
+            out.append(f"<li>{item}</li>")
             continue
 
         if re.match(r"^\s*\d+\.\s+", line):
@@ -148,7 +151,8 @@ def md_to_html(text: str) -> str:
             if not in_list:
                 out.append("<ul>")
                 in_list = True
-            out.append(f"<li>{_inline(re.sub(r'^\s*\d+\.\s+', '', line))}</li>")
+            item = _inline(re.sub(r"^\s*\d+\.\s+", "", line))
+            out.append(f"<li>{item}</li>")
             continue
 
         if re.match(r"^\s*(-{3,}|\*{3,})\s*$", line):
