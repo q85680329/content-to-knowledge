@@ -250,14 +250,20 @@ def rename_knowledge(kb_id: str, media_id: str, name: str) -> None:
     call(f"{WIKI}/rename_knowledge", {"knowledge_base_id": kb_id, "media_id": media_id, "name": name})
 
 
-def move_knowledge(src_kb: str, media_id: str, dst_folder_id: str, dst_kb: str = "") -> dict[str, Any]:
-    """移动。实测对文件夹无效，仅作预留，用前先验证。"""
+def move_knowledge(src_kb: str, media_ids: list[str] | str, dst_folder_id: str,
+                   dst_kb: str = "") -> dict[str, Any]:
+    """移动条目（可批量）。**必须用 infos 数组形状**——2026-12-05 实测：
+    单数 media_id 会被静默忽略（返回 move_results:{} 但条目不动）；
+    infos:[{"media_id":...}] 才真移。对文件/笔记有效，对文件夹无效。
+    返回 {media_id: {ret_code, err_msg}}，调用方应检查 ret_code。"""
+    if isinstance(media_ids, str):
+        media_ids = [media_ids]
     return call(
         f"{WIKI}/move_knowledge",
         {
             "src_knowledge_base_id": src_kb,
             "dst_knowledge_base_id": dst_kb or src_kb,
-            "media_id": media_id,
+            "infos": [{"media_id": m} for m in media_ids],
             "dst_folder_id": dst_folder_id,
         },
     )

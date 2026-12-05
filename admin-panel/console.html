@@ -444,6 +444,7 @@
     <button class="tab" role="tab" data-tab="review" aria-selected="false" aria-controls="view-review">待复核<span class="count" id="tabReviewCount"></span></button>
     <button class="tab" role="tab" data-tab="log" aria-selected="false" aria-controls="view-log">日志</button>
     <button class="tab" role="tab" data-tab="alert" aria-selected="false" aria-controls="view-alert">告警<span class="count" id="tabAlertCount"></span></button>
+    <button class="tab" role="tab" data-tab="dead" aria-selected="false" aria-controls="view-dead">死信<span class="count" id="tabDeadCount"></span></button>
   </nav>
 
   <!-- 概览 -->
@@ -498,6 +499,16 @@
   <section id="view-alert" role="tabpanel" hidden>
     <div class="sec-title">告警历史（从日志里捞出的硬信号）</div>
     <div id="alertList"><div class="empty">加载中…</div></div>
+  </section>
+
+  <!-- 死信（Q79） -->
+  <section id="view-dead" role="tabpanel" hidden>
+    <div class="sec-title">死信 · 无法自动处理的同步冲突</div>
+    <div class="hint" style="margin-bottom:10px">
+      「留旧数据」= 保留本地已有内容，忽略这次冲突；「采新数据」= 用冲突报告里的新内容覆盖。
+      裁决后记录标记 resolved，不再出现。
+    </div>
+    <div id="deadList"><div class="empty">加载中…</div></div>
   </section>
 
   <div class="foot-note" id="footNote">本机控制台 · 127.0.0.1 · 不上云 · 数据 6 秒轮询</div>
@@ -1040,23 +1051,65 @@ async function loadAlerts() {
   }
 }
 
+/* ── 死信（Q79） ─────────────────────────────────────────────────────── */
+async function loadDeadletter() {
+  try {
+    const { rows, open } = await getJSON('/api/deadletter', 10000);
+    $('#tabDeadCount').textContent = open || '';
+    $('#tabDeadCount').className = 'count' + (open ? '' : ' zero');
+    $('#deadList').innerHTML = (rows && rows.length)
+      ? rows.map(d => `
+        <div class="card" style="margin-bottom:10px">
+          <div class="rv-title">${esc(String(d.uid || ''))}</div>
+          <div class="rv-meta">
+            <span>类型 <b>${esc(String(d.kind || ''))}</b></span>
+            <span>检出 ${esc(String(d.detected_at || '').slice(0, 19).replace('T', ' '))}</span>
+          </div>
+          <div class="rv-meta" style="display:block">${esc(String(d.detail || '').slice(0, 300))}</div>
+          <div style="margin-top:8px;display:flex;gap:8px">
+            <button class="btn small" data-dl="keep-old" data-uid="${esc(String(d.uid || ''))}">留旧数据</button>
+            <button class="btn small" data-dl="accept-new" data-uid="${esc(String(d.uid || ''))}">采新数据</button>
+          </div>
+        </div>`).join('')
+      : '<div class="empty"><b>没有 open 死信。</b>同步冲突都被自动处理或已裁决。</div>';
+  } catch (e) {
+    $('#deadList').innerHTML = `<div class="err">死信读取失败：${esc(e.message)}</div>`;
+  }
+}
+
+$('#deadList').addEventListener('click', async ev => {
+  const btn = ev.target.closest('button[data-dl]');
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    const r = await postJSON('/api/deadletter/resolve',
+                             { uid: btn.dataset.uid, resolution: btn.dataset.dl });
+    toast((r && r.message) || '已处理');
+    loadDeadletter();
+  } catch (e) {
+    btn.disabled = false;
+    toast('处理失败：' + e.message);
+  }
+});
+
 /* ── 页签与事件 ───────────────────────────────────────────────────────── */
 function switchTab(tab, silent) {
   S.tab = tab;
   if (!silent) history.replaceState(null, '', '#' + tab);
   $$('.tab').forEach(t => t.setAttribute('aria-selected', String(t.dataset.tab === tab)));
-  ['overview', 'review', 'log', 'alert'].forEach(k => {
+  ['overview', 'review', 'log', 'alert', 'dead'].forEach(k => {
     $('#view-' + k).hidden = k !== tab;
   });
   if (tab === 'review') loadReview(true);
   if (tab === 'log') { loadLogs(); loadLogText(true); }
   if (tab === 'alert') loadAlerts();
+  if (tab === 'dead') loadDeadletter();
 }
 
 $$('.tab').forEach(t => t.addEventListener('click', () => switchTab(t.dataset.tab)));
 window.addEventListener('hashchange', () => {
   const t = (location.hash || '').replace('#', '');
-  if (['overview', 'review', 'log', 'alert'].includes(t) && t !== S.tab) switchTab(t);
+  if (['overview', 'review', 'log', 'alert', 'dead'].includes(t) && t !== S.tab) switchTab(t);
 });
 
 $('#actions').addEventListener('click', ev => {

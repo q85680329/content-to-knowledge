@@ -119,24 +119,24 @@ def _ledger_key(native_id: str) -> str | None:
     return row[0] if row else None
 
 
-def cmd_drift_resolve(args: argparse.Namespace) -> int:
-    uid = args.uid
+def drift_resolve_apply(uid: str, action: str) -> tuple[dict[str, Any], int]:
+    """死信裁决的核心逻辑（Q79 起控制台复用，避免两处逻辑漂移）。
+
+    返回 (payload, return_code)。rc=0 成功；2 参数/账本问题。
+    """
     _, _, native_id = uid.partition(":")
     if not native_id:
-        _print({"status": "error", "error": "uid 需要形如 douyin:<native_id>"})
-        return 2
+        return {"status": "error", "error": "uid 需要形如 douyin:<native_id>"}, 2
 
-    if args.action == "keep-old":
+    if action == "keep-old":
         with store.connect(DB_PATH) as conn:
             changed = store.resolve_deadletter(conn, uid, "keep-old")
-        _print({"status": "resolved", "uid": uid, "action": "keep-old", "updated": changed})
-        return 0
+        return {"status": "resolved", "uid": uid, "action": "keep-old", "updated": changed}, 0
 
     # accept-new：删账本行 + 备份并移除旧笔记，下次同步会按新内容重新入库
     key = _ledger_key(native_id)
     if key is None:
-        _print({"status": "error", "error": f"账本里找不到 {native_id}"})
-        return 2
+        return {"status": "error", "error": f"账本里找不到 {native_id}"}, 2
 
     note = knowledge_dir() / f"{key.split(':')[0]}-{native_id}.md"
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -153,19 +153,25 @@ def cmd_drift_resolve(args: argparse.Namespace) -> int:
     with store.connect(DB_PATH) as conn:
         store.resolve_deadletter(conn, uid, "accept-new")
         conn.execute("delete from items where uid=?", (uid,))
+        # 条目被移除 → 交付卷需要重建（Q79 联动）
+        store.set_app_state(conn, "needs_rebuild", uid)
 
-    _print(
-        {
-            "status": "resolved",
-            "uid": uid,
-            "action": "accept-new",
-            "ledger_row_removed": key,
-            "note_removed": note.name,
-            "backup_dir": str(BACKUP_DIR),
-            "next": "运行 knowledge.cmd sync 即可按新内容重新入库",
-        }
-    )
-    return 0
+    payload = {
+        "status": "resolved",
+        "uid": uid,
+        "action": "accept-new",
+        "ledger_row_removed": key,
+        "note_removed": note.name,
+        "backup_dir": str(BACKUP_DIR),
+        "next": "运行 knowledge.cmd sync 即可按新内容重新入库",
+    }
+    return payload, 0
+
+
+def cmd_drift_resolve(args: argparse.Namespace) -> int:
+    payload, rc = drift_resolve_apply(args.uid, args.action)
+    _print(payload)
+    return rc
 
 
 def _run_sync(max_items: int, list_drift: bool) -> tuple[dict[str, Any], int]:

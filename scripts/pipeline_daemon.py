@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from core.md_report import Report, clean_title  # noqa: E402
+from core import store as store_mod  # noqa: E402  # Q79 app_state 读写
 
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
@@ -214,6 +215,30 @@ def count_pending_halluc() -> int:
         ).fetchone()[0])
     except sqlite3.OperationalError:
         return 0
+    finally:
+        conn.close()
+
+
+def needs_rebuild_flag() -> bool:
+    """Q79：复核裁决后置位的卷重建标记（app_state.needs_rebuild）。"""
+    if not DB.exists():
+        return False
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        return store_mod.get_app_state(conn, "needs_rebuild") is not None
+    except sqlite3.OperationalError:
+        return False  # app_state 表尚未迁移时按无标记处理
+    finally:
+        conn.close()
+
+
+def clear_rebuild_flag() -> None:
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        conn.execute("delete from app_state where key='needs_rebuild'")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
     finally:
         conn.close()
 
@@ -677,6 +702,7 @@ def run(args: argparse.Namespace) -> int:
             rc = call("build_kb.py", "--export")
             if rc == 0:
                 log("卷重建完成，流水线退出")
+                clear_rebuild_flag()  # Q79：重建已覆盖裁决结果，标记可清
             else:
                 log("⚠ 卷重建失败（详见 logs/child-build_kb.log），流水线退出；交付前请手动补跑 build_kb --export")
             write_progress_report(round_no)
@@ -790,6 +816,19 @@ def run(args: argparse.Namespace) -> int:
                 log(f"关键帧OCR推进 {to_keyframes - after} 条，剩余 {after} 条")
             else:
                 log("关键帧OCR本轮无进展")
+
+        # Q79（2026-12-05）：复核裁决后的卷重建联动。手机/控制台每次
+        # keep/drop/redo 都会置位 needs_rebuild；守护在轮末重建一次卷
+        # （build_kb 只读库渲染，无 LLM、秒级开销），让「回主卷/剔除/
+        # 重摘要」在一小时内反映到交付卷。失败保留标记，下轮重试。
+        if needs_rebuild_flag():
+            log("检测到复核裁决后的重建标记，重建知识库卷…")
+            rc = call("build_kb.py", "--export")
+            if rc == 0:
+                clear_rebuild_flag()
+                log("卷重建完成（裁决结果已反映到交付卷）")
+            else:
+                log("⚠ 卷重建失败（详见 logs/child-build_kb.log），标记保留，下轮重试")
 
         if progressed and any_call_ok:
             stall_rounds = 0

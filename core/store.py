@@ -193,16 +193,34 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
 # 注意：改表走 VERSIONED（SQLite 无 add column if not exists，同一条
 # alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
-# Q59（2026-12-05）：稳定序号。编号 = 领域号 + seq（如 12-0417），
-# seq 建库时一次性分配、只增不改——插入新条目不再让后面全部后移。
+# Q79（2026-12-05）：跨进程联动标记。复核裁决（keep/drop/redo）后置位
+# needs_rebuild，守护轮末读到即重建知识库卷，裁决结果 1 小时内进交付卷。
 VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
     (2, "alter table items add column seq integer"),
     # seq 唯一性约束（部分索引：NULL 不参与，未分配的行不受限）
     (2, "create unique index if not exists idx_items_seq on items(seq) "
         "where seq is not null"),
+    (3, "create table if not exists app_state ("
+        "key text primary key, value text not null default '', "
+        "updated_at text not null default '')"),
 )
+
+
+def set_app_state(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "insert into app_state (key, value, updated_at) values (?, ?, ?) "
+        "on conflict(key) do update set value=excluded.value, "
+        "updated_at=excluded.updated_at",
+        (key, value, utc_now()),
+    )
+    conn.commit()
+
+
+def get_app_state(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("select value from app_state where key=?", (key,)).fetchone()
+    return row[0] if row else None
 
 
 def ensure_seq(conn: sqlite3.Connection) -> int:

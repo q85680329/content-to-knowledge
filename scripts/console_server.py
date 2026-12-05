@@ -208,20 +208,40 @@ def review_detail(uid: str) -> dict | None:
 
 
 def decide(uid: str, decision: str) -> bool:
-    if decision not in ("keep", "drop"):
-        raise ValueError("decision 必须是 keep 或 drop")
+    if decision not in ("keep", "drop", "redo"):
+        raise ValueError("decision 必须是 keep、drop 或 redo")
     import apply_review_decisions as ard
     return ard.apply_local(uid, decision)
 
 
 def decide_batch(uids: list[str], decision: str) -> dict:
-    if decision not in ("keep", "drop"):
-        raise ValueError("decision 必须是 keep 或 drop")
+    if decision not in ("keep", "drop", "redo"):
+        raise ValueError("decision 必须是 keep、drop 或 redo")
     if not uids:
         raise ValueError("uids 不能为空")
     import apply_review_decisions as ard
     ok, failed = ard.apply_local_batch(uids, decision)
-    return {"ok": ok > 0, "changed": ok, "failed": len(failed), "message": f"已处理 {ok} 条"} 
+    return {"ok": ok > 0, "changed": ok, "failed": len(failed), "message": f"已处理 {ok} 条"}
+
+
+def deadletter_page() -> dict:
+    """Q79：死信列表（deadletter 表 status=open 的记录）。"""
+    from core import store
+    with store.connect(DB) as conn:
+        rows = [dict(r) for r in store.open_deadletters(conn)]
+    return {"open": len(rows), "rows": rows}
+
+
+def deadletter_resolve(uid: str, resolution: str) -> dict:
+    """Q79：死信裁决。keep-old = 留旧数据（条目没丢，只是没更新）；
+    accept-new = 采新数据。均可从控制台一键处理，不用进库手改。"""
+    if resolution not in ("keep-old", "accept-new"):
+        raise ValueError("resolution 必须是 keep-old 或 accept-new")
+    from core import store
+    with store.connect(DB) as conn:
+        changed = store.resolve_deadletter(conn, uid, resolution)
+    return {"ok": changed > 0,
+            "message": "已处理" if changed else "没有匹配的 open 记录"}
 
 
 def tail_log(name: str, lines: int = 200) -> str:
@@ -410,6 +430,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._json(row)
                 return
+            if path == "/api/deadletter":
+                self._json(deadletter_page())
+                return
             if path == "/api/logs":
                 files = sorted(
                     ({"name": p.name, "size": p.stat().st_size,
@@ -456,6 +479,10 @@ class Handler(BaseHTTPRequestHandler):
                     ok = decide(str(body.get("uid", "")), decision)
                     self._json({"ok": ok, "changed": 1 if ok else 0,
                                 "message": "已保存" if ok else "没有匹配的记录"})
+                return
+            if path == "/api/deadletter/resolve":
+                self._json(deadletter_resolve(str(body.get("uid", "")),
+                                              str(body.get("resolution", ""))))
                 return
             self._json({"error": "not found"}, 404)
         except Exception as exc:      # noqa: BLE001
