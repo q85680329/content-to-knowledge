@@ -780,23 +780,21 @@ def check_syntax() -> None:
     语法错 = 脚本根本跑不起来 = 链路上的一环是死的。
     """
     import py_compile
+    import tempfile
     broken: list[str] = []
     files = sorted(ROOT.glob("core/*.py")) + sorted(ROOT.glob("scripts/*.py"))
-    for path in files:
-        try:
-            py_compile.compile(str(path), doraise=True, cfile=str(path) + ".check.tmp")
-        except py_compile.PyCompileError as exc:
-            msg = str(exc).strip().splitlines()[-1][:120]
-            broken.append(f"{path.relative_to(ROOT).as_posix()}: {msg}")
-        except Exception as exc:  # noqa: BLE001
-            broken.append(f"{path.relative_to(ROOT).as_posix()}: {type(exc).__name__}")
-        finally:
-            tmp = Path(str(path) + ".check.tmp")
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
+    # 编译产物写到临时目录，不落在源码树里。
+    # （此前写在源文件旁边，被 timeout 中断时会留下 .check.tmp 残留。）
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for path in files:
+            cfile = str(Path(tmpdir) / (path.stem + ".pyc"))
+            try:
+                py_compile.compile(str(path), doraise=True, cfile=cfile)
+            except py_compile.PyCompileError as exc:
+                msg = str(exc).strip().splitlines()[-1][:120]
+                broken.append(f"{path.relative_to(ROOT).as_posix()}: {msg}")
+            except Exception as exc:  # noqa: BLE001
+                broken.append(f"{path.relative_to(ROOT).as_posix()}: {type(exc).__name__}")
     check("I1 全部脚本可编译（语法无错）", not broken,
           "；".join(broken)[:300] if broken else f"{len(files)} 个文件全部通过")
 
