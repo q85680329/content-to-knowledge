@@ -54,6 +54,45 @@ def _embed_one(text: str, timeout: int) -> list[float]:
     raise RuntimeError(f"embed 重试耗尽: {last_exc}")  # pragma: no cover
 
 
+def embed_batch(texts: list[str], *, timeout: int = 180) -> list[list[float]]:
+    """一次请求把多条**短文本**向量化（判定的证据检索用）。
+
+    与 embed_texts 的分工：embed_texts 负责长文分块 + 池化（建索引）；
+    本函数负责一组短句的批量向量化——逐条发 HTTP 时 100 句就是 100 次
+    往返，批量一次只要几百毫秒。
+
+    返回顺序与输入严格一致；空串给零向量（调用方据此跳过）。
+    """
+    if not texts:
+        return []
+    slots = [(i, t.strip()) for i, t in enumerate(texts)]
+    payload = json.dumps(
+        {"model": MODEL, "input": [t for _, t in slots if t]},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        f"{OLLAMA}/api/embed",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    embs = data.get("embeddings") or []
+    if len(embs) != sum(1 for _, t in slots if t):
+        raise ValueError(f"embed 返回 {len(embs)} 条，请求 {len(slots)} 条")
+    out: list[list[float]] = []
+    cursor = 0
+    for _, text in slots:
+        if not text:
+            out.append([0.0] * DIM)
+            continue
+        vec = embs[cursor]
+        cursor += 1
+        norm = sum(x * x for x in vec) ** 0.5
+        out.append([x / norm for x in vec] if norm else [0.0] * DIM)
+    return out
+
+
 def embed_texts(texts: list[str], *, timeout: int = 180) -> list[list[float]]:
     """向量化一组文本，返回与输入等长的向量列表（顺序一致）。
 

@@ -257,6 +257,21 @@ def _classify_lines(lines: list[str]) -> tuple[bool, str, str, float]:
         confidence = "medium"
         kind = "图示"
 
+    # —— 判定 8：设备面板 / 软件界面（R29）——
+    # 实测 Maag EQ4 那条（seq=418）的第 2 张图：32 行、平均行长 8.0，
+    # 单字符行只占 15%，前 7 条判据全过不了，于是 `10 / maag / 2.5kHz /
+    # OFF / AUDIO / PEAK` 整段丝印被当正文灌进知识库。
+    #
+    # 这类内容的特征是**旋钮丝印 + 少量说明文字混排**：单独看每行都「像字」，
+    # 合起来却没有句子结构。判据用面板标号的密度（_is_panel_token）：
+    # 无中文、无空格、≤5 字或「数字+单位」——正常叙述不会产生这种行。
+    if not graphic and len(lines) >= 12:
+        panel = sum(1 for ln in lines if _is_panel_token(ln))
+        if panel >= 8 and panel >= len(lines) * 0.25:
+            graphic = True
+            confidence = "medium"
+            kind = "界面/面板"
+
     return graphic, kind, confidence, avg
 
 
@@ -319,7 +334,41 @@ def split_by_figure(text: str) -> list[tuple[str, str]]:
     return out
 
 
-def readable_head(lines: list[str], max_lines: int = 24) -> tuple[list[str], list[str]]:
+def _is_panel_token(line: str, panel_mode: bool = False) -> bool:
+    """图形段里的一行是不是「面板丝印 / 界面标号」。
+
+    只服务 readable_head（图形块专用），所以可以按形状判、不必担心误杀
+    正文：无中文 + 无空格 + （长度≤5 或「数字+单位」）。
+    实测正例：SUB、OFF、AUDIO、maag、一、10、160Hz、2.5kHz、40Khz。
+    实测反例（必须保留）：Standard tuning、EADGBE、Drop D、= 120、4/4。
+
+    panel_mode（R29）：整段已被判定为「界面/面板」时放宽——
+    - 纯大写英文 3~8 字（SIGNAL / LEVEL / PEAK / TRIM / GAIN / BYPASS）是丝印；
+    - 带斜杠的 IN/OUT、DRY/WET 也是丝印；
+    - 单独的「一」「—」「·」是旋钮刻度线。
+    这些放宽**只在面板段生效**：结他谱段的 EADGBE 不在面板段里，不会被吃掉。
+    """
+    text = line.strip()
+    if not text:
+        return False
+    if panel_mode and text in ("一", "—", "-", "·", "|", "／"):
+        return True
+    if re.search(r"[一-鿿]", text):
+        return False
+    if re.search(r"\s", text):
+        return False
+    if panel_mode and re.fullmatch(r"[A-Z]{3,8}", text):
+        return True
+    if panel_mode and len(text) <= 8 and re.fullmatch(r"[A-Za-z]+(?:/[A-Za-z]+)+", text):
+        return True
+    if len(text) <= 5:
+        # `= 120`、`4/4` 这类乐谱元信息不是丝印：带符号或斜杠的留着
+        return not re.search(r"[=/\\|+,]", text)
+    return bool(re.fullmatch(r"[\d.]+\s?[A-Za-z]{1,4}", text))
+
+
+def readable_head(lines: list[str], max_lines: int = 24,
+                  panel_mode: bool = False) -> tuple[list[str], list[str]]:
     """把图形段切成「可读头部」与「符号流」。
 
     实测（2026-12-05）：吉他谱图的开头总有可读元信息——曲名、调弦
@@ -338,6 +387,16 @@ def readable_head(lines: list[str], max_lines: int = 24) -> tuple[list[str], lis
     while idx < len(lines) and len(head) < max_lines:
         line = lines[idx].strip()
         if not line:
+            idx += 1
+            continue
+        # R26b：图形段里的「面板标号」不算可读内容。
+        # 实测（Maag EQ4 那条，595 字）：`SUB / 160Hz / 2.5kHz / 10 / maag /
+        # OFF / 一 / AUDIO` 这些旋钮丝印被当成正文灌进知识库，还给它们配了
+        # 一句「以下是图形内容」的说明，同一条里同一段文字出现两遍。
+        # 判据只在**图形段**里用（readable_head 只服务图形块）：无中文、
+        # 无空格、长度 ≤5，或「数字+单位」形状（160Hz / 2.5kHz / 40Khz）。
+        # 这样 `Standard tuning`、`EADGBE` 这类真信息仍保留。
+        if _is_panel_token(line, panel_mode=panel_mode):
             idx += 1
             continue
         # 判定这行是不是「纯符号/单字符」
@@ -425,7 +484,15 @@ def render_ocr(text: str, image_count: int = 0) -> tuple[str, str]:
             out.append("")
             continue
         # 图形段：头部保留，符号流替换为标注
-        head, _rest = readable_head(lines)
+        # panel_mode 不只看「界面/面板」判定：Maag 那条的第 1 张图被判成
+        # 「图示」（说明文字多、平均行长 8.5），但里面同样夹着 IN/OUT、SIGNAL
+        # 这类丝印。判据改成「块内面板标号 ≥5 个」就放宽，谱面段除外
+        # （EADGBE 是弦名，必须留着）。
+        panel_like = block.kind != "谱面" and (
+            block.kind == "界面/面板"
+            or sum(1 for ln in lines if _is_panel_token(ln)) >= 5
+        )
+        head, _rest = readable_head(lines, panel_mode=panel_like)
         if head:
             out.extend(head)
             out.append("")

@@ -280,6 +280,9 @@ def _wrap_long_item(text: str, limit: int = 160) -> list[str]:
     return out
 
 
+_HASHTAG = re.compile(r"[#＃][^\s#＃]+")
+
+
 def short_title(title: str, limit: int = 80) -> str:
     """把过长的标题截断。
 
@@ -288,10 +291,26 @@ def short_title(title: str, limit: int = 80) -> str:
     渲染出来是一堵墙，而且标题下面就是「讲了什么/要点/口播原文」，
     内容重复三遍。
 
-    这里截断到 limit 字（默认 80，够看清讲什么），加省略号。
+    R26（2026-12-06）：先剥掉 # 话题标签再截断。抖音标题常是
+    「文案 + #标签1 #标签2」，标签在条目里另有「标签」段完整列出，
+    留在标题里只会把标题撑长、逼出省略号——实测一条 88 字标题里
+    30 字是标签，读者第一眼看到的是「#珠改配饰 #手串搭配」而不是
+    「这条讲了什么」。
+    剥完若不足 10 字（标题本身就是一串标签），保留原文，否则会变成空标题。
+
     正文里本来就有全文，不会丢信息。
     """
     title = (title or "").strip()
+    bare = _HASHTAG.sub(" ", title)
+    bare = re.sub(r"[ \t]{2,}", " ", bare).strip(" ，,、。；;")
+    # R28：门槛从 10 字降到 2 字。实测 342 条标题残留话题标签，全是
+    # 「主体只有 7~9 字」的短标题——「这简直是个邪修#网站推荐 #CuFlow…」
+    # 剥完只剩 7 字，被 10 字门槛挡住，于是三四个标签又回到标题行。
+    # 只有「标题本身就是一串标签」（剥完为空）才退回原文。
+    if len(bare) >= 2:
+        title = bare
+    # 收尾：单独一个 # 的残渣（`…教学 #`）也要清掉
+    title = re.sub(r"\s*[#＃]+\s*$", "", title).strip()
     if len(title) <= limit:
         return title
     return title[:limit].rstrip() + "…"

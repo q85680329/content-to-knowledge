@@ -109,6 +109,21 @@ DOMAIN_KEYS: dict[str, tuple[str, ...]] = {
               "水龙头", "下水道", "漏水", "跳闸", "电路", "门锁", "纱窗", "刷墙",
               "瓷砖", "水管", "焊接", "拆机", "家装", "打孔", "胶枪", "密封",
               "马桶", "花洒", "插座", "排线", "走线", "角磨机", "砂纸", "腻子"),
+    # ---------------------------------------------------------------- R29 新增
+    # 待归类里有两族内容整个领域都不存在，补词也判不出：
+    #   宠物 6 条（狗粮、德文卷毛猫、流浪狗、剪羊毛农场）
+    #   房产 6 条（大连学区房 688/707/720/744/746、155 万叠墅）
+    # 只收领域词，不收「猫」「狗」这种单字（「热狗」「狗粮测评」会串到美食/带货）。
+    "pet": ("宠物", "猫咪", "狗狗", "猫粮", "狗粮", "犬粮", "猫砂", "铲屎", "养猫",
+            "养狗", "撸猫", "遛狗", "流浪猫", "流浪狗", "宠物医院", "品种猫", "德文卷毛",
+            "布偶猫", "金毛", "柯基"),
+    "estate": ("房产", "学区房", "二手房", "买房", "卖房", "楼盘", "叠墅", "别墅",
+               "首付", "房贷", "户型", "房价", "房市", "看房", "学位房", "置换房"),
+    # R29：公文/申论/述职/竞聘/演讲稿在库里是一族（「写材料」「笔杆子」「金句」），
+    # 原框架里没有落点，模型也只能判 none。并进「影视与读书」（书籍与文字表达）。
+    "writing": ("公文", "申论", "述职", "竞聘", "演讲稿", "写材料", "笔杆子",
+                "作文素材", "作文", "金句", "观后感", "写作", "文笔", "口才",
+                "主持词", "发言稿"),
 }
 
 DOMAIN_CN = {
@@ -117,6 +132,7 @@ DOMAIN_CN = {
     "food": "美食", "auto": "汽车", "fitness": "健身健康", "business": "商业职场",
     "game": "游戏", "sports": "体育竞技", "movie": "影视", "reading": "读书文化",
     "craft": "手工制作", "health": "健康与育儿", "fixit": "家居维修",
+    "pet": "宠物", "estate": "房产", "writing": "写作与表达",
 }
 
 # 性质词：回答「我要它干什么」。命中即累加，最高分胜出。
@@ -172,7 +188,30 @@ INTENT_ORDER = ("learn", "tool", "make", "buy", "inspire", "watch", "log")
 # 会让「七日世界必拿食谱」被判成美食。游戏词更具体，先认游戏。
 DOMAIN_ORDER = ("music", "ai", "hardware", "design", "video", "fashion", "home",
                 "outdoor", "game", "food", "auto", "fitness", "business",
-                "sports", "movie", "reading", "craft", "health", "fixit")
+                "sports", "movie", "reading", "craft", "health", "fixit",
+                "pet", "estate", "writing")
+
+# R28（2026-12-06 用户定口径）：AI × 音乐一律归「AI与效率」。
+#
+# 实测 96 条 AI 音乐内容被劈成两堆（ai 58 / music 29 / 同分 8）：这类内容
+# 讲的是「用 AI 工具生成/处理音乐」（Suno、udio、AI 写歌、AI 翻唱、声音克隆），
+# 工具是主体、音乐是场景。用户要的是「按工具学习」——想学的是这个工具怎么用，
+# 所以统一归 AI。音乐侧的损失由标签与综述主题补（条目标签里有「AI 音乐」）。
+#
+# 只认**主体信号**，不是「提到 AI 就算」：标题/话题/模型标签里出现下列词才改判。
+# 同分优先级（music 在 ai 前）不动——它服务的是纯音乐内容内部的稳定性。
+AI_FIRST_SIGNALS = (
+    "ai音乐", "ai 音乐", "ai写歌", "ai 写歌", "ai编曲", "ai 编曲", "ai作曲",
+    "ai 作曲", "ai歌曲", "ai 歌曲", "ai歌手", "ai 歌手", "ai翻唱", "ai 翻唱",
+    "ai配音", "ai 配音", "ai音频", "ai 音频", "ai人声", "ai 人声", "ai生成",
+    "ai调音", "ai音乐人", "ai创作", "ai remix", "suno", "udio", "ai singer",
+    "声音克隆", "虚拟歌手", "ai 生成歌",
+)
+
+
+def _ai_first(text: str) -> bool:
+    low = (text or "").lower()
+    return any(sig in low for sig in AI_FIRST_SIGNALS)
 
 
 def _valid(word: str) -> bool:
@@ -186,6 +225,50 @@ def _prune(keys: dict[str, tuple[str, ...]]) -> dict[str, tuple[str, ...]]:
 
 DOMAIN_KEYS = _prune(DOMAIN_KEYS)
 INTENT_KEYS = _prune(INTENT_KEYS)
+
+
+def load_vocab_layer() -> dict[str, int]:
+    """读「可增长词表」数据层，返回各领域新增词数。
+
+    R29（2026-12-06 用户要求「词表全面升级」）：词表原来是硬编码在代码里的
+    元组，每加一个词都要改代码、过一遍评审，规模上不去。现在拆成两层：
+
+      - 代码层 DOMAIN_KEYS：基础词，跨领域冲突在这里挡住（人工维护）
+      - 数据层 config/domain_vocab.json：由 scripts/grow_vocab.py 从
+        已归类条目里**统计生成**的词（purity ≥0.75、出现 ≥4 次），可重生成
+
+    只增不删、与代码层取并集；同一词已在别的领域里则不采纳（避免一词两主）。
+    文件缺失/坏 JSON 一律当作空层——词表坏了不该让整条链路起不来。
+    """
+    import json
+
+    path = Path(__file__).resolve().parent.parent / "config" / "domain_vocab.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+    added = data.get("added") or {}
+    if not isinstance(added, dict):
+        return {}
+    taken = {w for words in DOMAIN_KEYS.values() for w in words}
+    counts: dict[str, int] = {}
+    for domain, words in added.items():
+        if domain not in DOMAIN_KEYS or not isinstance(words, list):
+            continue
+        bucket = list(DOMAIN_KEYS[domain])
+        for word in words:
+            word = str(word).strip()
+            if not word or not _valid(word) or word in bucket or word in taken:
+                continue
+            bucket.append(word)
+            counts[domain] = counts.get(domain, 0) + 1
+        DOMAIN_KEYS[domain] = tuple(bucket)
+    return counts
+
+
+VOCAB_ADDED = load_vocab_layer()
 
 
 def _hits(words: tuple[str, ...], low: str) -> list[str]:
@@ -238,6 +321,13 @@ def classify(row: dict) -> dict:
     domains = [top_d[0][0]] if top_d and top_d[0][1] >= REVIEW_THRESHOLD else []
     if len(top_d) > 1 and top_d[1][1] >= max(REVIEW_THRESHOLD, top_d[0][1] * SECOND_RATIO):
         domains.append(top_d[1][0])
+
+    # R28：AI × 音乐统一归 AI（用户 2026-12-06 定口径：按工具学习）。
+    # 只认主体信号（suno / ai音乐 / 声音克隆…），不是「提到 AI 就算」。
+    # 保留被顶掉的领域作第二主题，供交叉标签与综述使用。
+    if (domains and domains[0] != "ai"
+            and _ai_first(f"{tags} {title} {desc}")):
+        domains = ["ai"] + [d for d in domains if d != "ai"]
 
     top_i = sorted(i_scores.items(), key=lambda kv: (-kv[1], INTENT_ORDER.index(kv[0])))
     intent = top_i[0][0] if top_i and top_i[0][1] >= REVIEW_THRESHOLD else ""
@@ -295,6 +385,96 @@ def classify_item(title: str, desc: str = "", tags=None) -> dict:
     return classify({"title": title, "desc": desc, "tags": list(tags)})
 
 
+def model_tags(raw: str, media_kind: str = "") -> list[str]:
+    """摘要模型读完全文后打的标签（summaries.tags），竖线分隔。
+
+    图文条目返回空：图文的口播是背景音乐，模型据此编出「社会人心、江湖争斗」
+    这类与内容无关的标签（R26 实测），拿它分类等于按歌词归类。
+    """
+    if media_kind == "image" or not raw:
+        return []
+    return [t.strip() for t in raw.replace("|", "、").split("、") if t.strip()]
+
+
+# 模型兜底分类缓存（scripts/model_classify.py 写入）。
+# 为什么不写库：分类是派生值，build_kb 每轮实时重算，缓存只是「模型判过的结论」，
+# 放 JSON 里可一眼回退（删文件即恢复纯规则口径），也不用动 schema 与迁移。
+MODEL_CLASSIFY_PATH = ROOT / "config" / "state" / "model_classify.json"
+_MODEL_CACHE: dict[str, dict] | None = None
+
+
+def load_model_classify() -> dict[str, dict]:
+    """读取模型兜底结果：{uid: {domain, confidence, reason}}。坏文件按空处理。"""
+    global _MODEL_CACHE
+    if _MODEL_CACHE is None:
+        try:
+            raw = json.loads(MODEL_CLASSIFY_PATH.read_text(encoding="utf-8"))
+            items = raw.get("items") if isinstance(raw, dict) else None
+            _MODEL_CACHE = {k: v for k, v in (items or {}).items() if isinstance(v, dict)}
+        except (OSError, json.JSONDecodeError):
+            _MODEL_CACHE = {}
+    return _MODEL_CACHE
+
+
+def reload_model_classify() -> None:
+    """缓存写入后清内存副本（model_classify.py 自己跑完要立刻生效）。"""
+    global _MODEL_CACHE
+    _MODEL_CACHE = None
+
+
+def _as_model(domain: str, confidence: float) -> dict:
+    """把模型判定的领域包装成与 classify() 同形状的返回值。"""
+    intent = DOMAIN_DEFAULT_INTENT.get(domain, "")
+    return {
+        "intent": intent or "unjudged",
+        "domains": [domain],
+        "needs_review": not intent,
+        "intent_inferred": bool(intent),
+        "intent_source": "model",
+        "d_score": 0,
+        "i_score": 0,
+        "model_confidence": confidence,
+    }
+
+
+def classify_item_with_fallback(
+    title: str,
+    desc: str = "",
+    tags=None,
+    extra_tags=None,
+    media_kind: str = "",
+    uid: str = "",
+) -> dict:
+    """判不出领域时，按两条兜底链重判：先模型标签，再模型判定缓存。
+
+    R27（2026-12-06）：21-待归类 的 172 条里，用现口径（标题+#话题）判出 0 条，
+    单靠摘要正文只多 11 条，而把模型标签当 tag 能判出 65 条——平台话题
+    （#抖音图文来了）是运营词，模型标签（「混音教程」「音频插件」）才是内容词。
+
+    但**合并**两套标签有代价：已归好的条目被模型标签顶到别的领域，实测
+    46 条组级迁移，抽样 3 条明显错位（任务栏音乐控制器 → 音乐乐器）。
+    所以只做兜底：现口径判得出就绝不看第二证据源，对存量零回归。
+
+    R29（2026-12-06）：剩下 107 条的标题和话题里根本没有领域词（学区房、
+    狗粮、公文写作），补词救不了。这时才查 model_classify.py 的结果——
+    模型读标题+标签+摘要判定、只收高置信度，uid 为空则不查（零回归）。
+    """
+    cls = classify_item(title, desc=desc, tags=tags)
+    if cls["domains"]:
+        return cls
+    if extra_tags and media_kind != "image":
+        base = list(tags) if tags is not None else list(extract_tags(f"{title} {desc or title}"))
+        alt = classify_item(title, desc=desc, tags=base + list(extra_tags))
+        if alt["domains"]:
+            return alt
+    if uid:
+        hit = load_model_classify().get(uid) or {}
+        domain = hit.get("domain") or ""
+        if domain in DOMAIN_KEYS:
+            return _as_model(domain, float(hit.get("confidence") or 0))
+    return cls
+
+
 # ---------------------------------------------------------------- 分卷规划
 VOLUME_CAP = 600
 
@@ -322,6 +502,9 @@ DOMAIN_DEFAULT_INTENT = {
     "craft": "learn",
     "health": "learn",
     "fixit": "learn",
+    "pet": "log",          # 宠物多是日常记录/经验分享
+    "estate": "learn",     # 房产多是选筹讲解
+    "writing": "learn",
 }
 
 DOMAIN_GROUP = {
@@ -339,6 +522,11 @@ DOMAIN_GROUP = {
     # R24 新增两组：生活实用类内容原先没有落点（260 条待归类的主要来源）
     "health": "健康与育儿",
     "fixit": "家居维修",
+    # R29：宠物与房产都按「家庭生活决策」并进生活与形象，不新开夹
+    # （ima 的夹删不掉，能复用就不新增）
+    "pet": "生活与形象",
+    "estate": "生活与形象",
+    "writing": "影视与读书",
 }
 GROUP_ORDER = ["音乐乐器", "AI与效率", "数码与工具", "设计与影像",
                "生活与形象", "户外与出行", "影视与读书", "体育与竞技",

@@ -39,60 +39,87 @@ from core.llm_json import parse_llm_json  # noqa: E402
 from core import schema_llm  # noqa: E402  Q46：JSON Schema 约束解码
 from core.db_retry import _execute_locked  # noqa: E402  Q55 等写锁重试
 from core.near_match import adjudicate as _rule_adjudicate  # noqa: E402  (Q62 同音/近音归一)
+from core.grounding import check_grounding  # noqa: E402  R26：确定性校验作线索
 
 sys.stdout.reconfigure(encoding="utf-8")
 
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 HOST = "http://127.0.0.1:11434"
 
-PROMPT = """你是摘要质检员。判断下面的「摘要」是否忠实于「原文」。
+PROMPT = """你是摘要质检员。判断下面的「摘要」是否忠实于这条视频的内容。
 
-原文：
+标题：{title}
+
+正文（口播转录，含 ASR 同音错字）：
 {source}
 
 摘要：
 {summary}
 
-判定标准——只有【具体可验证的信息凭空出现】才算不忠实：
-1. 编造工具名/产品名：摘要里出现一个具体的软件、App、模型、硬件名字，
-   而原文里没有这个名字（哪怕原文提了同一类东西也不行）。
-2. 编造数字/参数：摘要里的数字在原文中找不到（单位换算、同义表述不算）。
-3. 编造人名/地名/专有名词：原文没出现过的具体名字。
-4. 扭曲结论：摘要的判断与原文明确说的相反。
+【证据口径——必须与摘要生成时的口径一致】
+- **标题是合法依据**。视频标题（含 #话题 标签）说明了这条内容属于什么
+  主题；摘要写出标题里的游戏名/软件名/人名/歌名，**不算编造**。
+  （摘要生成时就收到了同一个标题，这不是事后补的。）
+- **正文是主要依据**：正文里讲过的操作、参数、结论，摘要可以写。
+- 但标题只能支撑**名字本身**：摘要若据标题补出正文没有的步骤、参数、
+  数字、结论，仍算过度延伸，problems 里标【延伸】。
 
-**依据只认「原文正文」**：标题、话题标签、作者名都不算原文证据。
-摘要若只靠标题补出一个具体名称（原文正文里没有），仍算编造——
-实测有摘要把标题里的游戏名写进正文结论，这不因为「标题里有」就合法。
+【判不忠实的情形】
+1. 编造具体名字：某游戏/软件/产品/人名/歌名，**标题和正文都没有**。
+2. 编造数字/参数：数字在正文里找不到（**标题里的数字不算内容依据**）。
+3. 扭曲结论：摘要的判断与正文明确说的相反。
+4. 过度延伸：正文没有的步骤/参数/结论，摘要却写出了具体内容。
 
-以下【不算】不忠实（重要，判这些会造成大量误报）：
-- 概括、精简、合并要点：把原文三段话合成一句。
-- 同义改写：「隔空击飞」对应原文「将卡片击飞」；「提升照片美感」对应
-  原文描述的放大步骤——这是摘要该干的事。
-- 归纳出的类别名：原文说「第 12 代 CPU（12100、12400…）」，
-  摘要写「12 代主板」属于概括，不是编造。
-- 省略细节、换用近义词、调整语序。
-- **ASR 同音/错字纠正（2026-12-06 补，误报大户）**：原文是语音识别结果，
-  常有同音误识。摘要把错字写成正确名称属于**应有的纠错**，不算编造。
-  实测样例：原文「非法 23」→ 摘要「FIFA23」；原文「生卡」→「声卡」；
-  原文「Cloud」→「Claude」。判断前先问一句：这个词会不会是原文某处的
-  同音误识？会，就不算编造。
-- **对原文本身的评价**（元陈述）：摘要写「本视频未讲解具体操作」
-  「内容以口号为主」是对原文的评论，不是对视频内容的断言，不算编造。
+【不算不忠实（判这些会造成大量误报）】
+- 概括、合并要点、同义改写、调整语序、省略细节。
+- 归纳出的类别名：正文说「12100、12400…」，摘要写「12 代」。
+- **ASR 同音/错字纠正**：原文「非法 23」→ 摘要「FIFA23」；「生卡」→
+  「声卡」；「Cloud」→「Claude」。判断前先自问：这个词会不会是正文
+  某处的同音误识？会，就不算编造。
+- **术语换写法**：正文说「推拉变焦」，摘要写「Dolly Zoom」；正文说
+  「时间拉伸」，摘要写「Timestretch」。同义，不算编造。
+- 对原文本身的评价（元陈述）：「本视频未讲解具体操作」「内容以口号为主」。
 
-判不忠实时，在 problems 里列出【所有】具体的编造点（哪个词/数字在原文找不到）——
-有几个列几个，不要只列第一个，也不要因为篇幅省略后面的。
+【确定性校验（代码已机械比对，只作参考线索，不是判决）】
+{grounding}
+上面是代码查出的「摘要里有、正文里没有」的数字/引文/英文词。
+按上述口径复核：若它在标题里、是同音误识、或只是术语换写法，就不算
+编造；确实标题和正文都没有，才算。
+
+判不忠实时，在 problems 里列出【所有】具体问题（哪个词/数字/结论），
+有几个列几个，不要只列第一个。
 全都没问题就输出 faithful=true、problems 为空串。
 
 输出 JSON（不要围栏不要解释）：
-{{"faithful": true或false, "problems": "不忠实时列出编造点，忠实则空串",
- "claims":[{{"claim":"摘要里的一条具体断言","entailed":true或false,"evidence":"原文里支撑它的片段或「无」"}}]}}
+{{"faithful": true或false, "problems": "不忠实时列出问题点，忠实则空串",
+ "claims":[{{"claim":"摘要里的一条具体断言","entailed":true或false,"evidence":"标题或正文里支撑它的片段，没有则写「无」"}}]}}
 
-【claims 字段（重要，2026-12-05 Q52 补）】
-- 把摘要拆成 3~8 条**具体断言**（每条是一个可被原文证实或证伪的事实性陈述）。
-- 对每条断言判断原文里有没有支撑（entailed）：有 → true，引用原文片段；没有 → false。
-- 这是 RAGAS 的 faithfulness 口径：分数 = 被蕴含的断言数 / 断言总数。
-- 纯主观表述、连接词、标题不算断言，不要拆。
-- problems 仍然要列出所有编造点（给人看），claims 是给机器算分的。"""
+【claims 字段】
+- 把摘要拆成 3~8 条**具体断言**（每条能被标题/正文证实或证伪）。
+- 逐条判断有没有支撑（entailed）：有 → true 并引用片段；没有 → false。
+- 这是 RAGAS 的 faithfulness 口径：分数 = 被支撑的断言数 / 断言总数。
+- 纯主观表述、连接词不算断言。"""
+
+
+def _grounding_hint(source: str, title: str, summary: str) -> str:
+    """确定性校验结果，作为**线索**塞进 prompt（不是判决）。
+
+    R26：core/grounding 早就有（数字/年份/引文/英文专名机械比对），
+    但一直只是离线报告脚本，没进判定链路。这里接上，让 LLM 带着
+    「哪些词代码查不到」去看，比让它自己回忆更省上下文。
+
+    为什么不当硬闸门：实测 82 条 suspect 加上标题后仍有 3 条硬缺口，
+    全部是术语换写法（正文「推拉变焦」→ 摘要「Dolly Zoom」、
+    「时间拉伸」→「Timestretch」）和 ASR 拆分（Shift+Warp），
+    机械判 suspect 会误杀。所以只做线索。
+    """
+    try:
+        report = check_grounding(summary or "", f"{title}\n{source}")
+    except Exception:  # noqa: BLE001 — 校验层坏了不能挡判定
+        return "（确定性校验不可用）"
+    if report.ok:
+        return "未发现机械缺口。"
+    return "；".join(report.failures[:12])
 
 
 def ensure_columns(conn: sqlite3.Connection) -> None:
@@ -126,17 +153,19 @@ def pending_count(conn: sqlite3.Connection) -> int:
 def pick(conn: sqlite3.Connection, limit: int) -> list:
     """挑待检查的摘要（全量，不抽样）。
 
-    三个口径必须与「摘要实际依据的正文」完全一致，否则全是误判：
+    四个口径必须与「摘要实际依据的内容」完全一致，否则全是误判：
     1. 校验对象用 polished（纠错后正文）——摘要就是基于它生成的；
        拿原始 ASR 去校验，纠错改过的专名一律判成「原文没出现过」。
        实测这一条就造成 834/927 条误判。
     2. 不截断字数——原文超过 4000 字时，摘要覆盖全文而校验只看前 4000 字，
        后半段的信息必然「找不到依据」。长文分段摘要还会合并多段。
     3. 排除 drop 条目——它们不进知识库，检了也没有意义。
+    4. **带上标题**（R26）——摘要生成时看到的就是「标题 + 正文」
+       （summarize_batch.TEMPLATE_HEAD），判定只给正文等于换了题的考卷。
     """
     return conn.execute(
         """
-        select s.uid, s.summary,
+        select s.uid, s.summary, i.title,
                coalesce(nullif(trim(t.polished), ''), t.text) as source
         from summaries s
         join transcripts t on t.uid = s.uid and t.status = 'ok' and t.chars > 0
@@ -154,13 +183,13 @@ SOURCE_LIMIT = 12000   # 校验原文取多少字（不是 4000：摘要覆盖�
                        # 截太短会导致后半段信息「找不到依据」而误判）
                        # 上限受 num_ctx 16384 约束，中文约 1 字 1 token
 
-# 判定口径版本（2026-12-06 p2）：加「ASR 纠错不算编造」「元陈述不算断言」
-# 「标题不算依据」三条。带版本号能一眼分清某条是旧口径还是新口径判的——
+# 判定口径版本（R26 2026-12-06）：证据源从「仅正文」改为「标题 + 正文」，
+# 与摘要生成时的输入对齐。带版本号能一眼分清某条是旧口径还是新口径判的——
 # 否则重判后无法验证「新口径真生效」。
-PROMPT_VERSION = "p2-2026-12-06"
+PROMPT_VERSION = "p3-2026-12-06"
 
 
-def adjudicate_note(source: str, problems: str) -> tuple[str, str]:
+def adjudicate_note(source: str, problems: str, *, title: str = "") -> tuple[str, str]:
     """Q62（2026-12-05）：LLM 判 suspect 后的规则复核层。
 
     误判机制：摘要模型纠正了 ASR 同音/拼写错误（Claude←Cloud、
@@ -168,12 +197,15 @@ def adjudicate_note(source: str, problems: str) -> tuple[str, str]:
     当成编造。规则层对每个编造点做同音/近音归一（core/near_match.py，
     保守口径：点的全部候选词都可归一才放行，宁漏放不错放）。
 
+    R26：title 一并交给规则层——摘要在生成时就能看到标题，
+    标题里的专名不是编造。
+
     返回 (faith_status, note)；规则层异常时保留原判不动。
     """
     if not problems:
         return "suspect", problems or "摘要含原文无依据的信息点"
     try:
-        all_pass, basis = _rule_adjudicate(source, problems)
+        all_pass, basis = _rule_adjudicate(source, problems, title=title)
     except Exception:  # noqa: BLE001 — 规则层坏了不能误放行
         return "suspect", problems
     if all_pass:
@@ -245,17 +277,22 @@ def write_verdict(conn: sqlite3.Connection, uid: str, status: str, note: str) ->
         )
 
 
-def check_one(source: str, summary: str) -> tuple[str, str]:
+def check_one(source: str, summary: str, title: str = "") -> tuple[str, str]:
     """返回 (faith_status, note)，note 统一带判定口径版本前缀。
 
     版本前缀是重判验证的关键：没有它，「新口径跑了没」只能靠猜。
     """
-    status, note = _check_one_core(source, summary)
+    status, note = _check_one_core(source, summary, title)
     return status, f"{PROMPT_VERSION}｜{note}" if note else PROMPT_VERSION
 
 
-def _check_one_core(source: str, summary: str) -> tuple[str, str]:
-    """返回 (faith_status, note)。LLM 异常时默认 ok（宁可漏杀）。
+def _check_one_core(source: str, summary: str, title: str = "") -> tuple[str, str]:
+    """返回 (faith_status, note)。status 可能是 unknown（模型无有效输出）。
+
+    **fail-closed（R26 改）**：此前 LLM 无输出/字段缺失一律返回 ok
+    （「LLM 无有效输出，默认通过」）。对不可逆投递（ima 无删除接口）这是
+    最危险的失败模式——模型一挂，整批静默放行进主卷。现在返回 unknown，
+    由调用方决定「不写库、下轮重试」，而不是当成通过。
 
     Q46（2026-12-05）：改用 JSON Schema 约束解码。原来只传
     ``"format": "json"``——模型偶尔会吐出 ``{"faithfulness": false, ...}``
@@ -263,8 +300,12 @@ def _check_one_core(source: str, summary: str) -> tuple[str, str]:
     成立 → 走「LLM 无有效输出，默认通过」——**本该判 suspect 的条目被放行**，
     直接进 ima 主卷。schema 约束后字段名与类型由模型侧保证。
     """
-    prompt = PROMPT.format(source=(source or "")[:SOURCE_LIMIT],
-                            summary=(summary or "")[:600])
+    prompt = PROMPT.format(
+        title=(title or "")[:200],
+        source=(source or "")[:SOURCE_LIMIT],
+        summary=(summary or "")[:600],
+        grounding=_grounding_hint(source or "", title or "", summary or ""),
+    )
     # timeout 180→100：实测正常一条 2.5~8 秒，100 秒是 12 倍余量。
     # 2026-12-06 实测一次调用挂住，整批 133 条 10 分钟零进展、
     # 进程 CPU 只有 0.28 秒——单条没有上限时，一条挂住就废掉整批。
@@ -274,7 +315,7 @@ def _check_one_core(source: str, summary: str) -> tuple[str, str]:
         task="faithfulness",     # Q73：成本记账的任务标签
     )
     if not result or "faithful" not in result:
-        return "ok", "LLM 无有效输出，默认通过"
+        return "unknown", "LLM 无有效输出，未判定（下轮重试）"
     # problems 上限从 300 放宽到 2000：截掉的问题等于没检出来，
     # 人工复核看到的是不完整的证据。
     problems = str(result.get("problems") or "")[:2000]
@@ -289,13 +330,14 @@ def _check_one_core(source: str, summary: str) -> tuple[str, str]:
             note += f"｜{problems}"
         if score >= FAITHFULNESS_THRESHOLD:
             return "ok", note
-        # 分数不达标 → 走规则复核层（同音归一可能救回来）
-        status, adj = adjudicate_note(source, problems or "摘要含原文无依据的信息点")
+        # 分数不达标 → 走规则复核层（同音归一/标题依据可能救回来）
+        status, adj = adjudicate_note(source, problems or "摘要含原文无依据的信息点",
+                                     title=title)
         return status, f"{note}｜{adj}" if adj else note
 
     if result.get("faithful") is True:
         return "ok", problems
-    return adjudicate_note(source, problems or "摘要含原文无依据的信息点")
+    return adjudicate_note(source, problems or "摘要含原文无依据的信息点", title=title)
 
 
 def rejudge_rules(conn: sqlite3.Connection, *, apply: bool, limit: int) -> int:
@@ -303,7 +345,7 @@ def rejudge_rules(conn: sqlite3.Connection, *, apply: bool, limit: int) -> int:
     faith_note 里留存的编造点描述 + 当前校验原文（polished 优先）。
     dry-run 只统计；--apply 才写库。改判的 note 追加规则放行依据留痕。"""
     sql = """
-        select s.uid, s.faith_note,
+        select s.uid, s.faith_note, i.title,
                coalesce(nullif(trim(t.polished), ''), t.text) as source
         from summaries s
         join transcripts t on t.uid = s.uid and t.status = 'ok' and t.chars > 0
@@ -321,7 +363,8 @@ def rejudge_rules(conn: sqlite3.Connection, *, apply: bool, limit: int) -> int:
 
     resolved = kept = 0
     for index, row in enumerate(rows, 1):
-        all_pass, basis = _rule_adjudicate(row["source"] or "", row["faith_note"] or "")
+        all_pass, basis = _rule_adjudicate(
+            row["source"] or "", row["faith_note"] or "", title=row["title"] or "")
         if all_pass:
             resolved += 1
             if apply:
@@ -387,16 +430,23 @@ def rescore_suspect(conn: sqlite3.Connection, *, apply: bool,
     print(f"待重判 suspect {len(rows)} 条（口径 {PROMPT_VERSION}，RAGAS 分数）",
           flush=True)
 
-    ok = suspect = 0
+    ok = suspect = unknown = 0
     for index, row in enumerate(rows, 1):
         t0 = time.monotonic()
-        status, note = check_one(row["source"] or "", row["summary"] or "")
+        try:
+            status, note = check_one(row["source"] or "", row["summary"] or "",
+                                     row["title"] or "")
+        except Exception as exc:  # noqa: BLE001
+            # R26 fail-closed：异常不再默认通过（那会让模型故障变成静默放行）
+            status, note = "unknown", f"判定异常未通过：{type(exc).__name__}"
         cost = time.monotonic() - t0
         if status == "ok":
             ok += 1
-        else:
+        elif status == "suspect":
             suspect += 1
-        if apply:
+        else:
+            unknown += 1
+        if apply and status in ("ok", "suspect"):
             # Q55：等写锁重试。守护的审查子进程会持写锁（事务横跨多次
             # LLM 调用），这里撞上就等它 commit 完再写。
             # 之前直接写 → 「database is locked」→ 整轮重判白跑。
@@ -410,10 +460,10 @@ def rescore_suspect(conn: sqlite3.Connection, *, apply: bool,
         # 也看不出「在跑」还是「卡死」。
         if index % 5 == 0 or index == len(rows) or cost > 60:
             print(f"  [{index}/{len(rows)}] {cost:.0f}s "
-                  f"放回 {ok} / 维持 suspect {suspect}", flush=True)
+                  f"放回 {ok} / 维持 suspect {suspect} / 未判定 {unknown}", flush=True)
     if apply:
         conn.commit()
-    print(f"完成：放回主卷 {ok}，维持 suspect {suspect}"
+    print(f"完成：放回主卷 {ok}，维持 suspect {suspect}，未判定 {unknown}"
           + ("" if apply else "（dry-run，未写库）"))
     return 0
 
@@ -494,12 +544,31 @@ def main() -> int:
     rows = pick(conn, n)
     print(f"待检查 {total} 条，本轮处理 {len(rows)} 条（全量，不抽样）", flush=True)
 
-    suspect = 0
+    suspect = unknown = 0
+    # 连续多少条拿不到有效输出就判定「判定模型不可用」并中止本轮。
+    # R26：单条偶发失败只跳过该条（不写库、下轮重试），连续失败说明
+    # 模型挂了——继续跑只会把整批逐条静默放行或反复空转。
+    MAX_CONSECUTIVE_UNKNOWN = 5
+    streak = 0
     for index, row in enumerate(rows, 1):
         try:
-            status, note = check_one(row["source"] or "", row["summary"] or "")
+            status, note = check_one(row["source"] or "", row["summary"] or "",
+                                     row["title"] or "")
         except Exception as exc:  # noqa: BLE001
-            status, note = "ok", f"LLM异常默认通过:{type(exc).__name__}"
+            # R26 fail-closed：异常不再默认通过（见 _check_one_core 文档串）
+            status, note = "unknown", f"判定异常未通过：{type(exc).__name__}"
+        if status == "unknown":
+            unknown += 1
+            streak += 1
+            print(f"  ? [{index}/{len(rows)}] uid={row['uid']} {note[:60]}", flush=True)
+            if streak >= MAX_CONSECUTIVE_UNKNOWN:
+                conn.commit()
+                print(f"\n中止：连续 {streak} 条无有效判定，"
+                      f"判定模型疑似不可用（本轮未写入任何结论，下轮重试）", flush=True)
+                conn.close()
+                return 2
+            continue
+        streak = 0
         if status == "suspect":
             suspect += 1
         # 统一走 write_verdict：它同时写 faith_status/faith_note 与
@@ -510,8 +579,8 @@ def main() -> int:
         mark = "✗" if status == "suspect" else "✓"
         print(f"  {mark} [{index}/{len(rows)}] uid={row['uid']}  {note[:70]}", flush=True)
 
-    print(f"\n完成：ok {len(rows) - suspect}，suspect {suspect}"
-          f"（suspect 由 build_kb 挪入待复核卷）", flush=True)
+    print(f"\n完成：ok {len(rows) - suspect - unknown}，suspect {suspect}，"
+          f"未判定 {unknown}（suspect 由 build_kb 挪入待复核卷）", flush=True)
     conn.close()
     return 0
 

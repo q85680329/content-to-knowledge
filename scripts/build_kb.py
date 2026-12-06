@@ -63,7 +63,8 @@ from plan_structure import (  # noqa: E402
     DOMAIN_CN,
     DOMAIN_GROUP,
     INTENT_CN,
-    classify,
+    classify_item_with_fallback,
+    model_tags,
 )
 
 # 用途只决定卷内分节顺序，不决定进不进 ima。
@@ -112,6 +113,11 @@ def group_slot_min(group_name: str) -> int:
 MAX_TRANSCRIPT = 12_000    # 单条口播上限，超长转录截断，避免一条吃掉半卷
 MAX_OCR = 6_000            # 单条画面文字上限。实测最长 4831 字，留一点余量
 MAX_IMAGE_LINKS = 12       # 单条最多列 12 个原图地址，再多就把正文撑爆了
+
+# 图文条目画面文字短于这个长度时，整条信息只有图上几个字。分节渲染会让
+# 「画面文字」标题 + 每字一行占掉六七行版面（实测一条 OCR 全文 18 字，
+# 渲染成「[图 01.jpg]/改/珠/搭/配」六行），信息量却没变。改为一行呈现。
+SHORT_OCR_CHARS = 60
 
 # ---------------------------------------------------------------- 固定号段
 # 号段按远端实测状态写死（2026-12-03 核对）：
@@ -442,6 +448,11 @@ def load_content() -> dict[str, dict]:
         slot["concepts"] = []
         slot["tools"] = []
         slot["evidence"] = ""
+        # R26：标签也要清。图文条目的音轨是背景音乐，ASR 出来的歌词让摘要
+        # 模型编出「社会人心、江湖争斗、口播转录」这类与内容无关的标签，
+        # 而 related_map 会拿它算「相关条目」——配饰内容被连到江湖故事上。
+        # 真实标签在 row["tags"]（从标题 # 提的），不受影响。
+        slot["tags"] = ""
 
     conn.close()
     return out
@@ -732,23 +743,32 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
         # 而且这些乱码会污染 ima 的语义检索。识别出来后只保留可读的
         # 元信息头部（曲名/调弦/速度/制谱人），符号流换成「看原图」的标注。
         body, graphic_hint = render_ocr(ocr, len(images))
-        truncated = len(body) > MAX_OCR
-        if truncated:
-            body = body[:MAX_OCR]
-        if is_image:
-            head = f"画面文字（图文 OCR，{len(images)} 张图，共 {len(ocr)} 字"
+        # R26：图文 + 极短画面文字 → 一行内呈现（见 SHORT_OCR_CHARS）。
+        # 这类条目没有口播，画面文字就是全部内容；压成一行后读者一眼看完，
+        # 也不会出现「标题一行、正文一个字一行」的碎片版面。
+        if is_image and len(ocr) <= SHORT_OCR_CHARS and not graphic_hint:
+            flat = re.sub(r"\[图[^\]]*\]", " ", body)
+            flat = re.sub(r"\s+", " ", flat).strip()
+            if flat:
+                lines += ["", f"画面文字（{len(images)} 张图，共 {len(ocr)} 字）：{flat}", ""]
         else:
-            head = f"关键帧画面文字（补充信息，共 {len(ocr)} 字"
-        if truncated:
-            head += f"，此处截断至 {MAX_OCR} 字"
-        head += "）"
-        lines += ["", head, ""]
-        if graphic_hint:
-            # 引用块：实测 ima 保留引用块，用来放提示最合适
-            lines += [f"> {graphic_hint}", ""]
-        # 关键帧的模板格式（「画面」/「文字」）是给模型看的，
-        # 改写成读者能扫的形式：画面 N + 描述 + 画面上的文字。
-        lines += [entry_format.humanize_keyframes(entry_format.clean_body(body))]
+            truncated = len(body) > MAX_OCR
+            if truncated:
+                body = body[:MAX_OCR]
+            if is_image:
+                head = f"画面文字（图文 OCR，{len(images)} 张图，共 {len(ocr)} 字"
+            else:
+                head = f"关键帧画面文字（补充信息，共 {len(ocr)} 字"
+            if truncated:
+                head += f"，此处截断至 {MAX_OCR} 字"
+            head += "）"
+            lines += ["", head, ""]
+            if graphic_hint:
+                # 引用块：实测 ima 保留引用块，用来放提示最合适
+                lines += [f"> {graphic_hint}", ""]
+            # 关键帧的模板格式（「画面」/「文字」）是给模型看的，
+            # 改写成读者能扫的形式：画面 N + 描述 + 画面上的文字。
+            lines += [entry_format.humanize_keyframes(entry_format.clean_body(body))]
 
     # 原图：**内嵌**成 markdown 图片（Q91 之外的补充——用户明确要求图片出现在
     # md 里）。以前只给链接，ima 打开是一串网址，图片不会显示。
@@ -1015,8 +1035,11 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
     # 小组并进 19：与其让 8 条户外独占一个夹、检索时永远命中不到，不如先合流
     demoted: list[Folder] = []
     for slot, folder in list(folders.items()):
-        if slot == SLOT_REVIEW:
-            continue  # 待复核夹条目再少也不并入其他——隔离的意义就在此
+        if slot in (SLOT_REVIEW, SLOT_UNSORTED):
+            # 待复核是隔离夹，待归类是「分类待定」的暂存夹——两者都不是「小领域」，
+            # 不能因为条目少就并进 20-其他：并进去以后没人看得出哪些是分类没判出来的。
+            # R29 实测：模型兜底后待归类只剩 24 条，被并进 20 卷，等于分类欠账被藏起来了。
+            continue
         if folder.count and folder.count < group_slot_min(SLOT_GROUP.get(slot, "")):
             demoted.append(folder)
             spill.extend(folder.entries)
@@ -1144,7 +1167,7 @@ def build_overview_folder(folders: list[Folder], conn: sqlite3.Connection) -> Fo
                 meta.append(f"收录于 {(r['first_seen'] or '')[:7]}")
             if no:
                 meta.append(f"编号 {no}")
-            lines = [f"### {no or r['uid']}｜{(r['title'] or '（无标题）').strip()}", ""]
+            lines = [f"### {no or r['uid']}｜{entry_format.short_title((r['title'] or '').strip() or '（无标题）')}", ""]
             lines.append("- " + "　｜　".join(meta))
             if head:
                 lines.append(f"- {head}")
@@ -1861,7 +1884,21 @@ def main() -> int:
     for row in rows:
         if clean_row(row):
             stripped += 1
-        row["_cls"] = classify(row)
+        # R27：判不出领域时用模型标签兜底（只兜底，不合并——合并会改判
+        # 已归好的条目，实测 46 条迁移里 3 条明显错位）。
+        extra_tags = model_tags(
+            (content.get(row.get("native_id") or "") or {}).get("tags") or "",
+            row.get("media_kind") or "",
+        )
+        row["_cls"] = classify_item_with_fallback(
+            row["title"],
+            desc=row["desc"],
+            tags=row["tags"],
+            extra_tags=extra_tags,
+            media_kind=row.get("media_kind") or "",
+            # R29：关键词与模型标签都判不出时，查模型兜底缓存（uid 为空不查）
+            uid=row.get("uid") or "",
+        )
     if stripped:
         print(f"已从 {stripped} 条标题里剥掉采集残留的「版本过低」后缀，条目保留\n")
 

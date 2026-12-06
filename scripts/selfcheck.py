@@ -986,18 +986,29 @@ def check_venv_compat() -> None:
     check("I2 守护 venv 下的脚本可编译（3.11 语法兼容）", not broken,
           "；".join(broken)[:300] if broken else f"{len(files)} 个文件全部通过")
     # 顺便确认 venv 里守护需要的依赖齐了（tenacity 曾缺失导致全线崩）
+    #
+    # R26（2026-12-06）：原来只 import core.store / core.db_retry——
+    # **pypinyin 缺失查不出来**。而 core/near_match 在没有 pypinyin 时
+    # 只是把 _PINYIN_OK 置 False 静默降级（同音归一全部失效，只剩字面包含），
+    # 不报错、不缺失、导入照样成功。结果：开发机（3.13 装了 pypinyin）
+    # 规则层看着有效，守护（venv 3.11 没装）实际一直关着。
+    # 所以这里既要导入、还要断言降级开关是打开的。
     try:
         r = subprocess.run(
             [str(venv_py), "-c",
              "import sys; sys.path.insert(0, r'%s');"
-             "import core.store, core.db_retry; print('IMPORT_OK')" % str(ROOT)],
+             "import core.store, core.db_retry, core.near_match,"
+             "core.grounding, core.hallucination, core.numeric;"
+             "assert core.near_match._PINYIN_OK,"
+             " 'pypinyin 缺失：core.near_match 同音归一静默降级';"
+             "print('IMPORT_OK')" % str(ROOT)],
             capture_output=True, text=True, timeout=90,
         )
         ok = "IMPORT_OK" in (r.stdout or "")
-        detail = "" if ok else (r.stderr.strip().splitlines() or ["?"])[-1][:120]
+        detail = "" if ok else (r.stderr.strip().splitlines() or ["?"])[-1][:160]
     except (OSError, subprocess.SubprocessError) as exc:
         ok, detail = False, type(exc).__name__
-    check("I3 守护 venv 能导入核心模块（依赖齐全）", ok, detail)
+    check("I3 守护 venv 能导入核心模块（依赖齐全，含拼音归一）", ok, detail)
 
 
 def check_asset_hygiene(conn: sqlite3.Connection) -> None:
@@ -1227,6 +1238,70 @@ def check_classification(conn: sqlite3.Connection) -> None:
         n = len(_volume_entry_seqs(files))
         check(f"G34「{name}」卷存在且有内容（{n} 条）", n > 0,
               "" if n else "该卷被并进 20-其他：检查 MIN_GROUP_OVERRIDE 与领域词表")
+
+    check_fallback_invariant()
+
+
+def check_fallback_invariant() -> None:
+    """R27：模型标签只许兜底，不许改判已归好的条目。
+
+    为什么值得一条自检：把 `summaries.tags` 直接合并进 tags 更"简单"，
+    但实测会改判 46 条已归好条目（3 条明显错位，如「任务栏音乐控制器」
+    → 音乐乐器）。兜底版的设计约束是「base 判得出就绝不看第二证据源」，
+    这条约束一旦被后来的人改掉，卷归属会静默漂移，而且漂移是渐进的、
+    看单条都"有点道理"——必须在入口挡住。
+    """
+    from plan_structure import classify_item, classify_item_with_fallback
+
+    title = "混音教程：人声 EQ 怎么调"
+    tags = ["混音", "教程"]
+    base = classify_item(title, tags=tags)
+    if not base["domains"]:
+        check("G35 模型标签只兜底、不改判（前置样本失效）", False,
+              "样本标题已判不出领域，词表被改坏")
+        return
+    # 给一组能把领域顶到别处的标签：兜底必须完全不看它
+    alt = classify_item_with_fallback(
+        title, tags=tags, extra_tags=["摄影", "构图", "调色"], media_kind="video")
+    same = alt == base
+    # 图文条目即便判不出，也不能用模型标签（那是背景音乐歌词的产物）
+    img = classify_item_with_fallback(
+        "改 珠 搭 配", tags=[], extra_tags=["摄影", "构图"], media_kind="image")
+    img_ok = not img["domains"]
+    check("G35 模型标签只兜底：不改判已归类、图文不用标签",
+          same and img_ok,
+          "" if same and img_ok else
+          f"已归类被改判={not same}｜图文误用={not img_ok}")
+
+    # R29（2026-12-06）：模型兜底缓存的安全边界。
+    # 缓存是 JSON 里的派生结论，写坏一次就会把条目塞进错卷（ima 不可删），
+    # 所以两条底线必须常查：领域名合法、已归类的条目不被缓存顶掉。
+    from plan_structure import (  # noqa: PLC0415
+        DOMAIN_CN, DOMAIN_DEFAULT_INTENT, DOMAIN_GROUP, DOMAIN_KEYS,
+        DOMAIN_ORDER, load_model_classify,
+    )
+    cache = load_model_classify()
+    illegal = [u for u, v in cache.items() if (v or {}).get("domain") not in DOMAIN_KEYS]
+    regress = 0
+    for uid in list(cache)[:300]:
+        probe = classify_item_with_fallback(
+            "混音教程：人声 EQ 怎么调", tags=["混音"], extra_tags=[],
+            media_kind="video", uid=uid)
+        if probe.get("intent_source") == "model":
+            regress += 1
+    check("G36 模型兜底只补空缺：领域名合法、已归类不被缓存改判",
+          not illegal and not regress,
+          f"非法领域 {len(illegal)} 条｜已归类被改判 {regress} 条"
+          if (illegal or regress) else "")
+
+    # 领域定义是四张表联动（词表/中文名/合成组/默认性质/排序）。
+    # R24 加 health/fixit 时漏了综述种子，R29 加 pet/estate/writing 差点漏 DOMAIN_ORDER——
+    # 缺任何一张，分类结果要么落不进卷（KeyError→其他），要么排序抛异常。
+    missing = [k for k in DOMAIN_KEYS
+               if k not in DOMAIN_CN or k not in DOMAIN_GROUP
+               or k not in DOMAIN_DEFAULT_INTENT or k not in DOMAIN_ORDER]
+    check("G37 领域定义完整（词表/中文名/合成组/默认性质/排序五表对齐）",
+          not missing, f"缺定义：{missing}" if missing else "")
 
 
 def main() -> int:

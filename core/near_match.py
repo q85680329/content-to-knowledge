@@ -124,8 +124,25 @@ def _cjk_hit(source: str, term: str) -> str | None:
     return None
 
 
-def resolve_term(source: str, term: str) -> str | None:
-    """单个候选词能否归一到原文。返回放行依据或 None。"""
+def resolve_term(source: str, term: str, *, title: str = "") -> str | None:
+    """单个候选词能否归一到原文（或标题）。返回放行依据或 None。
+
+    R26（2026-12-06）：加 title 作为兜底证据源。理由见 adjudicate 的
+    文档串——摘要生成本来就带标题（summarize_batch.TEMPLATE_HEAD），
+    判定却只认正文，两边口径冲突。
+    """
+    hit = _resolve_in(source, term)
+    if hit:
+        return hit
+    if title:
+        hit = _resolve_in(title, term)
+        if hit:
+            return f"{hit}（标题）"
+    return None
+
+
+def _resolve_in(source: str, term: str) -> str | None:
+    """在单一文本里归一候选词。返回放行依据或 None。"""
     if not term:
         return None
     src_norm = _norm(source)
@@ -228,7 +245,7 @@ _OMISSION = re.compile(
 )
 
 
-def adjudicate(source: str, problems: str) -> tuple[bool, str]:
+def adjudicate(source: str, problems: str, *, title: str = "") -> tuple[bool, str]:
     """规则复核一组编造点。
 
     返回 (all_pass, basis)：
@@ -236,6 +253,13 @@ def adjudicate(source: str, problems: str) -> tuple[bool, str]:
       basis 是逐点依据（写进 faith_note 留痕）
     - all_pass=False：存在无法归一的点，保持 suspect；basis 是残留点
     没有提取到任何候选词的点视为「规则无法判定」，不放行。
+
+    R26：title 为可选兜底证据源。摘要在生成时就能看到标题
+    （summarize_batch 的 TEMPLATE_HEAD 把「标题：xxx」给了模型），
+    而此前判定只认正文——模型用标题里的游戏名写摘要，就必然被判
+    「原文没有」。实测 82 条可投递 suspect 里，确定性校验（数字/引文/
+    英文专名）的硬缺口从「仅正文 16 条」降到「正文+标题 3 条」，
+    13 条纯粹是口径冲突造成的假阳性。
     """
     points = split_points(problems)
     if not points:
@@ -253,7 +277,7 @@ def adjudicate(source: str, problems: str) -> tuple[bool, str]:
         bases = []
         all_ok = True
         for t in terms:
-            hit = resolve_term(source, t)
+            hit = resolve_term(source, t, title=title)
             if hit:
                 bases.append(f"{t}：{hit}")
             else:
