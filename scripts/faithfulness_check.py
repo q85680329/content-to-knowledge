@@ -28,6 +28,7 @@ import json
 import math
 import sqlite3
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -59,6 +60,10 @@ PROMPT = """你是摘要质检员。判断下面的「摘要」是否忠实于�
 3. 编造人名/地名/专有名词：原文没出现过的具体名字。
 4. 扭曲结论：摘要的判断与原文明确说的相反。
 
+**依据只认「原文正文」**：标题、话题标签、作者名都不算原文证据。
+摘要若只靠标题补出一个具体名称（原文正文里没有），仍算编造——
+实测有摘要把标题里的游戏名写进正文结论，这不因为「标题里有」就合法。
+
 以下【不算】不忠实（重要，判这些会造成大量误报）：
 - 概括、精简、合并要点：把原文三段话合成一句。
 - 同义改写：「隔空击飞」对应原文「将卡片击飞」；「提升照片美感」对应
@@ -66,6 +71,13 @@ PROMPT = """你是摘要质检员。判断下面的「摘要」是否忠实于�
 - 归纳出的类别名：原文说「第 12 代 CPU（12100、12400…）」，
   摘要写「12 代主板」属于概括，不是编造。
 - 省略细节、换用近义词、调整语序。
+- **ASR 同音/错字纠正（2026-12-06 补，误报大户）**：原文是语音识别结果，
+  常有同音误识。摘要把错字写成正确名称属于**应有的纠错**，不算编造。
+  实测样例：原文「非法 23」→ 摘要「FIFA23」；原文「生卡」→「声卡」；
+  原文「Cloud」→「Claude」。判断前先问一句：这个词会不会是原文某处的
+  同音误识？会，就不算编造。
+- **对原文本身的评价**（元陈述）：摘要写「本视频未讲解具体操作」
+  「内容以口号为主」是对原文的评论，不是对视频内容的断言，不算编造。
 
 判不忠实时，在 problems 里列出【所有】具体的编造点（哪个词/数字在原文找不到）——
 有几个列几个，不要只列第一个，也不要因为篇幅省略后面的。
@@ -141,6 +153,11 @@ def pick(conn: sqlite3.Connection, limit: int) -> list:
 SOURCE_LIMIT = 12000   # 校验原文取多少字（不是 4000：摘要覆盖全文，
                        # 截太短会导致后半段信息「找不到依据」而误判）
                        # 上限受 num_ctx 16384 约束，中文约 1 字 1 token
+
+# 判定口径版本（2026-12-06 p2）：加「ASR 纠错不算编造」「元陈述不算断言」
+# 「标题不算依据」三条。带版本号能一眼分清某条是旧口径还是新口径判的——
+# 否则重判后无法验证「新口径真生效」。
+PROMPT_VERSION = "p2-2026-12-06"
 
 
 def adjudicate_note(source: str, problems: str) -> tuple[str, str]:
@@ -229,6 +246,15 @@ def write_verdict(conn: sqlite3.Connection, uid: str, status: str, note: str) ->
 
 
 def check_one(source: str, summary: str) -> tuple[str, str]:
+    """返回 (faith_status, note)，note 统一带判定口径版本前缀。
+
+    版本前缀是重判验证的关键：没有它，「新口径跑了没」只能靠猜。
+    """
+    status, note = _check_one_core(source, summary)
+    return status, f"{PROMPT_VERSION}｜{note}" if note else PROMPT_VERSION
+
+
+def _check_one_core(source: str, summary: str) -> tuple[str, str]:
     """返回 (faith_status, note)。LLM 异常时默认 ok（宁可漏杀）。
 
     Q46（2026-12-05）：改用 JSON Schema 约束解码。原来只传
@@ -239,9 +265,12 @@ def check_one(source: str, summary: str) -> tuple[str, str]:
     """
     prompt = PROMPT.format(source=(source or "")[:SOURCE_LIMIT],
                             summary=(summary or "")[:600])
+    # timeout 180→100：实测正常一条 2.5~8 秒，100 秒是 12 倍余量。
+    # 2026-12-06 实测一次调用挂住，整批 133 条 10 分钟零进展、
+    # 进程 CPU 只有 0.28 秒——单条没有上限时，一条挂住就废掉整批。
     result = schema_llm.chat_json(
         HOST, "qwen3.5:9b", prompt, schema_llm.FAITHFULNESS_SCHEMA,
-        timeout=180, num_predict=800, num_ctx=16384,
+        timeout=100, num_predict=800, num_ctx=16384,
         task="faithfulness",     # Q73：成本记账的任务标签
     )
     if not result or "faithful" not in result:
@@ -346,15 +375,23 @@ def rescore_suspect(conn: sqlite3.Connection, *, apply: bool,
         join items i on i.uid = s.uid
         where s.status = 'ok' and s.faith_status = 'suspect'
           and coalesce(i.keep_status, '') != 'drop'
+          and coalesce(s.faith_note, '') not like ? || '%'
     """
+    # 排除「已用本口径判过」的条目：判完仍 suspect 的会继续留在集合里，
+    # 加 --limit 分批时每一批都会重判同一批前 N 条（实测第一批原地打转）。
+    params: list = [PROMPT_VERSION]
     if limit > 0:
-        sql += f" limit {int(limit)}"
-    rows = conn.execute(sql).fetchall()
-    print(f"待重判 suspect {len(rows)} 条（RAGAS 分数口径）", flush=True)
+        sql += " limit ?"
+        params.append(int(limit))
+    rows = conn.execute(sql, params).fetchall()
+    print(f"待重判 suspect {len(rows)} 条（口径 {PROMPT_VERSION}，RAGAS 分数）",
+          flush=True)
 
     ok = suspect = 0
     for index, row in enumerate(rows, 1):
+        t0 = time.monotonic()
         status, note = check_one(row["source"] or "", row["summary"] or "")
+        cost = time.monotonic() - t0
         if status == "ok":
             ok += 1
         else:
@@ -365,16 +402,51 @@ def rescore_suspect(conn: sqlite3.Connection, *, apply: bool,
             # 之前直接写 → 「database is locked」→ 整轮重判白跑。
             # write_verdict 顺带维护 needs_rewrite（Q70 闭环）。
             write_verdict(conn, row["uid"], status, note)
-            if index % 10 == 0:
-                conn.commit()
-        if index % 5 == 0 or index == len(rows):
-            print(f"  [{index}/{len(rows)}] 放回 {ok} / 维持 suspect {suspect}",
-                  flush=True)
+            # **每条都 commit**：原来每 10 条才提交，长事务持有写锁 →
+            # 下一条 LLM 返回时的成本记账（独立连接写 llm_calls）撞锁，
+            # 等 10 分钟。实测整批 133 条因此零进展。
+            conn.commit()
+        # 逐条打印耗时：只按 %5 打印时，某条挂住看不出是哪条、
+        # 也看不出「在跑」还是「卡死」。
+        if index % 5 == 0 or index == len(rows) or cost > 60:
+            print(f"  [{index}/{len(rows)}] {cost:.0f}s "
+                  f"放回 {ok} / 维持 suspect {suspect}", flush=True)
     if apply:
         conn.commit()
     print(f"完成：放回主卷 {ok}，维持 suspect {suspect}"
           + ("" if apply else "（dry-run，未写库）"))
     return 0
+
+
+def cleanup_no_body_suspect(conn: sqlite3.Connection, *, apply: bool) -> int:
+    """清理「无正文」条目上的忠实度残留标记（零 LLM 开销）。
+
+    这些条目 summaries.status='no_body'（摘要只依据标题生成、不进知识库），
+    但历史上被忠实度检查判过 suspect 并留在库里 → 计数虚高
+    （实测 163 条「可疑」里 30 条属此类，真实需要处理的是 133 条）。
+
+    忠实度检查的前提是「有原文可比对」；没有原文就不是「可疑」，
+    而是「不适用」。置空 faith_status 并留一句说明，比留 suspect 诚实。
+    """
+    rows = conn.execute(
+        """
+        select s.uid from summaries s join items i on i.uid = s.uid
+        where s.faith_status = 'suspect'
+          and coalesce(s.status, '') = 'no_body'
+          and coalesce(i.keep_status, '') != 'drop'
+        """
+    ).fetchall()
+    print(f"无正文却标 suspect：{len(rows)} 条", flush=True)
+    if apply:
+        for row in rows:
+            _execute_locked(
+                conn,
+                "update summaries set faith_status='', faith_note=? where uid=?",
+                ("无正文，不适用忠实度检查（摘要仅依据标题）", row["uid"]),
+            )
+        conn.commit()
+        print(f"已清理 {len(rows)} 条（faith_status 置空）", flush=True)
+    return len(rows)
 
 
 def main() -> int:
@@ -389,11 +461,18 @@ def main() -> int:
     parser.add_argument("--rescore", action="store_true",
                         help="Q52：用 RAGAS 分数口径重判存量 suspect"
                              "（每条都要 LLM 调用，配 --limit 控制批量）")
+    parser.add_argument("--fix-no-body", action="store_true",
+                        help="清理「无正文」条目上的 suspect 残留（零 LLM）")
     args = parser.parse_args()
 
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
     ensure_columns(conn)
+
+    if args.fix_no_body:
+        cleanup_no_body_suspect(conn, apply=args.apply)
+        conn.close()
+        return 0
 
     if args.rescore:
         rc = rescore_suspect(conn, apply=args.apply, limit=args.limit)

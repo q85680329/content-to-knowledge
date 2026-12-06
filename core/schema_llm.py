@@ -82,19 +82,31 @@ def _log_call(model: str, task: str, prompt_tokens: int, eval_tokens: int,
     try:
         from datetime import datetime, timezone
         import sqlite3
-        from .db_retry import _execute_locked
-        conn = sqlite3.connect(_CALL_DB, timeout=5)
+        import time
+        conn = sqlite3.connect(_CALL_DB, timeout=2)
         try:
-            _execute_locked(
-                conn,
-                "insert into llm_calls (task, model, ok, prompt_tokens, "
-                "eval_tokens, duration_ms, at) values (?,?,?,?,?,?,?)",
-                (task or "", model or "", 1 if ok else 0,
-                 int(prompt_tokens or 0), int(eval_tokens or 0),
-                 int(duration_ms or 0),
-                 datetime.now(timezone.utc).isoformat(timespec="seconds")),
-            )
-            conn.commit()
+            params = (task or "", model or "", 1 if ok else 0,
+                      int(prompt_tokens or 0), int(eval_tokens or 0),
+                      int(duration_ms or 0),
+                      datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            # **这里刻意用短退避（3 次 × 2 秒），不用 core.db_retry 的
+            # 20 次 × 30 秒**：记账是辅助功能，绝不能因为等锁把主流程拖住。
+            # 2026-12-06 实测事故：rescore 每 10 条才 commit，第 2 条调用
+            # 返回后记账撞上主连接未提交的写锁 → 等 10 分钟 → 整批 133 条
+            # 零进展、进程 CPU 只有 0.28 秒，看起来像「模型卡死」。
+            for attempt in range(3):
+                try:
+                    conn.execute(
+                        "insert into llm_calls (task, model, ok, prompt_tokens, "
+                        "eval_tokens, duration_ms, at) values (?,?,?,?,?,?,?)",
+                        params,
+                    )
+                    conn.commit()
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc) or attempt == 2:
+                        raise
+                    time.sleep(1.5)
         finally:
             conn.close()
     except Exception as exc:      # noqa: BLE001  记账失败不影响主流程

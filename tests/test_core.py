@@ -366,3 +366,46 @@ def test_transcript_failure_attempts_persist():
             assert conn.execute(
                 "select attempts from transcripts where uid='douyin:1'"
             ).fetchone()["attempts"] == 0
+
+
+# ------------------------------------------------- Q104 记账撞锁不能拖死主流程
+
+def test_llm_cost_logging_does_not_block_on_write_lock():
+    """成本记账撞上写锁必须快速放弃，不能把主流程拖住十分钟。
+
+    2026-12-06 实测事故：rescore 每 10 条才 commit，长事务持写锁 →
+    下一条调用返回后的记账（独立连接写 llm_calls）等 20×30s →
+    整批 133 条零进展、进程 CPU 仅 0.28s，看起来像模型卡死。
+    """
+    import sqlite3
+    import tempfile
+    import time
+    from pathlib import Path
+
+    from core import schema_llm
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "calls.sqlite3"
+        setup = sqlite3.connect(db, timeout=5)
+        setup.execute(
+            "create table llm_calls (task text, model text, ok int, "
+            "prompt_tokens int, eval_tokens int, duration_ms int, at text)"
+        )
+        setup.commit()
+        holder = sqlite3.connect(db, timeout=5)
+        holder.execute("begin immediate")
+        holder.execute(
+            "insert into llm_calls values ('x','y',1,0,0,0,'')"
+        )
+        origin = schema_llm._CALL_DB
+        schema_llm._CALL_DB = db
+        try:
+            started = time.monotonic()
+            schema_llm._log_call("m", "faithfulness", 1, 1, 1)   # 不抛异常
+            elapsed = time.monotonic() - started
+        finally:
+            schema_llm._CALL_DB = origin
+            holder.rollback()
+            holder.close()
+            setup.close()
+        assert elapsed < 15, f"记账等锁 {elapsed:.1f}s，退避太长了"

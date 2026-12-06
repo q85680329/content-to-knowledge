@@ -705,6 +705,30 @@ def check_q70_rewrite_loop() -> None:
     check("G20 重写带质检意见（专用 prompt + 取数带回 faith_note）", rw_ok,
           "" if rw_ok else "REWRITE_TEMPLATE 缺 faith_note/prev_summary，或取数没带回质检意见")
 
+    # 2026-12-06：重判「每 10 条才 commit」= 长事务持写锁 →
+    # 下一条调用返回后的成本记账撞锁，而记账的等锁退避是 20×30s。
+    # 实测整批 133 条 10 分钟零进展、进程 CPU 仅 0.28s，看着像模型卡死。
+    # 两处都要钉住：重判必须每条提交，记账必须短退避。
+    spec_fc = importlib.util.spec_from_file_location(
+        "_fc_probe", str(ROOT / "scripts" / "faithfulness_check.py"))
+    fc = importlib.util.module_from_spec(spec_fc)
+    try:
+        spec_fc.loader.exec_module(fc)
+    except Exception as exc:  # noqa: BLE001
+        check("G25 faithfulness_check 可导入", False, f"{type(exc).__name__}: {exc}")
+        return
+    rs_src = _inspect.getsource(fc.rescore_suspect)
+    per_row = ('write_verdict(conn, row["uid"], status, note)' in rs_src
+               and "index % 10" not in rs_src
+               and rs_src.count("conn.commit()") >= 2)
+    check("G25 重判每条提交（长事务会把成本记账拖死 10 分钟）", per_row,
+          "" if per_row else "rescore_suspect 仍在批量 commit（index % 10）")
+    from core import schema_llm
+    log_src = _inspect.getsource(schema_llm._log_call)
+    short_backoff = ("_execute_locked" not in log_src and "range(3)" in log_src)
+    check("G26 成本记账用短退避（记账不能阻塞主流程）", short_backoff,
+          "" if short_backoff else "_log_call 又用上了 20×30s 的长退避")
+
     # 触发器：重写候选**本来就都有 ok 摘要**，所以 count_pending 的
     # 「待摘要」永远是 0 —— 守护若只看 to_summarize，这批条目永远不会被跑。
     # G14/G15 验证的是「能取到」，这里验证「主循环真的会去看」。
