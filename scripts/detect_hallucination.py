@@ -60,10 +60,13 @@ def _run_selfcheck(conn: sqlite3.Connection, limit: int = 0) -> dict:
     # 而 2367 条里只有 132 条带可疑点 → limit=200 实际只检查到 15 条。
     # 现在改成：先筛出「有可疑点」的，再取前 N 条。
     sql = """
-        select uid, text, halluc_status, halluc_note
-        from transcripts
-        where status = 'ok' and chars > 0
-          and (halluc_note like '%flags%' or halluc_note != '')
+        select t.uid, t.text, t.halluc_status, t.halluc_note
+        from transcripts t join items i on i.uid = t.uid
+        where t.status = 'ok' and t.chars > 0
+          and (t.halluc_note like '%flags%' or t.halluc_note != '')
+          -- R23：只判会进知识库的条目。keep_status='drop' 的（带货/广告，
+          -- 实测 50 条）无论判成什么都进不了卷，重判纯属烧 GPU。
+          and coalesce(i.keep_status, '') != 'drop'
     """
     rows = conn.execute(sql).fetchall()
     # 先筛出真正有可疑点的（note 格式两种，见 _extract_flags）
@@ -115,8 +118,12 @@ def _run_selfcheck(conn: sqlite3.Connection, limit: int = 0) -> dict:
                 (json.dumps(old_note, ensure_ascii=False), row["uid"]),
             )
             unstable += 1
-        if i % 10 == 0:
-            conn.commit()
+        # 【R23】必须**每条**提交，不能每 10 条一次：每条本身就要跑 3 次
+        # LLM 调用（约 10~15 秒），10 条攒一个事务等于持写锁 2 分钟，
+        # core.schema_llm._log_call 用独立连接写 llm_calls 会一直撞锁
+        # （实测日志刷满「记账失败：database is locked」，成本表整段缺失）。
+        # 同一坑在 faithfulness_check（R19）已经踩过一次。
+        conn.commit()
     conn.commit()
     return {"checked": checked, "suspect": suspect,
             "cleared": cleared, "unstable": unstable}

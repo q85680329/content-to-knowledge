@@ -205,10 +205,58 @@ def normalize_numeric_tokens(text: str) -> Counter:
     return out
 
 
+_BOTH_NUM = re.compile(
+    r"(\d+(?:\.\d+)?)|([" + _CN_CHARS + r"]{1,8})"
+)
+
+
+def numeric_stream(text: str) -> str:
+    """按出现顺序把数字拼成一条字符流（R23 新增）。
+
+    用途：识别「同一个数被写成不同切分」这种**写法差异**，而非数值改变。
+    实测（2026-12-06 吉他教学内容被误隔离）纠错会把口语数字标准化并加分隔符：
+
+        「456」→「4 5 6」「4321弦」→「4、3、2、1 弦」
+        「五六弦」→「5、6 弦」「五一」→「5、1」
+
+    多重集合比对会把这种当成「丢失 N 个 + 新增 M 个」，比例 100%，
+    于是被标「数字漂移」进隔离卷——数字其实一个没改。
+
+    这里把**单字中文数字**（一~九/两/零）也折成 ASCII 后拼起来，于是
+    上面四种写法两侧都是 `456` / `4321` / `56` / `51`，可判为同一串。
+    带单位的中文数字（十/百/千/万/亿，如「七十六」「三千五百」）**不进**
+    字符流——它们由 normalize_numeric_tokens 的按值归一处理，混进字符流
+    反而会把「七十六」和「76」拆成不同签名。
+
+    真正的改数（456→457、13 个→3 个）字符流不同，仍然能检出。
+    """
+    if not text:
+        return ""
+    text = to_simplified(text)
+    rest = _AR_UNIT.sub(
+        lambda m: " " + _fmt_num(float(m.group(1)) * _UNIT_SCALE[m.group(2)]) + " ",
+        text,
+    )
+    parts: list[str] = []
+    for m in _BOTH_NUM.finditer(rest):
+        ar, cn = m.group(1), m.group(2)
+        if ar:
+            parts.append(_fmt_num(float(ar.replace(",", ""))))
+            continue
+        if any(ch in _CN_SMALL_UNITS or ch in _CN_BIG_UNITS for ch in cn):
+            continue        # 带单位：交给按值归一，不进字符流
+        parts.append("".join(str(_CN_DIGITS[ch]) for ch in cn if ch in _CN_DIGITS))
+    return "".join(parts)
+
+
 def numeric_diff(raw: str, out: str) -> tuple[int, int, int]:
     """返回 (丢失数, 新增数, 原文数字总数)。
 
     丢失 = 原文有而纠错后没有；新增 = 纠错后有而原文没有。
+
+    R23：先比「数字字符流」。若两侧拼起来完全一致，只是被空格/顿号隔开的
+    位置不同（「456」↔「4 5 6」），判定为**没有漂移**，直接返回 0 增量。
+    否则再按归一化多重集合比对。
 
     注意：原转录里的 Whisper 幻觉重复会塞进大量数字，纠错又会顺手清理
     这些重复，因此本检测仍会把「清理幻觉重复」报成「丢失数字」。
@@ -217,9 +265,14 @@ def numeric_diff(raw: str, out: str) -> tuple[int, int, int]:
     """
     src = normalize_numeric_tokens(raw)
     dst = normalize_numeric_tokens(out)
+    total = sum(src.values())
+    raw_stream = numeric_stream(raw)
+    if raw_stream and raw_stream == numeric_stream(out):
+        # 数字一个没变，只是切分/分隔符不同
+        return 0, 0, total
     lost = sum((src - dst).values())
     added = sum((dst - src).values())
-    return lost, added, sum(src.values())
+    return lost, added, total
 
 
 if __name__ == "__main__":  # 手工自检
@@ -248,3 +301,15 @@ if __name__ == "__main__":  # 手工自检
         got = {k: v for k, v in normalize_numeric_tokens(text).items() if v}
         flag = "OK " if got == expect else "FAIL"
         print(f"{flag} {text!r} -> {got} (期望 {expect})")
+
+    print("\n--- numeric_diff：连写数字被拆开不算漂移（R23）---")
+    diffs = [
+        ("弹 456 弦", "弹 4 5 6 弦", (0, 0, 1)),      # 拆分不算
+        ("1234 和 5678", "1 2 3 4 和 5 6 7 8", (0, 0, 2)),
+        ("共 13 个案例", "共 3 个案例", (1, 1, 1)),     # 真改数要检出
+        ("速度 120", "速度 120", (0, 0, 1)),
+    ]
+    for raw, out, expect in diffs:
+        got = numeric_diff(raw, out)
+        flag = "OK " if got == expect else "FAIL"
+        print(f"{flag} {raw!r} -> {out!r} = {got} (期望 {expect})")

@@ -127,6 +127,44 @@ def numeric_drift(raw: str, out: str, *, lost_ratio: float = 0.2, min_hits: int 
     return "；".join(flags)
 
 
+# 「数字漂移」的标记前缀。R23 起这类**不再隔离**（见 drift_only_note）：
+# 隔离卷的语义是「正文不可信」，而数字漂移是「正文可用、个别数字被纠错
+# 调整过」，性质与忠实度待核同级 → 留主卷打提示即可。
+DRIFT_PREFIX = "数字漂移："
+
+
+def drift_only_note(note: str) -> bool:
+    """这个 suspect 标记**是否只由数字漂移构成**（不含编造/重复/乱码）。
+
+    halluc_note 两种格式（见 scripts/detect_hallucination._extract_flags）：
+    - JSON：`{"flags": [...], "review": [...], "selfcheck": {...}}`
+    - 纯文本：「单字 'x' 连续重复 30 次；命中已知幻觉句「…」」
+
+    判据（宁可保守，只有全部可疑点都是数字漂移才返回 True）：
+    1. 有 selfcheck 且它判 suspect → False（采样认为有编造，是最强信号）
+    2. 有 selfcheck 但只是 unstable 记录 → 不看它，继续看 flags
+    3. flags 非空**且**每一条都以「数字漂移：」开头 → True
+    """
+    raw = (note or "").strip()
+    if not raw:
+        return False
+    flags: list[str] = []
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        sc = data.get("selfcheck") or {}
+        if str(sc.get("status") or "") == "suspect":
+            return False
+        flags = [str(f) for f in (data.get("flags") or []) if f]
+    else:
+        flags = [p.strip() for p in raw.replace("\n", "；").split("；") if p.strip()]
+    if not flags:
+        return False
+    return all(f.startswith(DRIFT_PREFIX) for f in flags)
+
+
 def detect_text(text: str) -> HallucResult:
     """纯文本检测：对已入库、没有段级信号的转录也适用。"""
     result = HallucResult(status="clean")

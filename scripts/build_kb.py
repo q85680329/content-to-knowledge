@@ -89,6 +89,7 @@ from core import entry_format  # noqa: E402  2026-12-05：条目结构化呈现
 from core import image_link  # noqa: E402  2026-12-06：图片直链有效期判定（Q101）
 from core import md_design  # noqa: E402  2026-12-05：按 ima 实测的排版规范
 from core.ima_target import kb_id as resolve_kb_id  # noqa: E402  Q90：kb_id 单一来源
+from core.hallucination import drift_only_note  # noqa: E402  R23：数字漂移不隔离
 from core.ocr_shape import render_ocr  # noqa: E402  图形化 OCR 的识别与标注
 from core.textutil import ocr_lead  # noqa: E402
 from core.upload_gate import require_confirm  # noqa: E402
@@ -98,6 +99,16 @@ MAX_ENTRIES = 600          # 单卷条数上限：ima 的检索在大文件上�
 MAX_BYTES = 300_000        # 单卷字节上限：纯目录约 250 字节/条，600 条约 150KB；
                            # 带正文的条目会迅速顶到这里，所以两个上限都要看
 MIN_GROUP = 25             # 一个领域不足这个数就不单独建夹，并进 19-其他知识
+# R24：这两个生活领域是用户明确要求独立成卷的（「新开 2 个生活领域」）。
+# 实测只有 20 出头，按全局 25 的门槛会被并进「20-其他」，等于没开——
+# 所以给它们单独的低门槛。等条目涨上来后这个覆盖不影响任何判断。
+MIN_GROUP_OVERRIDE = {"健康与育儿": 10, "家居维修": 10}
+
+
+def group_slot_min(group_name: str) -> int:
+    """取某个卷组的最小条目门槛（默认 MIN_GROUP，个别组可覆盖）。"""
+    return MIN_GROUP_OVERRIDE.get(group_name, MIN_GROUP)
+
 MAX_TRANSCRIPT = 12_000    # 单条口播上限，超长转录截断，避免一条吃掉半卷
 MAX_OCR = 6_000            # 单条画面文字上限。实测最长 4831 字，留一点余量
 MAX_IMAGE_LINKS = 12       # 单条最多列 12 个原图地址，再多就把正文撑爆了
@@ -117,7 +128,13 @@ GROUP_SLOT = {
     "户外与出行": 16,
     "影视与读书": 18,
     "体育与竞技": 19,
+    # R24（2026-12-06）新开两组。号只增不改：21 已被「待归类」占用，
+    # 20 是「其他」的溢出口，所以从这里接 22、23。
+    "健康与育儿": 22,
+    "家居维修": 23,
 }
+# 槽位 → 卷组名（reverse 查表，用于门槛判定与日志）
+SLOT_GROUP = {slot: name for name, slot in GROUP_SLOT.items()}
 SLOT_BUY_TOOL = 17
 SLOT_OTHER = 20            # 装「条数不够单独建夹」的小领域，也留给以后的新平台溢出
 SLOT_REVIEW = 29           # 待复核隔离卷：幻觉/摘要抽检不合格的条目，不混入主卷
@@ -139,6 +156,8 @@ GROUP_TITLE = {
     "户外与出行": "户外与出行",
     "影视与读书": "影视与读书",
     "体育与竞技": "体育与竞技",
+    "健康与育儿": "健康与育儿",
+    "家居维修": "家居维修",
 }
 # 17 号沿用旧名「购物与种草」，避免同义重复夹（ima 删不掉夹）
 NAME_BUY_TOOL = "购物与种草"
@@ -152,6 +171,8 @@ GROUP_DESC = {
     "户外与出行": "露营、徒步、骑行、自驾、旅行路线与汽车",
     "影视与读书": "电影剧集解说、观影记录、书籍与诗词文化",
     "体育与竞技": "足球篮球、赛事、球员与体育资讯",
+    "健康与育儿": "医学健康科普、用药与体检、育儿与早教",
+    "家居维修": "五金工具、下水电路、门窗墙面与家电拆装维修",
 }
 DESC_BUY_TOOL = "测评、开箱、平替、推荐、避坑、价格与链接"
 DESC_OTHER = "领域归属偏小众、样本还不足以单独建夹的内容"
@@ -342,7 +363,8 @@ def load_content() -> dict[str, dict]:
 
     # 有纠错就用纠错版：原始 ASR 的错字会原封不动进 ima，检索和阅读都受影响
     for row in conn.execute(
-        "select t.native_id, t.text, t.polished, t.chars, t.halluc_status from transcripts t"
+        "select t.native_id, t.text, t.polished, t.chars, t.halluc_status, t.halluc_note"
+        " from transcripts t"
         " join items i on i.uid = t.uid"
         " where t.status='ok' and t.chars > 0"
         " and (i.keep_status is null or i.keep_status != 'drop')"
@@ -352,9 +374,17 @@ def load_content() -> dict[str, dict]:
         slot["text"] = body
         slot["chars"] = row["chars"] or 0
         if row["halluc_status"] == "suspect":
-            # 【2026-12-05】幻觉是**最严重**的标记——转录本身可能是编的，
-            # 正文不可信 → 必须隔离，不参与「keep 优先」回主卷。
-            slot["suspect_reason"] = "转录疑似幻觉/数字漂移，人工复核后回主卷"
+            if drift_only_note(row["halluc_note"] or ""):
+                # R23【2026-12-06】：只有「数字漂移」的标记不隔离。
+                # 隔离卷的语义是「正文不可信」；数字漂移是纠错把个别数字
+                # 调整/标准化过，正文本身可用，性质与忠实度待核同级 →
+                # 留主卷，打一句提示，让读者知道数字要核对口播原文。
+                # 实测 9 条吉他内容仅因「456」被写成「4、5、6」就被隔离。
+                slot["number_warn"] = "个别数字经纠错调整，与口播原文可能不一致"
+            else:
+                # 幻觉是**最严重**的标记——转录本身可能是编的，
+                # 正文不可信 → 必须隔离，不参与「keep 优先」回主卷。
+                slot["suspect_reason"] = "转录疑似幻觉，人工复核后回主卷"
 
     # 摘要必须挂在「有正文」的条目上。2026-12-05 发现：40 条无口播条目的正文
     # 被清空成 empty，摘要却仍是 ok，这条查询不看正文，于是渲染出一批
@@ -589,6 +619,9 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
         # Q92：正文里不写内部状态词（keep_status / transcripts / faith_status），
         # 读者只需要知道「这条待复核」，具体原因在控制台与库里查。
         meta_rows.append(("状态", "⚑ 待复核（内容待人工确认）"))
+    elif extra.get("number_warn"):
+        # R23：只有数字漂移的条目留主卷，标一句提示（不隔离）。
+        meta_rows.append(("提示", f"⚑ {extra['number_warn']}"))
     elif extra.get("summary_warn"):
         # 【2026-12-05】「keep 优先」：摘要被判不可信但正文可信的条目回主卷，
         # 在这里标一句让读者知道这段摘要要核对口播原文。
@@ -984,7 +1017,7 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
     for slot, folder in list(folders.items()):
         if slot == SLOT_REVIEW:
             continue  # 待复核夹条目再少也不并入其他——隔离的意义就在此
-        if folder.count and folder.count < MIN_GROUP:
+        if folder.count and folder.count < group_slot_min(SLOT_GROUP.get(slot, "")):
             demoted.append(folder)
             spill.extend(folder.entries)
             del folders[slot]
@@ -1417,7 +1450,8 @@ def print_report(folders: list[Folder], inbox: list[dict], junk: list[dict],
     if demoted:
         print("\n【条数不足已合流】")
         for f in demoted:
-            print(f"  {f.folder_name}（{f.count} 条 < {MIN_GROUP}）→ 并入 {SLOT_OTHER:02d} 其他")
+            print(f"  {f.folder_name}（{f.count} 条 < "
+                  f"{group_slot_min(SLOT_GROUP.get(f.slot, ''))}）→ 并入 {SLOT_OTHER:02d} 其他")
 
     print("\n【卷明细】")
     for folder in folders:

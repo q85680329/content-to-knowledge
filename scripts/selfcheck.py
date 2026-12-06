@@ -1130,6 +1130,80 @@ def check_no_body_terminal(conn: sqlite3.Connection) -> None:
           if stray else f"在库 {keep_no_body} 条目录条目，正文已清")
 
 
+def _volume_entry_seqs(paths) -> list[int]:
+    """从卷文件取每条的稳定编号 `### NN-SSSS｜标题` 里的 SSSS（= items.seq）。"""
+    out: list[int] = []
+    for path in paths:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for line in text.splitlines():
+            m = re.match(r"^### (\d{2})-(\d+)(?:｜|$)", line)
+            if m:
+                out.append(int(m.group(2)))
+    return out
+
+
+def check_review_separation(conn: sqlite3.Connection) -> None:
+    """R23：待复核卷只装「正文不可信」的条目，只有数字漂移的不该被隔离。
+
+    背景（2026-12-06）：9 条吉他教学内容仅因「456」被纠错写成「4、5、6」
+    就被判「数字漂移」隔离进 29-待复核——数字一个都没改，正文完全可用。
+    现在「只有数字漂移」的条目回主卷、卷内打「⚑ 个别数字经纠错调整」。
+
+    这里按卷文件反查库：隔离卷里每条的 halluc_note 若「只有数字漂移」→ 失败。
+    不能只比库里的 suspect 计数（那是分流前口径，正是出错的地方）。
+    """
+    from core.hallucination import drift_only_note
+
+    files = sorted((ROOT / "ima-export").glob("29-待复核-*.md"))
+    if not files:
+        check("G32 待复核卷不含「仅数字漂移」条目", True, "当前无待复核卷")
+        return
+    seqs = _volume_entry_seqs(files)
+    bad: list[str] = []
+    for seq in seqs:
+        row = conn.execute(
+            "select t.halluc_note, i.title from items i"
+            " left join transcripts t on t.uid = i.uid where i.seq = ?",
+            (seq,),
+        ).fetchone()
+        if row and drift_only_note(row[0] or ""):
+            bad.append(f"{seq}｜{(row[1] or '')[:18]}")
+    check(f"G32 待复核卷 {len(seqs)} 条中不含「仅数字漂移」条目",
+          not bad,
+          ("被误隔离：" + "；".join(bad[:3])) if bad else "")
+
+
+def check_classification(conn: sqlite3.Connection) -> None:
+    """R24：分类覆盖率 + 两个新开的生活领域卷。
+
+    ① 待归类占比 ≤ 15%。2026-12-06 之前是 260 条（11%）但其中 260 条
+      领域分**全为 0**——词表缺「摄影/歌手/iphone/dj/琴行」这类基础词，
+      且根本没有健康/育儿/五金维修领域。补表后比例降到 8% 左右；
+      这个词表若被改坏（删词、写错），比例会立刻反弹，这里做兜底。
+    ② 22 健康与育儿 / 23 家居维修 必须存在且有内容：用户明确要求新开的，
+      低于 MIN_GROUP_OVERRIDE 的门槛会被并进「20-其他」，等于没开。
+    """
+    out = ROOT / "ima-export"
+    unsorted_files = sorted(out.glob("21-待归类-*.md"))
+    unsorted_n = len(_volume_entry_seqs(unsorted_files))
+    # 分母：只算领域内容卷，排除聚合卷（01/02/03/08/10）与待复核隔离卷（29）
+    content_n = 0
+    for path in sorted(out.glob("*.md")):
+        if path.name[:2] in ("01", "02", "03", "08", "10", "29"):
+            continue
+        content_n += len(_volume_entry_seqs([path]))
+    ratio = (unsorted_n / content_n) if content_n else 0.0
+    check(f"G33 待归类占比 {ratio * 100:.1f}%（{unsorted_n}/{content_n}）≤ 15%",
+          ratio <= 0.15,
+          "" if ratio <= 0.15 else "分类词表可能被改坏，先在 260 条上跑 classify 抽查")
+
+    for slot, name in ((22, "健康与育儿"), (23, "家居维修")):
+        files = sorted(out.glob(f"{slot:02d}-*.md"))
+        n = len(_volume_entry_seqs(files))
+        check(f"G34「{name}」卷存在且有内容（{n} 条）", n > 0,
+              "" if n else "该卷被并进 20-其他：检查 MIN_GROUP_OVERRIDE 与领域词表")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="项目口径与状态机自检")
     ap.add_argument("--verbose", action="store_true", help="打印全部明细")
@@ -1173,6 +1247,9 @@ def main() -> int:
         check_briefing_sync(conn)
         print("\n[M] 摘要终态口径")
         check_no_body_terminal(conn)
+        print("\n[N] 待复核分流与分类覆盖（R23/R24）")
+        check_review_separation(conn)
+        check_classification(conn)
     finally:
         conn.close()
 
