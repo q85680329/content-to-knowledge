@@ -1204,7 +1204,7 @@ def check_review_separation(conn: sqlite3.Connection) -> None:
         ).fetchone()
         if row and drift_only_note(row[0] or ""):
             bad.append(f"{seq}｜{(row[1] or '')[:18]}")
-    check(f"G32 待复核卷 {len(seqs)} 条中不含「仅数字漂移」条目",
+    check(f"G32 待复核卷 {len(seqs)} 条中不含「仅软标记」条目（R31 放宽）",
           not bad,
           ("被误隔离：" + "；".join(bad[:3])) if bad else "")
 
@@ -1379,7 +1379,7 @@ def check_r30(conn: sqlite3.Connection) -> None:
         len(re.findall(r'src="\.\./\.\./media/', f.read_text(encoding="utf-8")))
         for f in htmls
     )
-    check("G45 预览折叠块生效（无字面 HTML 残留）",
+    check("G45 预览无字面 HTML 残留（与 ima 一致，不假折叠）",
           'details class="fold"' in bp and literal == 0,
           f"残留 {literal} 页" if literal else "")
     check(f"G46 预览原图优先本地副本 — {local_img} 张",
@@ -1388,6 +1388,176 @@ def check_r30(conn: sqlite3.Connection) -> None:
     check("G47 预览旧页单轮限量删除（避开删除防护）",
           "MAX_STALE_PER_RUN" in bp,
           "" if "MAX_STALE_PER_RUN" in bp else "一次删 50+ 会撞安全删除防护")
+
+
+def check_r31() -> None:
+    """R31：OCR 三层规矩（L0 证据 / L1 原文照录 / L2 导读清洗）。
+
+    两类「不报错但内容不对」：书法图上的英文翻译被端进「讲了什么」，
+    书封上的重复书名与单字母水印被当成导读。规矩必须机械可查，否则
+    下次改 ocr_lead 又会漂回去。
+    """
+    from core.textutil import ocr_lead
+    from core.ocr_shape import render_ocr
+
+    def src(rel: str) -> str:
+        return (ROOT / rel).read_text(encoding="utf-8")
+
+    tu = src("core/textutil.py")
+    kb = src("scripts/build_kb.py")
+    check("G48 OCR 三层规矩已固化（L0 不改字 / L1 照录 / L2 清洗）",
+          all(k in tu for k in ("L0 采集层", "L1 原文层", "L2 导读层"))
+          and "可能有识别误差，以原图为准" in kb,
+          "" if "可能有识别误差，以原图为准" in kb else
+          "块头没标注识别误差，用户会把 OCR 错字当成库生成的")
+
+    # 18-2662「当观水月，莫怨松风」：图 01 是双语书法，图 02 是单字。
+    calligraphy = (
+        "[图 01.jpg]\nBehold the moon reflected in water:Do not lament th\n"
+        "wind through pines.\n当观水月，莫怨松风。\n“天呐！太喜欢这句”\n"
+        "当观水月，莫怨松风。\n释义：\n"
+        "应如观水中月般，看透世间幻象、不执着于表象；面对如\n"
+        "松风般的无常与扰动，不生嗔怨，保持内心平和、豁达接\n纳。\n"
+        "摘自《大唐大安国寺故大德净觉师塔铭》\n\n"
+        "[图 02.jpg]\n當\n莫观\n福")
+    lead = ocr_lead(calligraphy)
+    ok49 = ("Behold" not in lead and "th wind" not in lead
+            and lead.count("当观水月，莫怨松风。") == 1
+            and "当观水月，莫怨松风。" in lead)
+    check("G49 导读不掺英文/OCR 断行，也不重复同一句",
+          ok49, "" if ok49 else f"实际读到 {lead[:70]!r}")
+
+    # 18-0317「东北文艺复兴文学」：一张图是书封拼贴。
+    covers = (
+        "[图 01.jpg]\ni\n双雪涛作品\n双雪涛作品\n双雪涛作品\n班宇作品\n"
+        "龙哑时代\n平原上的摩西\n冬泳\n飞行家\n班宇著\n双雪涛著\n双雪涛著\n"
+        "双雪涛著\n工业出版社\nMACHINE PRESS\n北京教出版社\n"
+        "广西师范大学出放社")
+    clead = ocr_lead(covers)
+    ok50 = ("MACHINE PRESS" not in clead and "双雪涛作品" in clead
+            and clead.count("双雪涛作品") == 1 and "冬泳" in clead
+            and not clead.startswith("i "))
+    check("G50 导读去掉水印/单字母/重复书名，保留真实书名",
+          ok50, "" if ok50 else f"实际读到 {clead[:70]!r}")
+
+    plain = ("广西师范大学出放社\n释义：\n"
+             "应如观水中月般，看透世间幻象、不执着于表象；\n"
+             "面对如松风般的无常与扰动，不生嗔怨，保持内心平和、豁达接纳。\n"
+             "摘自《大唐大安国寺故大德净觉师塔铭》")
+    body, _note = render_ocr(plain, 1)
+    check("G51 L1 原文层照录不改字（OCR 错字是证据）",
+          body == plain,
+          "" if body == plain else "原文被改写，等于篡改 OCR 证据")
+
+    en = "UNSTOPPABLI\nRANGEDRIGONM\n32330\nMLLO\nUTOPIA"
+    en_lead = ocr_lead(en)
+    check("G52 纯英文图文不被中文门槛误删",
+          "UNSTOPPABLI" in en_lead,
+          "" if "UNSTOPPABLI" in en_lead else "纯英文条目导读被整段拿掉")
+
+    # ---- R31 追加：折叠块与关键帧碎片（用户连举 5 例）--------------------
+    from core.md_design import collapsible
+    from core.ocr_shape import (annotate_terms, collapse_fragmented_words,
+                                term_notes)
+
+    folded = collapsible("口播原文（12 字）", "第一句。\n第二句。")
+    check("G53 口播原文改用 ima 支持的引用块（零 HTML 标签）",
+          "<details" not in folded and "<summary" not in folded
+          and "\n> " in folded and "点击展开" not in src("scripts/build_kb.py"),
+          "" if "<details" not in folded else "又写回 details，ima 会剥标签")
+
+    cases = {
+        "顿号 UI 串": ("未命名、Dob Bold、透明度、填充、渐变色、图片、"
+                       "000000 100%、WHITE MEOW怀特喵、90%鲜肉含量、"
+                       "全价低温烘焙猫粮、而且想怎么改就怎么改"),
+        "逐行 UI 列表": "\n".join(
+            ["- Jitter", "- 我的档案", "- 返回文件", "- 模板", "- 社区",
+             "- 图标", "- 按钮", "- 正文", "- 背景", "- 比例",
+             "- 想被报道吗？提交你的模板 →", "- 支持直接替换文字和图片"]),
+        "吉他指法图": "\n".join(
+            ["0", "C", "A", "G", "E", "D", "3", "E", "4", "F",
+             "根音对准某个音名", "从8点开始放置在钟表上", "G-C=7",
+             "G-A=10", "注：G也可以取值15", "G和弦的E形状"]),
+        "节奏谱": "\n".join(
+            ["让我们弹奏更加稳定", "那弹第一个16和第四个16",
+             "你就计时1分钟60秒", "4/4", "X.X", "XXX", "XXXX", "V"]),
+        "空格 UI 长串": ("Studio One - Newother* 文件 编辑 视图 乐器 轨道 "
+                        "音频 轨道 Studio One 帮助 100% 24bit 320kbps "
+                        "16bit 48kHz 192kHz 1.0x 工具栏 用户 混音器 插件 "
+                        "音量 静音 轨道 1 M A L R Master 2 M A L R Vocoder"),
+    }
+    collapsed = 0
+    for name, words in cases.items():
+        kept, note = collapse_fragmented_words(words)
+        if note:
+            collapsed += 1
+    check(f"G54 五类关键帧碎片全部被识别收敛 — {collapsed}/5",
+          collapsed == 5,
+          "" if collapsed == 5 else "有类型漏判，字墙会重新灌进卷")
+
+    terms = term_notes("Studio One 界面 24bit 48kHz 4/4 CAGED")
+    check("G55 英文/专业术语给中文释义，词典未命中不编造",
+          any("Studio One" in t for t in terms)
+          and any("24bit" in t for t in terms)
+          and annotate_terms("这是一句完全普通的中文") == "这是一句完全普通的中文",
+          "" if terms else "术语速览没生成，用户仍看不懂英文")
+
+    from core.md_design import bullet_list
+    bl = bullet_list(["短项甲", "短项乙", "短项丙"])
+    check("G56 并列短项压成一行（不再每项占两行把条目拉长）",
+          len(bl) == 2 and "　" in bl[0] and bl[0].count("·") == 3,
+          "" if len(bl) == 2 else "要点又变回逐条空行，版面重新变成长条")
+
+    from core.ocr_shape import frame_explanation
+    expl, kind = frame_explanation(cases["节奏谱"])
+    ef = src("core/entry_format.py")
+    check("G57 无语义标号不占版面，有效术语给人话解释",
+          "四四拍" in expl and kind == "节奏谱/拍号记号"
+          and "图示标号（" not in ef and "本帧属" in ef,
+          "" if "本帧属" in ef else "又变成堆符号或只甩一句「已略」")
+
+    from core.entry_format import one_liner
+    check("G58 条目第一屏先给一句话结论（结论优先于元信息）",
+          one_liner("提供写材料时常用的过渡句。适合公文写作人员。")
+          == "提供写材料时常用的过渡句。"
+          and one_liner("双雪涛作品 班宇作品 龙哑时代") == ""
+          and "entry_format.one_liner" in src("scripts/build_kb.py"),
+          "" if "entry_format.one_liner" in src("scripts/build_kb.py")
+          else "第一屏又是作者/字数表，读者看不懂这条讲什么")
+
+    import json
+    from core.hallucination import drift_only_note
+    soft = json.dumps({
+        "flags": ["数字漂移：纠错丢失数字 14/15",
+                  "采样一致性：3/3 次认为有编造"],
+        "selfcheck": {"status": "suspect", "votes": 3, "total": 3},
+        "review": [],
+    }, ensure_ascii=False)
+    hard = json.dumps({
+        "flags": ["短语 '的传统中央' 连续重复 26 次（疑似 ASR 卡带，阈值 6）"],
+        "selfcheck": {"status": "suspect"},
+    }, ensure_ascii=False)
+    check("G59 软标记不隔离、硬证据仍隔离（OpenMontage 误判回归）",
+          drift_only_note(soft) and not drift_only_note(hard),
+          "" if drift_only_note(soft) else "模型投票又把正文可信的条目隔离了")
+
+    # ---- 判定逻辑总闸（R31）：分层原则 + 分类唯一入口 -----------------
+    hall = src("core/hallucination.py")
+    kb_src = src("scripts/build_kb.py")
+    check("G60 判定分层：硬证据才改变归属，软信号只打提示",
+          "HARD_MARKERS" in hall and "SOFT_PREFIXES" in hall
+          and 'drift_only_note(row["halluc_note"]' in kb_src
+          and "number_warn" in kb_src and "suspect_reason" in kb_src,
+          "" if "HARD_MARKERS" in hall else "软硬判定混在一起，会误隔离")
+
+    bf = src("scripts/backfill_bucket.py")
+    ps = src("scripts/plan_structure.py")
+    check("G61 分类唯一入口（各脚本不自写领域规则）",
+          "classify_item_with_fallback" in bf
+          and "DOMAIN_ORDER" in ps and "DOMAIN_KEYS" in ps
+          and 'uid=row["uid"]' in bf,
+          "" if "classify_item_with_fallback" in bf
+          else "又出现自写分类，库与卷会长期打架")
 
 
 def main() -> int:
@@ -1438,6 +1608,8 @@ def main() -> int:
         check_classification(conn)
         print("\n[O] R30 静默错误回归闸门")
         check_r30(conn)
+        print("\n[P] OCR 三层规矩（R31）")
+        check_r31()
     finally:
         conn.close()
 

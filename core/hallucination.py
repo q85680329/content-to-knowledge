@@ -179,36 +179,50 @@ def numeric_drift(raw: str, out: str, *, lost_ratio: float = 0.2, min_hits: int 
 DRIFT_PREFIX = "数字漂移："
 
 
+SOFT_PREFIXES = ("数字漂移：", "采样一致性：", "采样不一致：")
+# 确定性硬证据：不是模型投票，是能直接看出来的正文损坏。
+HARD_MARKERS = (
+    "连续重复", "连说", "命中已知幻觉句", "疑似「求三连」",
+    "幻觉胡话", "逐字相同", "乱码", "卡带",
+)
+
+
 def drift_only_note(note: str) -> bool:
-    """这个 suspect 标记**是否只由数字漂移构成**（不含编造/重复/乱码）。
+    """这个 suspect 标记**是否只由软标记构成**（数字漂移 + 模型采样投票）。
 
     halluc_note 两种格式（见 scripts/detect_hallucination._extract_flags）：
     - JSON：`{"flags": [...], "review": [...], "selfcheck": {...}}`
     - 纯文本：「单字 'x' 连续重复 30 次；命中已知幻觉句「…」」
 
-    判据（宁可保守，只有全部可疑点都是数字漂移才返回 True）：
-    1. 有 selfcheck 且它判 suspect → False（采样认为有编造，是最强信号）
-    2. 有 selfcheck 但只是 unstable 记录 → 不看它，继续看 flags
-    3. flags 非空**且**每一条都以「数字漂移：」开头 → True
+    R23：只有「数字漂移」不隔离（正文可用，只是个别数字被纠错调整）。
+    R31（2026-12-06）：用户发现 seq=3238「OpenMontage」分类正确、摘要
+    faith=ok、keep=6，却进了 29-待复核。它的判据是「数字漂移 14/15 +
+    selfcheck 采样 3/3 认为有编造」，而 selfcheck_note 自己写明那批是
+    ASR 同音错字（「减成一个共识」=「剪成一个成片」、「显当过 GP」=
+    「显存占用 GPU」）——模型把**转录错字**误判成了**编造**。
+
+    所以隔离卷只认硬证据：卡带/单字重复/同句连说/命中已知幻觉句/
+    与另一条逐字相同/乱码。采样投票是软信号，不足以把正文判成不可信。
+    实测全库 21 条「数字漂移 + 采样投票」属这类误隔离。
     """
     raw = (note or "").strip()
     if not raw:
         return False
-    flags: list[str] = []
     if raw.startswith("{"):
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
             return False
-        sc = data.get("selfcheck") or {}
-        if str(sc.get("status") or "") == "suspect":
-            return False
         flags = [str(f) for f in (data.get("flags") or []) if f]
+        # 不再因 selfcheck.status=='suspect' 直接返回 False：那是软投票。
     else:
         flags = [p.strip() for p in raw.replace("\n", "；").split("；") if p.strip()]
     if not flags:
         return False
-    return all(f.startswith(DRIFT_PREFIX) for f in flags)
+    # 任一 flag 命中硬证据 → 仍隔离（宁可保守）
+    if any(any(h in f for h in HARD_MARKERS) for f in flags):
+        return False
+    return all(f.startswith(SOFT_PREFIXES) for f in flags)
 
 
 def detect_text(text: str) -> HallucResult:

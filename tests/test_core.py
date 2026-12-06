@@ -191,7 +191,8 @@ def test_md_helpers():
 
     # 并列项用「· 」而不是 "- "（ima 会剥掉列表符号）
     items = bullet_list(["第一条", "第二条"])
-    assert items[0] == "· 第一条"
+    # R31：并列短项压成一行，不再每项占两行
+    assert items[0] == "· 第一条　· 第二条"
 
 
 def test_entry_format_helpers():
@@ -529,3 +530,125 @@ def test_backfill_bucket_passes_uid():
     """不传 uid 就查不到模型兜底缓存，库里未归类会与卷长期打架。"""
     src = (ROOT / "scripts" / "backfill_bucket.py").read_text(encoding="utf-8")
     assert "uid=row[\"uid\"]" in src
+
+
+def test_ocr_lead_strips_english_translation_and_dedup():
+    """18-2662：双语书法图上的英文翻译不是「讲了什么」，原句也不该印两遍。"""
+    from core.textutil import ocr_lead
+
+    ocr = ("[图 01.jpg]\nBehold the moon reflected in water:Do not lament th\n"
+           "wind through pines.\n当观水月，莫怨松风。\n“天呐！太喜欢这句”\n"
+           "当观水月，莫怨松风。\n释义：\n"
+           "应如观水中月般，看透世间幻象、不执着于表象；面对如\n"
+           "松风般的无常与扰动，不生嗔怨，保持内心平和、豁达接\n纳。\n"
+           "摘自《大唐大安国寺故大德净觉师塔铭》\n\n"
+           "[图 02.jpg]\n當\n莫观\n福")
+    lead = ocr_lead(ocr)
+    assert "Behold" not in lead
+    assert "th wind" not in lead
+    assert lead.count("当观水月，莫怨松风。") == 1
+    assert "当观水月，莫怨松风。" in lead
+
+
+def test_ocr_lead_dedups_cover_collage():
+    """18-0317：书封拼贴的 i / MACHINE PRESS / 重复作者名不能当导读。"""
+    from core.textutil import ocr_lead
+
+    ocr = ("[图 01.jpg]\ni\n双雪涛作品\n双雪涛作品\n双雪涛作品\n班宇作品\n"
+           "龙哑时代\n平原上的摩西\n冬泳\n飞行家\n班宇著\n双雪涛著\n双雪涛著\n"
+           "双雪涛著\n工业出版社\nMACHINE PRESS\n北京教出版社\n"
+           "广西师范大学出放社")
+    lead = ocr_lead(ocr)
+    assert "MACHINE PRESS" not in lead
+    assert not lead.startswith("i ")
+    assert lead.count("双雪涛作品") == 1
+    assert "冬泳" in lead  # 2 字书名不能被当装饰单字丢掉
+
+
+def test_ocr_three_layer_rules():
+    """L1 原文照录不改字；纯英文不误伤；装饰单字不凑导读。"""
+    from core.textutil import ocr_lead
+    from core.ocr_shape import render_ocr
+
+    plain = ("广西师范大学出放社\n释义：\n"
+             "应如观水中月般，看透世间幻象、不执着于表象；\n"
+             "面对如松风般的无常与扰动，不生嗔怨，保持内心平和、豁达接纳。\n"
+             "摘自《大唐大安国寺故大德净觉师塔铭》")
+    body, _ = render_ocr(plain, 1)
+    assert body == plain  # L1 逐行照录，OCR 错字是证据，不自动纠
+    assert "UNSTOPPABLI" in ocr_lead(
+        "UNSTOPPABLI\nRANGEDRIGONM\n32330\nMLLO\nUTOPIA")
+    assert ocr_lead("[图 01.jpg]\n改\n珠\n搭\n配") == ""
+
+
+def test_ima_collapsible_uses_quote_not_html():
+    """ima 会剥掉 <details> 标签；卷里必须用它确定支持的引用块。"""
+    from core.md_design import collapsible
+
+    out = collapsible("口播原文（12 字，以下为全文）", "第一句。\n第二句。")
+    assert "<details" not in out and "<summary" not in out
+    assert "\n> 第一句。" in out and "\n> 第二句。" in out
+
+
+def test_keyframe_ui_and_symbols_collapsed():
+    """软件界面/指法图/节奏谱/空格长串，四类型都要收敛而非逐条列字墙。"""
+    from core.ocr_shape import collapse_fragmented_words, term_notes
+
+    cases = [
+        "未命名、Dob Bold、透明度、填充、渐变色、图片、000000 100%、"
+        "WHITE MEOW怀特喵、90%鲜肉含量、全价低温烘焙猫粮、而且想怎么改就怎么改",
+        "\n".join(["- 我的档案", "- 返回文件", "- 模板", "- 社区", "- 图标",
+                   "- 按钮", "- 正文", "- 背景", "- 比例",
+                   "- 想被报道吗？提交你的模板 →"]),
+        "\n".join(["0", "C", "A", "G", "E", "D", "3", "4", "G-C=7",
+                   "根音对准某个音名", "注：G也可以取值15"]),
+        "\n".join(["让我们弹奏更加稳定", "你就计时1分钟60秒",
+                   "4/4", "X.X", "XXX", "XXXX", "V"]),
+        ("Studio One - Newother* 文件 编辑 视图 乐器 轨道 音频 轨道 "
+         "Studio One 帮助 100% 24bit 320kbps 16bit 48kHz 192kHz 1.0x "
+         "工具栏 用户 混音器 插件 音量 静音 轨道 1 M A L R Master"),
+    ]
+    for words in cases:
+        kept, note = collapse_fragmented_words(words)
+        assert note, f"漏判：{words[:40]}"
+        assert "XXX" not in kept and "模板" not in kept
+    terms = term_notes("Studio One 界面 24bit 48kHz 4/4 CAGED")
+    assert any("Studio One" in t and "音乐制作软件" in t for t in terms)
+    assert any("4/4" in t and "四四拍" in t for t in terms)
+
+
+def test_bullet_list_compact():
+    """并列短项压成一行，避免一条收藏被拉成几十行。"""
+    from core.md_design import bullet_list
+
+    out = bullet_list(["短项甲", "短项乙", "短项丙"])
+    assert len(out) == 2 and "　" in out[0] and out[0].count("·") == 3
+
+
+def test_one_liner_reader_first():
+    """第一屏给结论；OCR 书名堆砌没有句读，不该硬凑一句。"""
+    from core.entry_format import one_liner
+
+    assert one_liner("提供写材料时常用的过渡句。适合公文写作人员。") \
+        == "提供写材料时常用的过渡句。"
+    assert one_liner("双雪涛作品 班宇作品 龙哑时代") == ""
+    assert one_liner("") == ""
+
+
+def test_soft_halluc_notes_do_not_quarantine():
+    """采样投票是软信号；卡带重复这类硬证据才进 29-待复核。"""
+    import json
+    from core.hallucination import drift_only_note
+
+    soft = json.dumps({
+        "flags": ["数字漂移：纠错丢失数字 14/15",
+                  "采样一致性：3/3 次认为有编造"],
+        "selfcheck": {"status": "suspect", "votes": 3, "total": 3},
+        "review": [],
+    }, ensure_ascii=False)
+    hard = json.dumps({
+        "flags": ["短语 '的传统中央' 连续重复 26 次（疑似 ASR 卡带，阈值 6）"],
+        "selfcheck": {"status": "suspect"},
+    }, ensure_ascii=False)
+    assert drift_only_note(soft) is True
+    assert drift_only_note(hard) is False

@@ -506,3 +506,210 @@ def render_ocr(text: str, image_count: int = 0) -> tuple[str, str]:
     body = "\n".join(out)
     body = re.sub(r"\n{3,}", "\n\n", body).strip()
     return body, note
+
+
+# ---------------------------------------------------------------- 关键帧碎片收敛（R31）
+# 2026-12-06 用户连举四例：设计软件界面（未命名/透明度/填充）、视频编辑
+# 软件界面（模板/社区/按钮）、吉他 CAGED 指法图（0/C/A/G/E/D/3/5）、
+# 黑板节奏谱（4/4、X.X、XXX、XXXX、V）——都是「二维图形被 OCR 压成一列」。
+# 实测全库 1972 条视频关键帧里 1924 条被 detect_graphic_ocr 整块判成
+# 普通文本：多帧没被分段，平均行长被画面描述拉高，R29 的按行图形判定
+# 根本没机会生效。所以在**帧内 token 级**补一道判定，不依赖整块形状。
+
+_UI_WORDS = (
+    "未命名", "透明度", "不透明度", "填充", "渐变", "图片", "图层", "描边",
+    "效果", "滤镜", "字体", "字号", "颜色", "画布", "导出", "对齐", "锁定",
+    "蒙版", "混合", "缩放", "旋转", "属性", "工具栏", "菜单", "文件", "编辑",
+    "视图", "窗口", "帮助", "确定", "取消", "应用", "重置", "新建", "复制",
+    "粘贴", "删除", "编组", "路径", "形状", "文本", "段落", "字符", "预设",
+    "样式", "色板", "色值", "前景", "背景", "档案", "返回", "模板", "社区",
+    "设备", "标志", "社交", "界面", "排行", "图标", "按钮", "正文", "展映",
+    "比例", "设置", "播放", "预览", "选择", "控件", "面板", "标签", "输入框",
+    "滑块", "收藏", "分享", "下载", "上传", "登录", "注册", "搜索", "筛选",
+    "排序", "选项", "参数", "通道", "轨道", "时间轴", "关键帧", "分辨率",
+    "帧率", "格式", "编码", "码率", "字幕", "音频", "标题", "层叠", "椭圆",
+    "色彩选择器", "用户界面", "混音器", "插件", "均衡", "音量", "静音",
+    "主控", "声像", "增益", "母线", "乐器", "帮助", "工具栏", "用户",
+    "节拍", "速度", "拍号", "量化", "循环", "录音", "监听", "独奏",
+    "声卡", "驱动", "采样", "合成器", "效果器", "最小长度", "最大长度",
+)
+# 纯符号/标号：数字、单字母、和弦字母串、节奏记号、色值、字体名。
+_FRAGMENT_RE = re.compile(r"^[0-9A-Za-z./\-+=×XxVv\s]{1,8}$")
+_HEX_PARAM_RE = re.compile(r"^[\d.%#\sA-Fa-f]+$")
+_SEMANTIC_PUNCT_RE = re.compile(r"[？?！!。→]")
+
+
+def _is_fragment_token(token: str) -> bool:
+    """一个「画面上的文字」token 是不是该收敛的碎片/符号/界面标号。"""
+    t = token.strip().lstrip("·-*+ ").strip()
+    if not t:
+        return True
+    if len(t) >= 9:                       # 够长 → 有语义，保留
+        return False
+    if _SEMANTIC_PUNCT_RE.search(t):      # 带句读 → 可读句子，保留
+        return False
+    if _FRAGMENT_RE.fullmatch(t):         # 4/4、X.X、XXX、V、C、G-C=7
+        return True
+    if _HEX_PARAM_RE.fullmatch(t) and not re.search(r"[一-鿿]", t):
+        return True                       # 000000 100%、#FFFFFF
+    return any(w in t for w in _UI_WORDS)  # 未命名、透明度、模板、按钮…
+
+
+def collapse_fragmented_words(words: str) -> tuple[list[str], str]:
+    """把一帧的「文字」收敛成 (可读文字列表, 说明)。
+
+    判定：token 数 ≥6 且碎片占比 ≥45% → 认定为界面/图示帧。
+    可读文字保留；无语义的单字符/控件名不逐条呈现（占版面又读不懂）；
+    有效信息由 term_notes() 译出、frame_explanation() 概括——
+    既不是「一略了之」，也不是把符号墙塞给读者。
+    没命中就原样返回，零影响。
+
+    故意不依赖画面描述：R29 的图形判定就是因为整块形状被长描述拉偏才
+    漏判，这里按 token 本身判最稳，也覆盖所有同类条目。
+    """
+    raw: list[str] = []
+    for line in (words or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        line = re.sub(r"^\s*[-*+·]\s*", "", line)
+        line = re.sub(r"^\d+[.、)]\s*", "", line).strip()
+        if not line:
+            continue
+        # 长行三种形态都要拆：顿号串（猫粮海报）、逗号串、空格串
+        # （Studio One 混音器 559 字一行）。不拆的话整行 len≥9 会被当成
+        # 「有语义的长句」直接保留，判定永远不触发。
+        if len(line) > 60:
+            parts = (re.split(r"[、，,]", line) if re.search(r"[、，,]", line)
+                     else re.split(r"\s+", line))
+            raw += [x.strip() for x in parts if x.strip()]
+        else:
+            raw.append(line)
+    original = [ln.strip() for ln in (words or "").splitlines() if ln.strip()]
+    if len(raw) < 6:
+        return original, ""
+    frag = sum(1 for t in raw if _is_fragment_token(t))
+    if frag / len(raw) < 0.45:
+        return original, ""
+    kept = [t for t in raw if not _is_fragment_token(t)]
+    # 剩下的若只是几个零散短词（如 Studio One 界面残留的「插件」「均衡」），
+    # 留着仍是一堵看不懂的字墙——索性只给说明，让读者看原图。
+    if len(" ".join(kept)) < 20:
+        kept = []
+    # 碎片不逐条呈现（无语义、占版面），但也不「一丢了之」：
+    # 有效信息由 term_notes() 译出、frame_explanation() 概括，
+    # 这条 note 只作为「判定成立」的信号传给渲染层。
+    note = f"识别到 {frag} 个无独立语义的零散标号"
+    return kept, note
+
+
+def frame_explanation(words: str) -> tuple[str, str]:
+    """给「碎片帧」生成一句人话解释，返回 (释义, 类型)。
+
+    两轮用户反馈合起来才是正确口径：
+    - 「所有内容不能一丢了之」→ 不能只写「已略，看原图」；
+    - 「无效标点原样给我也是浪费空间」→ 也不能把 0/C/A/G/E/D 全堆上。
+
+    所以做**语义提炼**：无独立语义的单字符、控件名、二维标号不呈现；
+    有效信息走两条路——可读句子保留、专业术语由 term_notes() 给中文
+    释义；这里再补一句「这帧是什么、关键记号什么意思」。
+    解释只取自词典命中的常识，词典没命中就直说，绝不编造。
+    """
+    text = words or ""
+    hits: list[str] = []
+    for key, cn in TERM_GLOSSARY.items():
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])",
+                     text, re.I):
+            hits.append(f"{key} 指{cn}")
+    if re.search(r"caged|和弦|根音|指法", text, re.I):
+        kind = "吉他指法/和弦图示"
+    elif re.search(r"4/4|X\.X|XXX|节拍|节奏|BPM", text, re.I):
+        kind = "节奏谱/拍号记号"
+    elif re.search(r"studio one|jitter|混音器|工具栏|界面|轨道", text, re.I):
+        kind = "软件界面控件与参数"
+    else:
+        kind = "软件界面/图示"
+    expl = "；".join(hits[:4]) + "。" if hits else (
+        "画面文字多为控件名与标号，本身不构成连续句子。")
+    return expl, kind
+
+
+# ---------------------------------------------------------------- 术语释义（R31）
+# 用户要求「英文相关的要有翻译、专业性的要智能化」。做法不是让模型现编
+# （会幻觉、也拖慢重建），而是**词典驱动的确定注释**：只收录能核实的
+# 常识词条，词典没命中的原样保留、绝不猜。词表可增量扩充。
+TERM_GLOSSARY: dict[str, str] = {
+    "studio one": "PreSonus Studio One，音乐制作软件（DAW）",
+    "jitter": "Jitter，在线动态图形与视频模板工具",
+    "coze": "扣子（Coze），AI 应用与工作流开发平台",
+    "maag eq4": "Maag EQ4，音频均衡器插件",
+    "vocoder": "声码器，把人声合成电子音色的效果器",
+    "vocals": "人声轨",
+    "master": "主输出总线",
+    "daw": "数字音频工作站",
+    "vst": "虚拟乐器/效果器插件格式",
+    "midi": "乐器数字接口，音符与控制信息协议",
+    "bpm": "每分钟拍数（速度）",
+    "eq": "均衡器（Equalizer），调节各频段音量",
+    "fx": "效果（Effects）通道",
+    "ffx": "效果通道",
+    "plugin": "插件",
+    "template": "模板",
+    "morph": "变形（动效模板名）",
+    "crt": "CRT 显像管扫描线效果",
+    "wait for it": "动效模板名「等一下」",
+    "24bit": "量化位深 24 比特",
+    "16bit": "量化位深 16 比特",
+    "48khz": "采样率 48kHz",
+    "192khz": "采样率 192kHz",
+    "320kbps": "音频码率 320kbps",
+    "4/4": "四四拍：每小节 4 拍，四分音符为 1 拍",
+    "caged": "吉他 CAGED 和弦系统（C/A/G/E/D 五种把位）",
+    "x.x": "节奏记谱，X 为一击/一音，点为附点",
+    "xxx": "节奏记谱，连续三击/三音",
+    "xxxx": "节奏记谱，连续四击/四音",
+    "white meow": "WHITE MEOW 怀特喵，品牌名",
+    "machine press": "机械工业出版社",
+    "bold": "粗体（字体样式）",
+    "ai": "人工智能",
+    "saas": "软件即服务（按订阅售卖的在线软件）",
+    "bgm": "背景音乐",
+    "ocr": "光学字符识别（从图片里读字）",
+    "asr": "自动语音识别（语音转文字）",
+    "ui": "用户界面",
+    "ui设计": "用户界面设计",
+}
+
+_TERM_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    + "|".join(re.escape(k) for k in sorted(TERM_GLOSSARY, key=len, reverse=True))
+    + r")(?![A-Za-z0-9])",
+    re.I,
+)
+
+
+def annotate_terms(line: str) -> str:
+    """给一行文字里命中的英文/专业术语加中文括注；不改原字、不猜词。"""
+    return _TERM_RE.sub(
+        lambda m: f"{m.group(1)}（{TERM_GLOSSARY[m.group(1).lower()]}）",
+        line or "",
+    )
+
+
+def term_notes(words: str, limit: int = 12) -> list[str]:
+    """从一帧原始文字里挑出术语，给出「原文（释义）」清单供速览。
+
+    碎片收敛后二维结构丢了，但 Studio One / 24bit / 4/4 这类**术语本身**
+    仍有价值——逐条列出会是一堵字墙，抽成术语速览正好。
+    """
+    hits: list[str] = []
+    seen: set[str] = set()
+    for m in _TERM_RE.finditer(words or ""):
+        key = m.group(1).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        hits.append(f"{m.group(1)}（{TERM_GLOSSARY[key]}）")
+        if len(hits) >= limit:
+            break
+    return hits

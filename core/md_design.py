@@ -81,13 +81,37 @@ def meta_table(rows: list[tuple[str, str]]) -> list[str]:
 
 
 def bullet_list(items: list[str]) -> list[str]:
-    """并列内容。实测 `- ` 的列表符号会被 ima 剥掉，所以改用中点前缀 +
-    独立段落——中点是普通文字，会被保留，还保留了视觉上的并列感。"""
-    out: list[str] = []
+    """并列内容：短项压成一行，长项才独立成段。
+
+    实测 `- ` 列表符号会被 ima 剥掉，所以一直用中点前缀 + 独立段落。
+    但 3~6 条要点各占「内容 + 空行」两行，一条收藏动辄 40+ 行
+    （实测全库平均 40.4 行、最长 713 行），用户反馈「排版都是竖着来，
+    把一条拉得很长」。改成短项用全角空格连成一行——项目里「可能问到」
+    早已验证这种写法在 ima 里紧凑且不散；超过 80 字的长项仍独立成段，
+    免得一行几百字反而读不动。
+    """
+    short: list[str] = []
+    longs: list[str] = []
     for text in items:
         text = (text or "").strip()
         if not text:
             continue
+        (short if len(text) <= 80 else longs).append(text)
+    out: list[str] = []
+    if short:
+        # 分批：单行不超过 240 字。全压一行会造出 400~700 字的超长行，
+        # 自检 H6 会拦（实测 11-AI 卷出现 787 字一行），ima 里也是一堵墙。
+        row = ""
+        for t in short:
+            piece = f"· {t}"
+            if row and len(row) + len(piece) + 1 > 240:
+                out.extend([row, ""])
+                row = piece
+            else:
+                row = f"{row}　{piece}" if row else piece
+        if row:
+            out.extend([row, ""])
+    for text in longs:
         out.append(f"· {text}")
         out.append("")
     return out
@@ -95,28 +119,25 @@ def bullet_list(items: list[str]) -> list[str]:
 # ---------------------------------------------------------------- 折叠
 
 def collapsible(summary: str, body: str) -> str:
-    """把一段内容做成折叠块（口播原文用）。
+    """口播原文的容器：可见引导段 + ima 确定支持的引用块。
 
-    **实测结论**（docs/ima-markdown-rendering.md，探针 3）：
-    ima 的转换器会把 `<details>` / `<summary>` **标签剥掉**，但**内容完整保留**
-    （语义检索能搜到折叠块里的文字）。
+    R31（2026-12-06）用户反馈「折叠块在 ima 中不生效」，与项目早期实测
+    一致（docs/ima-markdown-rendering.md 探针 3）：ima 的转换器会把
+    `<details>` / `<summary>` **标签剥掉**，只留下内容平铺在正文里。
+    当时判断「不会丢内容，风险可接受」就继续用了，但代价是：
+    预览页有折叠、ima 里没有，**预览失真**，而且几百字口播没有层次。
 
-    所以：
-    - 最好情况：ima 渲染时保留 details → 真折叠，默认收起；
-    - 最坏情况：标签被剥 → 内容直接铺开 = 现状，**不会丢内容**。
+    ima 唯一确定支持的容器是 `>` 引用块（实测：保留，灰色缩进，
+    多行会合并成一段）。所以卷里不再写任何 HTML 标签，改成：
+    第一行是可见的引导语，正文整段进引用块。折叠能力不再承诺；
+    本地预览页也按同一份 markdown 渲染，与 ima 保持一致。
 
-    风险是不对称的（内容丢失 vs 只是没折叠），所以可以放心用。
-
-    注意：折叠块**里的空行分段会被合并**（转换器把 details 当成普通段落
-    容器）。所以里面放「一整段」比放「很多段」更合适——反正默认是收起的。
+    注意：引用块里的空行分段会被合并，所以整段用一个块最稳。
     """
     body = (body or "").strip()
     if not body:
         return ""
     summary = (summary or "展开").replace(">", "＞")
-    return (
-        "<details>\n"
-        f"<summary>{summary}</summary>\n\n"
-        f"{body}\n\n"
-        "</details>"
-    )
+    quoted = "\n".join("> " + ln if ln.strip() else ">"
+                       for ln in body.splitlines())
+    return f"{summary}\n\n{quoted}"

@@ -17,6 +17,10 @@ from __future__ import annotations
 
 import re
 
+from core.ocr_shape import (  # R31：帧级碎片收敛 + 术语释义 + 语义提炼
+    annotate_terms, collapse_fragmented_words, frame_explanation, term_notes,
+)
+
 # ---------------------------------------------------------------- 关键帧
 
 # 关键帧 OCR 的原始格式有两种（实测数据里两种都有）：
@@ -100,30 +104,75 @@ def humanize_keyframes(text: str) -> str:
             # 「画面上的文字」本身常是 markdown 列表（- xxx / 1. xxx），
             # 而实测 ima 会剥掉列表符号 —— 渲染出来是一堆没有层次的行。
             # 统一改成「· 」前缀的独立段落。
-            items = []
-            for line in words.split("\n"):
-                line = line.strip()
-                if not line:
-                    continue
-                # clean_body 已经把 `- ` 换成 `· ` 了，这里再换一次会变成「· · 」
-                line = re.sub(r"^[-*+]\s+", "", line)
-                line = re.sub(r"^·\s*", "", line)
-                line = re.sub(r"^\d+[.、)]\s*", "", line)
-                if line:
-                    items.append(line)
-            if items:
+            # R31：帧级碎片收敛。关键帧 OCR 把软件界面控件、指法图数字、
+            # 节奏谱符号压成一列 token，逐条列出既读不懂又污染检索。
+            # 命中时只保留可读文字，并给一句说明；同时把原文里的英文/
+            # 专业术语抽成「术语速览」，避免「一略了之」看不懂。
+            items, ui_note = collapse_fragmented_words(words)
+            terms = term_notes(words) if ui_note else []
+            if items or terms or ui_note:
                 out.append("画面上的文字")
                 out.append("")
-                # 单条太长时再断一次（实测：一整张排行榜被压成一行 700 字，
-                # 渲染出来是一堵墙）。按中文标点断，保留语义边界。
-                for item in items:
-                    out.extend(_wrap_long_item(item))
-                    # 每条之间空行——实测 ima 会把不空行的连续行当成一段，
-                    # 一堆并列项黏在一起就分不清边界了。
+                # R31：并列短项压成一行（全角空格分隔），别每条两行把
+                # 条目拉成长条；超过 60 字的长项仍独立成段并按标点断行
+                # （实测：一整张排行榜被压成一行 700 字就是一堵墙）。
+                short = [it for it in items if len(it) <= 60]
+                longs = [it for it in items if len(it) > 60]
+                if short:
+                    # 同样分批（≤240 字/行），别把并列项压成 400+ 字长行
+                    row = ""
+                    for it in short:
+                        piece = f"· {annotate_terms(it)}"
+                        if row and len(row) + len(piece) + 1 > 240:
+                            out.extend([row, ""])
+                            row = piece
+                        else:
+                            row = f"{row}　{piece}" if row else piece
+                    if row:
+                        out.extend([row, ""])
+                for it in longs:
+                    out.extend(_wrap_long_item(annotate_terms(it)))
+                    out.append("")
+                if terms:
+                    out.append("术语速览")
+                    out.append("")
+                    out.append("　".join(f"· {t}" for t in terms))
+                    out.append("")
+                if ui_note:
+                    # 语义提炼：无语义的单字符/控件名不占版面；有效记号
+                    # 已在「术语速览」译出，这里再补一句人话说明这帧是什么。
+                    # 一句到底，不堆符号、也不只甩一句「已略，看原图」。
+                    expl, kind = frame_explanation(words)
+                    out.append(
+                        f"（本帧属{kind}：{expl}零散单字符、控件名与二维"
+                        "标号无独立语义，未逐条列出；需精确位置请看原图）")
                     out.append("")
     if not out:
         return text
     return "\n".join(out).strip()
+
+
+# ---------------------------------------------------------------- 一句话结论
+
+def one_liner(summary: str, limit: int = 60) -> str:
+    """抽「第一眼结论」：摘要的第一句完整话。
+
+    R31（2026-12-06）用户定调：知识库是「替我消化」，不是「替我存档」；
+    忘了内容或没时间看视频时，打开就要一看就懂。借鉴 Zettelkasten
+    原子笔记（一卡一事、用自己的话）、NotebookLM 文献卡→永久卡分层：
+    元信息表是**溯源用**，不该占第一屏。
+
+    只认含句末标点的真摘要：图文 OCR 导读常是书名/控件名堆砌，没有
+    句读，硬抽一句反而更糟——那种情况返回空，让「讲了什么」原位呈现。
+    """
+    text = re.sub(r"（模型归纳[^）]*）", "", (summary or "").strip()).strip()
+    if not text or not re.search(r"[。！？]", text):
+        return ""
+    first = next((s.strip() for s in re.split(r"(?<=[。！？])", text)
+                  if s.strip()), "")
+    if not re.search(r"[一-鿿]", first) or len(first) < 8:
+        return ""
+    return first[:limit] + "…" if len(first) > limit else first
 
 
 # ---------------------------------------------------------------- 步骤

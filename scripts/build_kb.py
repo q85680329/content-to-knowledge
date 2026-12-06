@@ -386,7 +386,7 @@ def load_content() -> dict[str, dict]:
                 # 调整/标准化过，正文本身可用，性质与忠实度待核同级 →
                 # 留主卷，打一句提示，让读者知道数字要核对口播原文。
                 # 实测 9 条吉他内容仅因「456」被写成「4、5、6」就被隔离。
-                slot["number_warn"] = "个别数字经纠错调整，与口播原文可能不一致"
+                slot["number_warn"] = "个别数字经纠错调整、自动复核存疑，建议核对口播原文"
             else:
                 # 幻觉是**最严重**的标记——转录本身可能是编的，
                 # 正文不可信 → 必须隔离，不参与「keep 优先」回主卷。
@@ -607,6 +607,13 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
     title = (row["title"].strip() or "（无标题）")
     lines = [f"### {no}｜{entry_format.short_title(title)}", ""]
 
+    # R31：结论优先（渐进式披露）。元信息表是溯源用的，不该占第一屏；
+    # 开头先给一句人话结论，读者忘了内容也能 3 秒看懂这条在讲什么。
+    # 引用块是 ima 实测唯一稳定保留的容器（docs/ima-markdown-rendering.md）。
+    lead = entry_format.one_liner(extra.get("summary") or "")
+    if lead:
+        lines += [f"> {lead}", ""]
+
     images = extra.get("images") or []
     ocr = (extra.get("ocr") or "").strip()
 
@@ -723,12 +730,13 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
         # 而实测 ima 会剥掉这些标记（列表符号消失、强调变纯文本、
         # 分隔线变空行）。只清排版符号，不改字——转录的价值在于它是原话。
         #
-        # 【2026-12-05】用户要求「口播原文要折叠」。实测（探针 3）：
-        # ima 会剥掉 details/summary 的**标签**，但**内容完整保留**——
-        # 最坏情况是「折叠不生效」（= 现状），不会丢内容。风险可接受。
+        # R31（2026-12-06）用户实测「折叠块在 ima 中不生效」：ima 转换器
+        # 会剥掉 <details>/<summary> 标签，只剩内容平铺，且预览有折叠、
+        # ima 没有 → 预览失真。改成「可见引导段 + 引用块」（ima 实测保留），
+        # 不再承诺折叠；本地预览按同一份 markdown 渲染，两边一致。
         spoken = split_paragraphs(entry_format.clean_body(body))
         folded = md_design.collapsible(
-            f"口播原文（{extra['chars']} 字，点击展开）", spoken)
+            f"口播原文（{extra['chars']} 字，以下为全文）", spoken)
         lines += ["", folded if folded else "口播原文", ""]
         if truncated:
             lines += ["", f"（原文共 {extra['chars']} 字，此处截断至 {MAX_TRANSCRIPT} 字）"]
@@ -750,13 +758,18 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
             flat = re.sub(r"\[图[^\]]*\]", " ", body)
             flat = re.sub(r"\s+", " ", flat).strip()
             if flat:
-                lines += ["", f"画面文字（{len(images)} 张图，共 {len(ocr)} 字）：{flat}", ""]
+                # R31：L1 原文层照录，块头标明这是 OCR 原文（错字不是库生成的）。
+                lines += ["", f"画面文字（OCR 原文，{len(images)} 张图，共 {len(ocr)} 字）：{flat}", ""]
         else:
             truncated = len(body) > MAX_OCR
             if truncated:
                 body = body[:MAX_OCR]
             if is_image:
-                head = f"画面文字（图文 OCR，{len(images)} 张图，共 {len(ocr)} 字"
+                # R31：L1 原文层的规矩——逐行照录、不改字、不删有内容的行，
+                # 只在块头如实标注「可能有识别误差」。自动纠 OCR 错字需要外部
+                # 知识，误改书名/专名等于篡改证据，禁止。
+                head = (f"画面文字（图文 OCR 原文，{len(images)} 张图，共 {len(ocr)} 字；"
+                        "可能有识别误差，以原图为准")
             else:
                 head = f"关键帧画面文字（补充信息，共 {len(ocr)} 字"
             if truncated:
