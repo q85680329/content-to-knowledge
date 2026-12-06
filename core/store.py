@@ -604,6 +604,10 @@ def resolve_deadletter(conn: sqlite3.Connection, uid: str, resolution: str) -> i
         " where uid=? and status='open'",
         (utc_now(), resolution, uid),
     )
+    # 这里自己提交：调用方（控制台用 `with connect(...)` 会自动提交，脚本里
+    # 常常直接调）如果忘了提交，这条 update 在 close 时静默回滚 —— 表面上
+    # 返回 1、库里仍是 open（R21 排查时实际踩到，死信「关掉了」但其实没关）。
+    conn.commit()
     return cursor.rowcount
 
 
