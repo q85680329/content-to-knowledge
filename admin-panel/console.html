@@ -679,12 +679,19 @@ function renderTop() {
   const ollama = !!h['ollama可达'];
   const disk = Number(h['磁盘剩余GB']);
   const diskTone = !Number.isFinite(disk) ? '' : disk < 20 ? 'danger' : disk < 60 ? 'warn' : 'ok';
+  // 图片直链是抖音 CDN 签名地址，x-expires 到期后卷里会变破图。
+  // 数字来自 image_link_audit.py 的缓存，不在面板刷新时重扫卷。
+  const imgStale = Number(h['图片已过期'] || 0);
+  const imgDue = Number(h['图片将过期'] || 0);
+  const imgDate = h['图片最近到期日'] || '—';
+  const imgTone = imgStale > 0 ? 'danger' : imgDue > 0 ? 'warn' : 'ok';
 
   $('#brandDot').className = 'dot ' + (daemon ? 'ok pulse' : 'warn');
   $('#pills').innerHTML = [
     `<span class="pill ${daemon ? 'ok' : 'warn'}"><span class="dot ${daemon ? 'ok pulse' : 'warn'}"></span>守护 <b>${daemon ? '在跑' : '已停'}</b></span>`,
     `<span class="pill ${ollama ? 'ok' : 'danger'}"><span class="dot ${ollama ? 'ok' : 'danger'}"></span>本地模型 <b>${ollama ? '可达' : '不可达'}</b></span>`,
     `<span class="pill ${diskTone}">磁盘剩余 <b>${Number.isFinite(disk) ? disk.toFixed(1) + ' GB' : '—'}</b></span>`,
+    `<span class="pill ${imgTone}" title="图片直链最近到期 ${imgDate}；已过期 ${num(imgStale)} 张">图片到期 <b>${num(imgDue + imgStale)}</b></span>`,
     `<span class="pill">待复核 <b>${num(c['待复核'] || 0)}</b></span>`,
   ].join('');
 

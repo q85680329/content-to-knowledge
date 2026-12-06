@@ -860,6 +860,8 @@ def run(args: argparse.Namespace) -> int:
             if rc == 0:
                 log("卷重建完成，流水线退出")
                 clear_rebuild_flag()  # Q79：重建已覆盖裁决结果，标记可清
+                # Q101：卷变了就同步刷新图片链接体检缓存（控制台 pill 读它）
+                call("image_link_audit.py")
                 # Q99：auto_deliver 打开时才真投；默认关（ima 不可删）。
                 deliver_to_ima()
             else:
@@ -1016,6 +1018,8 @@ def run(args: argparse.Namespace) -> int:
             if rc == 0:
                 clear_rebuild_flag()
                 log("卷重建完成（裁决结果已反映到交付卷）")
+                # Q101：卷变了就同步刷新图片链接体检缓存（控制台 pill 读它）
+                call("image_link_audit.py")
                 # Q99：auto_deliver 打开时，裁决结果直接进 ima。
                 deliver_to_ima()
             else:

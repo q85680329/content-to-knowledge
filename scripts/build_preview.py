@@ -31,16 +31,39 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / "ima-export"
 import sys as _sys  # noqa: E402
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
+_sys.path.insert(0, str(ROOT))
+from core import image_link  # noqa: E402
 CARD_DIR = ROOT / "ima-export-cards"
 PREVIEW_DIR = ROOT / "docs" / "kb-preview"
+
+# image_url → 预览页可用的相对路径。只在**链接已过期**时才顶替 CDN 地址：
+# 没过期时 CDN 的 webp 比本地原图小得多，预览加载更快；过期后 CDN 一片
+# 破图，这时才切本地副本（用户检查排版不能被外链拖住）。
+_LOCAL_IMAGES: dict[str, str] = {}
+
+
+def _load_local_images() -> None:
+    try:
+        _LOCAL_IMAGES.update(
+            {url: image_link.relative_for_preview(path)
+             for url, path in image_link.url_to_local().items()}
+        )
+    except Exception as exc:  # 预览是验收工具，绝不能因图片映射失败而打不开
+        print(f"⚠ 本地图片映射读取失败（预览仍可生成）：{exc}")
+
+
+def _img_tag(match: re.Match[str]) -> str:
+    alt, src = match.group(1), match.group(2)
+    if image_link.is_stale(src):
+        src = _LOCAL_IMAGES.get(src, src)
+    return f'<img alt="{alt}" loading="lazy" src="{src}">'
 
 
 # ---------------------------------------------------------------- 极简 markdown
 def _inline(text: str) -> str:
     """行内元素。先转义，再套标签——顺序不能反，否则标签会被转义掉。"""
     out = html.escape(text, quote=False)
-    out = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)",
-                 r'<img alt="\1" loading="lazy" src="\2">', out)
+    out = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", _img_tag, out)
     out = re.sub(r"\[([^\]]+)\]\(([^)]+)\)",
                  r'<a href="\2" target="_blank" rel="noopener">\1</a>', out)
     out = re.sub(r"`([^`]+)`", r"<code>\1</code>", out)
@@ -235,6 +258,8 @@ def build() -> int:
     plan_file = OUT_DIR / "plan.json"
     plan = json.loads(plan_file.read_text(encoding="utf-8")) \
         if plan_file.exists() else {}
+
+    _load_local_images()
 
     if PREVIEW_DIR.exists():
         shutil.rmtree(PREVIEW_DIR)

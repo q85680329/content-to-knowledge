@@ -48,6 +48,9 @@ LOCK_PORT = 18735
 SUP_LOCK_PORT = 18736
 MAX_RESTARTS = 10        # daemon 崩溃后最多拉起次数（防死循环烧 GPU）
 RETRY_WAVES = 5          # 失败转录的重试波次上限（过夜覆盖）
+# 单条转录最多试几次。此前这个上限只存在于 failure_class.should_retry
+# 的函数签名里（从未被调用），实际是「看护重启就重新计数」的无限重试。
+MAX_TRANSCRIPT_ATTEMPTS = 3
 RETRY_COOLDOWN_MIN = 45  # 首波冷却基数；后续波次逐波加长（45/90/135/180 分钟）
 CHECK_INTERVAL = 60      # 存活探测间隔（秒）
 MAX_TOTAL_HOURS = 24     # 看护总时长上限，防止永远挂机
@@ -96,8 +99,20 @@ def pending_counts() -> dict[str, int]:
             "select count(*) from items where transcript_status = 'not_requested' "
             "and (keep_status is null or keep_status != 'drop')"
         ).fetchone()[0]
+        # 只数**可重试**的失败：transcripts 表里 417 条 status='failed' 中，
+        # 405 条对应 filtered、10 条 skipped_no_video——都是终态，重试一万次
+        # 也不会有结果。口径必须与 reset_failed_for_retry() 完全一致，
+        # 否则日志会一直显示「failed 417」而实际只有 2 条能重试。
+        # Q103：再叠上 attempts 上限——试满 3 次的视为放弃，不再进待办，
+        # 否则看护每天重启都会把同一批永久失败重新拉起来跑一遍。
         failed = conn.execute(
-            "select count(*) from transcripts where status = 'failed'"
+            "select count(*) from transcripts t "
+            "join items i on i.uid = t.uid "
+            "where t.status = 'failed' "
+            "and i.transcript_status not in "
+            "    ('ok', 'empty', 'filtered', 'skipped_no_video') "
+            "and coalesce(t.attempts, 0) < ?",
+            (MAX_TRANSCRIPT_ATTEMPTS,),
         ).fetchone()[0]
         to_polish = conn.execute(
             """
@@ -165,11 +180,14 @@ def reset_failed_for_retry() -> int:
     conn.row_factory = sqlite3.Row   # 下面按列名取 uid/error；tuple 索引会 TypeError
     try:
         rows = conn.execute(
-            "select t.uid, t.error from transcripts t "
+            "select t.uid, t.error, coalesce(t.attempts, 0) as attempts "
+            "from transcripts t "
             "join items i on i.uid = t.uid "
             "where t.status='failed' "
             "and i.transcript_status not in "
-            "    ('ok', 'empty', 'filtered', 'skipped_no_video')"
+            "    ('ok', 'empty', 'filtered', 'skipped_no_video') "
+            "and coalesce(t.attempts, 0) < ?",
+            (MAX_TRANSCRIPT_ATTEMPTS,),
         ).fetchall()
         retryable: list[str] = []
         terminal = 0
@@ -180,6 +198,18 @@ def reset_failed_for_retry() -> int:
             retryable.append(r["uid"])
         if terminal:
             log(f"终态失败 {terminal} 条不再重试（重试无意义）")
+        # 透明度：因次数用尽而放弃的也要报出来，否则「failed 从 2 变 0」
+        # 看起来像修好了，其实是放弃了。
+        given_up = conn.execute(
+            "select count(*) from transcripts t join items i on i.uid = t.uid "
+            "where t.status='failed' "
+            "and i.transcript_status not in "
+            "    ('ok', 'empty', 'filtered', 'skipped_no_video') "
+            "and coalesce(t.attempts, 0) >= ?",
+            (MAX_TRANSCRIPT_ATTEMPTS,),
+        ).fetchone()[0]
+        if given_up:
+            log(f"已放弃 {given_up} 条（试满 {MAX_TRANSCRIPT_ATTEMPTS} 次仍失败）")
         if not retryable:
             return 0
         cur = conn.execute(

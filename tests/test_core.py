@@ -262,3 +262,89 @@ def test_split_paragraphs_breaks_long_text():
     text = "这是一句话。" * 200
     out = split_paragraphs(text)
     assert len(out.split("\n\n")) > 1, "应该分段"
+
+
+# ---------------------------------------------------------------- Q101 图片链接
+
+def test_image_expiry_parse_and_staleness():
+    """卷内图片是 CDN 签名直链：能解析 x-expires，过去的时间算过期。"""
+    from datetime import datetime, timedelta
+
+    from core.image_link import expires_at, is_stale
+
+    dead = "https://x.example/a.webp?lk3s=1&x-expires=1000000000&x-signature=z"
+    alive = "https://x.example/a.webp?x-expires=9999999999"
+    stable = "https://x.example/a.webp"
+
+    assert expires_at(dead) is not None
+    assert is_stale(dead, now=datetime.now())
+    assert not is_stale(alive, now=datetime.now())
+    # 没有过期参数（长期链接）不能判成过期——宁可多显示一次，
+    # 也不要把还能用的图当破图删掉
+    assert expires_at(stable) is None
+    assert not is_stale(stable, now=datetime.now())
+
+    soon = int((datetime.now() + timedelta(days=3)).timestamp())
+    near = f"https://x.example/a.webp?x-expires={soon}"
+    assert is_stale(near, warn_days=7)
+    assert not is_stale(near, warn_days=0)
+
+
+def test_image_local_copy_naming():
+    """本地副本按 01.jpg / 02.jpg 命名；越界与不存在的目录返回 None。"""
+    import tempfile
+    from pathlib import Path
+
+    from core import image_link
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        folder = root / "123456"
+        folder.mkdir()
+        (folder / "01.jpg").write_bytes(b"x")
+        (folder / "02.png").write_bytes(b"x")
+        (folder / "cover.jpg").write_bytes(b"x")
+
+        origin = image_link.IMAGE_ROOT
+        image_link.IMAGE_ROOT = root
+        try:
+            assert image_link.local_copy("123456", 1) == folder / "01.jpg"
+            assert image_link.local_copy("123456", 2) == folder / "02.png"
+            assert image_link.local_copy("123456", 3) is None
+            assert image_link.local_copy("no_such", 1) is None
+            assert image_link.local_count("123456") == 2
+        finally:
+            image_link.IMAGE_ROOT = origin
+
+
+# ---------------------------------------------------------------- Q103 失败次数
+
+def test_transcript_failure_attempts_persist():
+    """失败次数必须落库：不落的话「试满 3 次放弃」根本无从判断。"""
+    import tempfile
+    from pathlib import Path
+
+    from core import store
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "t.sqlite3"
+        with store.connect(db) as conn:
+            for _ in range(3):
+                store.save_transcript(
+                    conn, uid="douyin:1", native_id="1", text="",
+                    duration=0, model="m", status="failed", error="boom",
+                )
+                conn.commit()
+            row = conn.execute(
+                "select attempts from transcripts where uid='douyin:1'").fetchone()
+            assert row["attempts"] == 3, "失败三次应累计 3"
+
+            # 成功一次就清零——否则「重转录成功后又失败一次」会被误判为第 4 次
+            store.save_transcript(
+                conn, uid="douyin:1", native_id="1", text="hello",
+                duration=1, model="m", status="ok",
+            )
+            conn.commit()
+            assert conn.execute(
+                "select attempts from transcripts where uid='douyin:1'"
+            ).fetchone()["attempts"] == 0

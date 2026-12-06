@@ -24,6 +24,7 @@ D. 静默失败：被脚本「跳过但没落终态」的条目会卡住守护
 from __future__ import annotations
 
 import argparse
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -915,6 +916,59 @@ def check_venv_compat() -> None:
     check("I3 守护 venv 能导入核心模块（依赖齐全）", ok, detail)
 
 
+def check_asset_hygiene(conn: sqlite3.Connection) -> None:
+    """卷内图片链接与备份目录的卫生（Q101，2026-12-06）。
+
+    背景：卷内 713 张图全是抖音 CDN 签名直链，`x-expires` 到期后 403。
+    454 张原图集中在 2027-01-02 失效——一旦过期，重建卷必须把它们降级成
+    文字说明，否则投进 ima 就是一片破图。这里固化「不能把过期图当可用图
+    内嵌」，防止以后改排版时把这个分支弄丢。
+    """
+    from core import image_link
+
+    export = ROOT / "ima-export"
+    embedded = 0
+    stale_embedded = 0
+    if export.exists():
+        pattern = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)")
+        for md in export.glob("*.md"):
+            try:
+                text = md.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for url in pattern.findall(text):
+                embedded += 1
+                if image_link.is_stale(url):
+                    stale_embedded += 1
+    check("G21 卷内没有过期图片仍内嵌（过期应降级为文字）",
+          stale_embedded == 0,
+          f"{stale_embedded}/{embedded} 张已过期仍在卷里" if stale_embedded else
+          f"{embedded} 张全部在有效期内")
+
+    backups = ROOT / "backups"
+    sides = sorted(p.name for p in backups.glob("catalog-*.sqlite3-*")) \
+        if backups.exists() else []
+    check("G22 备份目录没有 WAL 侧车残留",
+          not sides, "" if not sides else f"{len(sides)} 个：{', '.join(sides[:3])}")
+
+    # media_kind 空值：not_requested 判不出是合法的，有处理痕迹还空就是回填漏了
+    blank = scalar(
+        conn,
+        "select count(*) from items where coalesce(media_kind, '') = '' "
+        "and transcript_status in ('ok', 'empty', 'failed', 'skipped_no_video')",
+    )
+    check("G23 有处理痕迹的条目 media_kind 不为空（回填已接进 migrate）",
+          blank == 0, f"{blank} 条为空")
+
+    # Q103：失败次数落库 + 看护按上限停止，两者缺一都会退化成无限重试
+    cols = {r[1] for r in conn.execute("pragma table_info(transcripts)")}
+    sup = (ROOT / "scripts" / "pipeline_supervisor.py").read_text(encoding="utf-8")
+    wired = ("attempts" in cols and "MAX_TRANSCRIPT_ATTEMPTS" in sup
+             and "coalesce(t.attempts, 0) < ?" in sup)
+    check("G24 失败次数已落库且看护按上限停止重试（Q103）", wired,
+          "" if wired else "attempts 列或看护上限条件缺失，会退化成无限重试")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="项目口径与状态机自检")
     ap.add_argument("--verbose", action="store_true", help="打印全部明细")
@@ -952,6 +1006,8 @@ def main() -> int:
         print("\n[J] 投递闸门与重写闭环")
         check_auto_deliver_gate()
         check_q70_rewrite_loop()
+        print("\n[K] 图片链接与备份卫生")
+        check_asset_hygiene(conn)
     finally:
         conn.close()
 

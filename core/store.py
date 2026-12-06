@@ -202,7 +202,7 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
 # 注意：改表走 VERSIONED（SQLite 无 add column if not exists，同一条
 # alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 # Q79（2026-12-05）：跨进程联动标记。复核裁决（keep/drop/redo）后置位
 # needs_rebuild，守护轮末读到即重建知识库卷，裁决结果 1 小时内进交付卷。
@@ -290,6 +290,12 @@ VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
     # 重写后仍 suspect 才转人工（不再无限重试）。
     (10, "alter table summaries add column needs_rewrite integer not null default 0"),
     (10, "alter table summaries add column rewrite_attempts integer not null default 0"),
+    # Q103（2026-12-06）：转录失败的持久化次数。
+    # 此前 core/failure_class.should_retry(error, attempts) 需要 attempts，
+    # 但 transcripts 表根本没这一列、should_retry 也从没被调用过 ——
+    # 「失败 3 次就停」只是文档里的话。实际重试完全由看护的 5 波波次控制，
+    # 而看护每天重启就重新计数，于是两条永久失败的条目天天重跑。
+    (11, "alter table transcripts add column attempts integer not null default 0"),
     (9, "create table if not exists summary_versions ("
         "uid text not null, "
         "version integer not null default 1, "
@@ -417,6 +423,13 @@ def backup_database(db_path: Path, target: Path) -> None:
         dst = sqlite3.connect(target)
         try:
             src.backup(dst)
+            # 快照不要继承 WAL 模式：WAL 库每被打开一次就会产生 -shm/-wal
+            # 侧车，备份目录越积越脏；而备份是一次性快照，delete 模式更合适
+            # （单文件就是完整数据，拷给别人也不会漏尾）。
+            try:
+                dst.execute("pragma journal_mode=delete")
+            except sqlite3.Error:
+                pass  # 设置失败不影响备份内容，只是多一对侧车
         finally:
             dst.close()
     finally:
@@ -478,6 +491,11 @@ def migrate(conn: sqlite3.Connection) -> None:
         # 常量，无注入面。
         conn.execute(f"pragma user_version={SCHEMA_VERSION}")
     conn.commit()
+    # 每个入口都经过 migrate，顺手补齐 media_kind。
+    # 这个函数此前只定义、从未被调用（死代码），后果是 sync 新拉进来的条目
+    # media_kind 一直是空串 → 「图文 289 条」的分流、关键帧任务、封面渲染
+    # 都少了判断依据。幂等且只填空值，跑一遍成本可忽略。
+    backfill_media_kind(conn)
 
 
 def utc_now() -> str:
@@ -756,24 +774,28 @@ def save_transcript(
     # 带着旧纠错状态静默免检回主卷，而摘要读的是上一版正文。先取旧正文
     # 比对，变了才重置纠错三件（调用方重跑同一条不丢已有纠错）。
     old = conn.execute(
-        "select text from transcripts where uid=?", (uid,)
+        "select text, coalesce(attempts, 0) as attempts from transcripts where uid=?", (uid,)
     ).fetchone()
     text_changed = old is None or (old["text"] or "") != text
+    # Q103：失败次数必须落库。不落的话跨进程/跨天无法判断「已经试过几次」，
+    # 永久失败的条目会天天重跑（每次都要下载+解码，纯浪费）。
+    attempts = (old["attempts"] if old is not None else 0) or 0
+    attempts = attempts + 1 if status == "failed" else 0
     conn.execute(
         """
         insert into transcripts (uid, platform, native_id, text, chars, duration,
                                  model, status, error, created_at,
-                                 halluc_status, halluc_note, ts_segments)
-        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 halluc_status, halluc_note, ts_segments, attempts)
+        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         on conflict(uid) do update set
             text=excluded.text, chars=excluded.chars, duration=excluded.duration,
             model=excluded.model, status=excluded.status, error=excluded.error,
             created_at=excluded.created_at,
             halluc_status=excluded.halluc_status, halluc_note=excluded.halluc_note,
-            ts_segments=excluded.ts_segments
+            ts_segments=excluded.ts_segments, attempts=excluded.attempts
         """,
         (uid, platform, native_id, text, len(text), duration, model, status, error, utc_now(),
-         halluc_status, halluc_note, ts_segments),
+         halluc_status, halluc_note, ts_segments, attempts),
     )
     if text_changed and old is not None:
         conn.execute(

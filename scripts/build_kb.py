@@ -86,6 +86,7 @@ STATE_FILE = ROOT / "config" / "state" / "ima_upload_state.json"
 sys.path.insert(0, str(ROOT))
 from core import store  # noqa: E402
 from core import entry_format  # noqa: E402  2026-12-05：条目结构化呈现
+from core import image_link  # noqa: E402  2026-12-06：图片直链有效期判定（Q101）
 from core import md_design  # noqa: E402  2026-12-05：按 ima 实测的排版规范
 from core.ima_target import kb_id as resolve_kb_id  # noqa: E402  Q90：kb_id 单一来源
 from core.ocr_shape import render_ocr  # noqa: E402  图形化 OCR 的识别与标注
@@ -603,7 +604,10 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
     # 按「无正文才配图」收敛到几百张。
     cover = extra.get("cover_url") or ""
     if cover and not extra.get("text"):
-        lines += ["", md_design.embed_image(cover, f"{title[:24]} 封面")]
+        # Q101：封面也是签名直链，过期后内嵌就是一张破图。封面只是视觉线索，
+        # 过期就不插了——在正文里留一句「封面已过期」反而更吵。
+        if not image_link.is_stale(cover):
+            lines += ["", md_design.embed_image(cover, f"{title[:24]} 封面")]
 
     # ---- 摘要区 ----
     # 「可能问什么」放在最前：ima 按文本召回，用户提问的措辞先出现在正文里
@@ -727,19 +731,40 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
         # `1844:1440` 是服务器处理规格、不是原图宽高，猜不可靠）。
         # 一条最多内嵌 3 张——再多的图会把这一条撑得比整卷还长，
         # 剩下的给链接，想看的人自己点。
+        #
+        # Q101：签名直链到期后 403，内嵌进卷就是破图。过期的不内嵌，
+        # 改成一句能找回位置的说明（本地副本按 native_id 存在 media 下，
+        # 审计确认 454 张原图 100% 有副本）。
         embed = images[:md_design.MAX_EMBED]
         rest = images[md_design.MAX_EMBED:]
+        native_id = str(row.get("native_id") or "")
+
+        def expired_note(index: int) -> str:
+            local = image_link.local_copy(native_id, index) if native_id else None
+            where = ("本地存档 " + image_link.local_display_path(native_id, index)
+                     if local is not None else "本地未存档")
+            return f"· 图 {index}：原图链接已过期（{where}）"
 
         lines += ["", "原图"]
-        if embed:
+        alive = [(i, u) for i, u in enumerate(embed, 1)
+                 if not image_link.is_stale(u)]
+        dead = [(i, u) for i, u in enumerate(embed, 1)
+                if image_link.is_stale(u)]
+        if alive:
             lines += [""]
-            for index, url in enumerate(embed, 1):
+            for index, url in alive:
                 lines.append(md_design.embed_image(url, f"图 {index}"))
                 lines.append("")
+        for index, _url in dead:
+            lines.append(expired_note(index))
+            lines.append("")
         if rest:
             lines += ["", f"其余 {len(rest)} 张原图链接：", ""]
             for index, url in enumerate(rest, len(embed) + 1):
-                lines.append(f"· 图 {index}：{url}")
+                if image_link.is_stale(url):
+                    lines.append(expired_note(index))
+                else:
+                    lines.append(f"· 图 {index}：{url}")
                 lines.append("")
 
     lines.append("")

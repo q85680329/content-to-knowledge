@@ -63,12 +63,47 @@ def verify_backup(path: Path) -> tuple[bool, str]:
         conn.close()
 
 
+def normalize_snapshots() -> int:
+    """把已有快照的 journal_mode 从 WAL 改回 delete（一次性维护，幂等）。
+
+    早期快照直接继承了源库的 WAL 模式，导致每次校验打开它们都会生成
+    `-wal` / `-shm` 侧车，backups/ 里堆一串 0 字节垃圾。转成 delete 后
+    单文件就是完整快照，侧车也不再产生。
+    """
+    changed = 0
+    for snap in sorted(BACKUP_DIR.glob("catalog-*.sqlite3")):
+        try:
+            conn = sqlite3.connect(snap, timeout=30)
+            try:
+                mode = str(conn.execute("pragma journal_mode").fetchone()[0])
+                if mode.lower() != "delete":
+                    conn.execute("pragma journal_mode=delete").fetchone()
+                    changed += 1
+                    print(f"  转为 delete 模式：{snap.name}（原 {mode}）")
+            finally:
+                conn.close()
+            for suffix in ("-wal", "-shm"):
+                side = snap.with_name(snap.name + suffix)
+                if side.exists():
+                    side.unlink()
+        except (sqlite3.Error, OSError) as exc:
+            print(f"  ⚠ 跳过 {snap.name}：{exc}")
+    print(f"转换 {changed} 份")
+    return changed
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="数据库快照备份")
     parser.add_argument("--keep", type=int, default=14, help="保留最近几份")
     parser.add_argument("--verify-only", action="store_true",
                         help="只校验现有备份，不新建（恢复演练用）")
+    parser.add_argument("--normalize", action="store_true",
+                        help="把已有快照从 WAL 模式转成 delete 并清理侧车")
     args = parser.parse_args()
+
+    if args.normalize:
+        normalize_snapshots()
+        return 0
 
     if args.verify_only:
         snaps = sorted((ROOT / "backups").glob("catalog-*.sqlite3"))
@@ -95,6 +130,12 @@ def main() -> int:
     dst = sqlite3.connect(target)
     try:
         src.backup(dst)  # 页级拷贝，写入中的库也能安全备份
+        # 快照不继承 WAL：否则每次打开备份都会生成 -shm/-wal 侧车，
+        # backups/ 会积一堆 0 字节 / 32KB 的垃圾文件。
+        try:
+            dst.execute("pragma journal_mode=delete")
+        except sqlite3.Error:
+            pass
     finally:
         dst.close()
         src.close()
@@ -120,6 +161,21 @@ def main() -> int:
             print(f"清理旧快照：{old.name}")
         except OSError as exc:
             print(f"⚠ 清理失败 {old.name}: {exc}")
+
+    # 快照的 WAL 侧车：只有旧版本备份（继承 WAL 模式）留下的才是孤儿，
+    # 主文件已改成 delete 模式。清掉它们，避免 backups/ 里堆 0 字节垃圾。
+    for side in list(BACKUP_DIR.glob("catalog-*.sqlite3-*")):
+        suffix = "-wal" if side.name.endswith("-wal") else (
+            "-shm" if side.name.endswith("-shm") else "")
+        if not suffix:
+            continue
+        main = side.with_name(side.name[:-len(suffix)])
+        if not main.exists():
+            try:
+                side.unlink()
+                print(f"清理孤儿侧车：{side.name}")
+            except OSError:
+                pass
     print(f"现有快照 {len(snaps)} 份")
     return 0
 

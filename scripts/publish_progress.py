@@ -208,7 +208,7 @@ def collect_latest() -> dict:
 
 
 def collect_health() -> dict:
-    """磁盘、ollama、守护存活。"""
+    """磁盘、ollama、守护存活、图片链接到期风险。"""
     import shutil
     try:
         free_gb = round(shutil.disk_usage(ROOT).free / 1e9, 1)
@@ -221,7 +221,28 @@ def collect_health() -> dict:
     except Exception:
         ollama_ok = False
     daemon_alive = any("pipeline_daemon" in ln for ln in python_cmdlines())
-    return {"磁盘剩余GB": free_gb, "ollama可达": ollama_ok, "守护在跑": daemon_alive}
+
+    # 图片链接到期风险：读 image_link_audit.py 落的最新缓存，不在这里重扫
+    # 51 卷（进度接口 8s 内会被反复调用，扫卷会把面板拖慢）。
+    img_due, img_next, img_stale = 0, "", 0
+    try:
+        cache = ROOT / "config" / "state" / "image-audit-latest.json"
+        if cache.exists():
+            data = json.loads(cache.read_text(encoding="utf-8"))
+            img_due = int(data.get("within_30d", 0)) + int(data.get("within_7d", 0))
+            img_stale = int(data.get("stale", 0))
+            img_next = str(data.get("next_expiry", ""))
+    except (OSError, ValueError, TypeError):
+        pass
+
+    return {
+        "磁盘剩余GB": free_gb,
+        "ollama可达": ollama_ok,
+        "守护在跑": daemon_alive,
+        "图片将过期": img_due,
+        "图片已过期": img_stale,
+        "图片最近到期日": img_next,
+    }
 
 
 def build_snapshot() -> dict:
