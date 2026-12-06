@@ -682,10 +682,27 @@ def check_q70_rewrite_loop() -> None:
     try:
         rows = mod.pick_rows(conn, 3, False)
         rewrites = [r for r in rows if r.get("is_rewrite")]
-        check("G15 重写候选能被 pick_rows 选出（Q70 闭环接通）",
-              bool(rewrites), f"选出 {len(rewrites)} 条重写候选（共 {len(rows)} 条）")
+        # 队列已清空（全部重写到上限 / 都好）时选不出候选是正常终态，
+        # 不能判失败 —— 否则「修好了」反而让自检变红。
+        if n_claimable > 0:
+            check("G15 重写候选能被 pick_rows 选出（Q70 闭环接通）",
+                  bool(rewrites), f"选出 {len(rewrites)} 条重写候选（共 {len(rows)} 条）")
+        else:
+            check("G15 重写候选能被 pick_rows 选出（Q70 闭环接通）",
+                  True, "当前无待重写候选（队列已清空）")
     finally:
         conn.close()
+
+    # 触发器的上游还有一层：重写 prompt 如果不带质检意见，重写就只是
+    # 「同一道题再做一遍」——实测重写前后只差一个词，两次重写全白费。
+    rw_tpl = getattr(mod, "REWRITE_TEMPLATE", "")
+    import inspect as _inspect
+    loader_src = _inspect.getsource(mod._load_rows_by_uid)
+    rw_ok = ("{faith_note}" in rw_tpl and "{prev_summary}" in rw_tpl
+             and rw_tpl != getattr(mod, "TEMPLATE", "")
+             and "faith_note" in loader_src)
+    check("G20 重写带质检意见（专用 prompt + 取数带回 faith_note）", rw_ok,
+          "" if rw_ok else "REWRITE_TEMPLATE 缺 faith_note/prev_summary，或取数没带回质检意见")
 
     # 触发器：重写候选**本来就都有 ok 摘要**，所以 count_pending 的
     # 「待摘要」永远是 0 —— 守护若只看 to_summarize，这批条目永远不会被跑。
@@ -712,7 +729,6 @@ def check_q70_rewrite_loop() -> None:
     wired = ("to_rewrite == 0" in src and "to_rewrite_now > 0" in src)
     check("G17 守护空转判定与摘要触发都接了待重写", wired,
           "" if wired else "主循环没把 to_rewrite 接进空转判定或摘要触发条件")
-
     # 看护侧同款：has_work() 漏掉 rewrite 时，看护会在重写队列还有几百条时
     # 宣布「全部待办清零」、停掉看护并退出（2026-12-06 实测，重写队列 384 条）。
     spec3 = importlib.util.spec_from_file_location(
