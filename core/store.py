@@ -931,6 +931,12 @@ def save_summary(
 
 MAX_REWRITE = 1
 
+# 摘要失败重试上限。三处必须同一个数（守护的待摘要计数、看护的待办计数、
+# summarize_batch 的实际重试）：谁偏了都会造成「一边说没活了、一边还在挑」，
+# 表现为守护空转或条目永远重复摘要（R21 实测：8 条 ASR 乱码条目被反复
+# 重新摘要，产出「内容乱码无法提取」这类垃圾摘要）。
+SUMMARY_MAX_ATTEMPTS = 3
+
 
 def mark_needs_rewrite(conn: sqlite3.Connection, uid: str) -> None:
     """质检判 suspect 时打上「需要重写」标记。"""

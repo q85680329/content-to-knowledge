@@ -58,7 +58,7 @@ USE_MASK = False
 # 失败重试上限（2026-12-04）：超过就转人工，不再自动重试。
 # 起因是一条 JSON 截断的坏数据永远重试失败，守护每轮看到「无进展」，
 # 3 轮后把整条流水线判成登录态失效并退出。坏数据不该拖停整条管道。
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = store.SUMMARY_MAX_ATTEMPTS  # 唯一来源：core/store.py（R21）
 _PROMPT_HASH = ''   # Q80：当前 prompt 指纹
 
 SYSTEM = "你是知识库编辑，负责给用户收藏的短视频写索引卡片。只输出 JSON，不要任何解释或代码块标记。"
@@ -512,6 +512,8 @@ def pick_rows(conn: sqlite3.Connection, limit: int, force: bool) -> list[dict]:
         sql += ("""
             and not exists (select 1 from summaries s
                             where s.uid = t.uid and s.status = 'ok')
+            and not exists (select 1 from summaries s
+                            where s.uid = t.uid and s.status = 'no_body')
             and not exists (select 1 from summaries s
                             where s.uid = t.uid
                               and s.status in ('failed', 'gave_up')

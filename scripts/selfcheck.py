@@ -993,6 +993,101 @@ def check_asset_hygiene(conn: sqlite3.Connection) -> None:
           "" if wired else "attempts 列或看护上限条件缺失，会退化成无限重试")
 
 
+def check_briefing_sync(conn: sqlite3.Connection) -> None:
+    """简报/画像卷的新鲜度（R20，2026-12-06）。
+
+    背景：01-每日简报 / 02-每周简报 / 03-知识库画像 由 build_briefing.py
+    单独生成，build_kb 只登记它们「不要当过期卷清掉」，不重写内容。
+    守护此前从不调用 build_briefing —— 库里的统计变了，画像卷还写着旧值，
+    和分类卷勾稽不上。ima 不能删，投出去的旧数字收不回来。
+
+    两道检查：
+    ① 守护的重建路径必须先刷简报、再建卷（顺序反了就投上一版简报）；
+    ② 画像卷里的「收藏总数 / 已生成摘要」必须等于库里的真值（防陈旧）。
+    """
+    src = (ROOT / "scripts" / "pipeline_daemon.py").read_text(encoding="utf-8")
+    brief_at = src.find('call("build_briefing.py"')
+    build_at = src.find('call("build_kb.py", "--export")')
+    call_sites = src.count("\n            rebuild_briefs()")
+    ordered = 0 < brief_at < build_at
+    check("G27 卷重建前先刷简报/画像，且两处重建点都接了",
+          ordered and call_sites >= 2,
+          "" if ordered and call_sites >= 2 else
+          ("未接 build_briefing（画像会一直是旧数字）" if brief_at < 0 else
+           "build_briefing 排在 build_kb 之后（投出的是上一版简报）"
+           if not ordered else f"只有 {call_sites} 处重建点接了，另一处会漏"))
+
+    portrait = ROOT / "ima-export" / "03-知识库画像.md"
+    if not portrait.exists():
+        check("G28 画像卷数字与库一致", False, "03-知识库画像.md 不存在")
+        return
+    text = portrait.read_text(encoding="utf-8", errors="ignore")
+
+    def pick(label: str) -> int | None:
+        found = re.search(rf"\|\s*{label}\s*\|\s*(\d+)\s*\|", text)
+        return int(found.group(1)) if found else None
+
+    want = {
+        "收藏总数": scalar(conn, "select count(*) from items"),
+        "已生成摘要": scalar(conn, "select count(*) from summaries where status='ok'"),
+    }
+    lag = [f"{k} 卷里 {pick(k)} < 库里 {v}" for k, v in want.items()
+           if pick(k) is not None and pick(k) < v]
+    ahead = [f"{k} 卷里 {pick(k)} > 库里 {v}" for k, v in want.items()
+             if pick(k) is not None and pick(k) > v]
+    # 卷里小于库：这一轮还在加工，卷重建时（build_kb 之前）会刷简报，属正常滞后；
+    # 卷里大于库：库里删改过而简报没重生成 —— 投出去就是错数字，必须失败。
+    check("G28 画像卷数字与库一致（陈旧就重跑 build_briefing --all）",
+          not ahead, "；".join(ahead + lag), warn=bool(lag))
+
+
+def check_no_body_terminal(conn: sqlite3.Connection) -> None:
+    """no_body 必须是待摘要口径的终态（R21，2026-12-06）。
+
+    背景：R19 把 8 条 ASR 乱码条目置成 no_body（只留目录条目）。第二天
+    守护重新摘要成 ok —— 因为 pick_rows 只认 `status='ok'` 算完成，
+    no_body 在它眼里等于「还没做」。产出「乱码无法提取」这类垃圾摘要后
+    又进重写队列，白烧调用。同一个数字还要在守护、看护两处计数里对齐，
+    否则一边说没活、一边还在挑（R16/R17 踩过两次同类坑）。
+    """
+    paths = {
+        "summarize_batch": ROOT / "scripts" / "summarize_batch.py",
+        "pipeline_daemon": ROOT / "scripts" / "pipeline_daemon.py",
+        "pipeline_supervisor": ROOT / "scripts" / "pipeline_supervisor.py",
+    }
+    missing = [n for n, p in paths.items()
+               if "status = 'no_body'" not in p.read_text(encoding="utf-8")
+               and "'no_body'" not in p.read_text(encoding="utf-8")]
+    check("G29 待摘要口径把 no_body 当终态（三处一致）", not missing,
+          "" if not missing else f"漏了：{'、'.join(missing)}；会反复重新摘要")
+
+    store_src = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+    same = ("SUMMARY_MAX_ATTEMPTS = " in store_src
+            and "store.SUMMARY_MAX_ATTEMPTS" in paths["pipeline_daemon"]
+            .read_text(encoding="utf-8")
+            and "store.SUMMARY_MAX_ATTEMPTS" in paths["summarize_batch"]
+            .read_text(encoding="utf-8")
+            and "store.SUMMARY_MAX_ATTEMPTS" in paths["pipeline_supervisor"]
+            .read_text(encoding="utf-8"))
+    check("G30 摘要重试上限唯一来源（core/store.SUMMARY_MAX_ATTEMPTS）", same,
+          "" if same else "有一处还在自己写常量，改上限会两边不同步")
+
+    keep_no_body = scalar(
+        conn,
+        "select count(*) from summaries s join items i on i.uid = s.uid "
+        "where s.status = 'no_body' and coalesce(i.keep_status, '') = 'keep'",
+    )
+    stray = scalar(
+        conn,
+        "select count(*) from summaries s join transcripts t on t.uid = s.uid "
+        "where s.status = 'no_body' and t.status = 'ok' "
+        "and coalesce(s.summary, '') != ''",
+    )
+    check("G31 no_body 条目不再带正文摘要（转目录条目）", stray == 0,
+          f"在库 {keep_no_body} 条目录条目；{stray} 条仍留着摘要正文"
+          if stray else f"在库 {keep_no_body} 条目录条目，正文已清")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="项目口径与状态机自检")
     ap.add_argument("--verbose", action="store_true", help="打印全部明细")
@@ -1032,6 +1127,10 @@ def main() -> int:
         check_q70_rewrite_loop()
         print("\n[K] 图片链接与备份卫生")
         check_asset_hygiene(conn)
+        print("\n[L] 简报/画像新鲜度")
+        check_briefing_sync(conn)
+        print("\n[M] 摘要终态口径")
+        check_no_body_terminal(conn)
     finally:
         conn.close()
 

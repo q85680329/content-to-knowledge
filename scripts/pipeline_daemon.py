@@ -259,6 +259,27 @@ def auto_deliver_enabled() -> bool:
         return False
 
 
+def rebuild_briefs() -> bool:
+    """刷新 01-每日简报 / 02-每周简报 / 03-知识库画像 三个聚合卷。
+
+    R20（2026-12-06）：守护此前**从不调用 build_briefing**，这三个卷只在
+    手工跑一次时生成 —— 库里的统计变了（摘要数、keep/drop、主题分布），
+    画像卷还停在旧值，投进 ima 后跟分类卷勾稽不上（实测画像写「已生成
+    摘要 2367」，库里已是 2359）。ima 不能删，投错的旧数字收不回来。
+
+    **必须排在 build_kb 之前**：build_kb 投递时会顺带把这三个文件投出去
+    （Q110 批次 F），顺序反了就投出上一版简报。
+
+    纯 SQL、秒级、无 LLM。失败只告警，不阻塞卷重建与投递。
+    """
+    rc = call("build_briefing.py", "--all")
+    if rc != 0:
+        log("⚠ 简报/画像刷新失败（详见 logs/child-build_briefing.log），"
+            "本次沿用上一版；交付前请手动跑 build_briefing.py --all")
+        return False
+    return True
+
+
 def deliver_to_ima() -> bool:
     """Q99：卷重建成功后把卷投到 ima。
 
@@ -355,9 +376,8 @@ def count_pending_topics() -> int:
         conn.close()
 
 
-# 摘要失败重试上限：与 scripts/summarize_batch.py 的 MAX_ATTEMPTS 一致。
-# 超过上限的条目已落 'gave_up' 终态（转人工），不再计入待摘要。
-SUMMARY_MAX_ATTEMPTS = 3
+# 摘要失败重试上限：唯一来源在 core/store.py（守护/看护/summarize_batch 共用）。
+SUMMARY_MAX_ATTEMPTS = store.SUMMARY_MAX_ATTEMPTS
 
 
 def _stage_counts(conn: sqlite3.Connection) -> tuple[int, int]:
@@ -375,6 +395,10 @@ def _stage_counts(conn: sqlite3.Connection) -> tuple[int, int]:
         where t.status = 'ok' and t.chars > 0
           and not exists (
               select 1 from summaries s where s.uid = t.uid and s.status = 'ok'
+          )
+          and not exists (
+              select 1 from summaries s
+                where s.uid = t.uid and s.status = 'no_body'
           )
           and not exists (
               select 1 from summaries s where s.uid = t.uid
@@ -417,6 +441,12 @@ def count_pending() -> tuple[int, int, int]:
               and coalesce(i.keep_status, '') != 'drop'
               and not exists (
                   select 1 from summaries s where s.uid = t.uid and s.status = 'ok'
+              )
+              -- no_body = 人工判定的终态（正文不可用，只留目录条目），
+              -- 不排除就会反复重新摘要（R21 实测 8 条乱码条目被打回 ok）。
+              and not exists (
+                  select 1 from summaries s
+                  where s.uid = t.uid and s.status = 'no_body'
               )
               and not exists (
                   select 1 from summaries s where s.uid = t.uid
@@ -856,6 +886,8 @@ def run(args: argparse.Namespace) -> int:
             # 收工前把综述刷新一遍（只重写条目数变过的主题，代价很低），
             # 否则最后一轮归属的结果不会进综述卷。
             call("topic_grow.py", "overview")
+            # R20：简报/画像先刷再建卷——build_kb 投递时会带上这三个文件
+            rebuild_briefs()
             rc = call("build_kb.py", "--export")
             if rc == 0:
                 log("卷重建完成，流水线退出")
@@ -1014,6 +1046,8 @@ def run(args: argparse.Namespace) -> int:
         # 重摘要」在一小时内反映到交付卷。失败保留标记，下轮重试。
         if needs_rebuild_flag():
             log("检测到复核裁决后的重建标记，重建知识库卷…")
+            # R20：裁决会改 keep/drop 与在库条数，画像卷必须同步刷
+            rebuild_briefs()
             rc = call("build_kb.py", "--export")
             if rc == 0:
                 clear_rebuild_flag()

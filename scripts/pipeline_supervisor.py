@@ -130,7 +130,21 @@ def pending_counts() -> dict[str, int]:
               and not exists (
                   select 1 from summaries s where s.uid = t.uid and s.status = 'ok'
               )
-            """
+              -- R21：'no_body' 是人工判定的终态（正文不可用，只留目录条目），
+              -- 'gave_up' 且 attempts 到顶是模型侧的终态。两者都算「已完成」，
+              -- 漏一个看护就会永远看到 summarize 不为 0 —— 守护每轮查完是 0，
+              -- 看护仍判「还有活」，不停拉起守护空转（R16 同一类坑）。
+              and not exists (
+                  select 1 from summaries s
+                  where s.uid = t.uid and s.status = 'no_body'
+              )
+              and not exists (
+                  select 1 from summaries s
+                  where s.uid = t.uid and s.status = 'gave_up'
+                    and coalesce(s.attempts, 0) >= ?
+              )
+            """,
+            (store.SUMMARY_MAX_ATTEMPTS,),
         ).fetchone()[0]
         to_images = conn.execute(
             "select count(*) from items where media_kind='image' "

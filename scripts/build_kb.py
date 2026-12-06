@@ -1928,6 +1928,7 @@ def main() -> int:
 
     if args.export or args.apply:
         written = 0
+        kept_briefs = 0
         fresh: set[str] = set()
         for folder in folders:
             if args.only and args.only not in folder.name:
@@ -1958,9 +1959,14 @@ def main() -> int:
                 bp = OUT_DIR / name
                 if bp.exists():
                     fresh.add(bp.name)
-                    written += 1
+                    kept_briefs += 1
 
-        print(f"已写出 {written} 个卷文件到 {OUT_DIR}")
+        # R20：简报/画像不是本脚本写的（由 build_briefing.py 维护），
+        # 此处只登记「不要当过期卷清掉」。此前把它们并进 written 一起计数，
+        # 打印「已写出 51 个卷文件」但实际只写了 48 个 —— 对数时对不上。
+        print(f"已写出 {written} 个卷文件到 {OUT_DIR}"
+              + (f"（另保留 {kept_briefs} 个简报/画像卷，由 build_briefing 维护）"
+                 if kept_briefs else ""))
 
         # 过期卷清理：卷数变少时（上一版 16 卷、本版 15 卷），旧卷文件会留在
         # 目录里变成「幽灵卷」——内容还是旧排版，人工检查时看不出来，勾稽对不上。
