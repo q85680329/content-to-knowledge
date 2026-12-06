@@ -409,3 +409,123 @@ def test_llm_cost_logging_does_not_block_on_write_lock():
             holder.close()
             setup.close()
         assert elapsed < 15, f"记账等锁 {elapsed:.1f}s，退避太长了"
+
+
+# ---------------------------------------------------------------- R30 静默错误
+
+def test_phrase_loop_is_suspect():
+    """ASR 卡带：无标点短语连说 N 次，单字/同句规则都抓不到。"""
+    from core.hallucination import detect_text
+
+    r = detect_text("前文" + "的传统中央" * 26 + "后文")
+    assert r.status == "suspect"
+    assert any("卡带" in f for f in r.flags)
+
+
+def test_phrase_loop_no_false_positive():
+    from core.hallucination import detect_text
+
+    r = detect_text("今天讲混音的三个步骤：第一步 EQ，第二步压缩，第三步混响。"
+                    "每个步骤都要先听一遍原声，别一上来就拉增益。")
+    assert r.status == "clean"
+
+
+def _mem_db():
+    import sqlite3
+    from core import store
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(store.SCHEMA)
+    # keep_status 是历史迁移列，内存库没跑过那批 migration，手动补上
+    try:
+        conn.execute("alter table items add column keep_status text")
+    except sqlite3.OperationalError:
+        pass
+    return conn
+
+
+def test_record_content_drifts_skips_completed_body():
+    """sync 反复报同一 content 缺失时，已有正文的不该再开死信。"""
+    from core import cli, store
+
+    conn = _mem_db()
+    conn.execute("insert into items (uid,platform,native_id,transcript_status) "
+                 "values ('douyin:1','douyin','1','ok')")
+    conn.execute("insert into items (uid,platform,native_id,transcript_status) "
+                 "values ('douyin:2','douyin','2','not_requested')")
+    conn.execute("insert into deadletter "
+                 "(uid,platform,native_id,kind,detected_at,detail,status) "
+                 "values ('douyin:1','douyin','1','content','2026-01-01','{}','open')")
+    conn.commit()
+
+    drifts = [
+        {"kind": "content", "aweme_id": "1"},
+        {"kind": "content", "aweme_id": "2"},
+    ]
+    added, resolved = cli.record_content_drifts(conn, drifts)
+    assert added == 1, "缺正文的条目应记一条死信"
+    assert resolved == 1, "已有正文的开放死信应自动消解"
+    assert len(store.open_deadletters(conn)) == 1
+    # 再报一次：不重复新增、不重复消解
+    added2, resolved2 = cli.record_content_drifts(conn, drifts)
+    assert (added2, resolved2) == (0, 0)
+    conn.close()
+
+
+def test_close_finished_enrich_only_clears_dead_rows():
+    """富化队列只收尾已完成/drop 的，真待补的仍留在 pending。"""
+    from core import store
+
+    conn = _mem_db()
+    for nid, status, keep in [
+        ("1", "ok", "keep"), ("2", "filtered", "drop"),
+        ("3", "not_requested", "keep"), ("4", "failed", "keep"),
+    ]:
+        conn.execute("insert into items "
+                     "(uid,platform,native_id,transcript_status,keep_status) "
+                     "values (?,?,?,?,?)",
+                     (f"douyin:{nid}", "douyin", nid, status, keep))
+        conn.execute("insert into enrich_queue "
+                     "(uid,platform,native_id,state,updated_at) "
+                     "values (?,?,?,'pending','')",
+                     (f"douyin:{nid}", "douyin", nid))
+    conn.commit()
+
+    closed = store.close_finished_enrich(conn)
+    assert closed == 2
+    left = [r[0] for r in conn.execute(
+        "select native_id from enrich_queue where state='pending' order by native_id"
+    )]
+    assert left == ["3", "4"]
+    conn.close()
+
+
+def test_preview_renders_details_not_literal_tags():
+    """ima 用原生 HTML 折叠口播；预览不能把它转义成字面标签。"""
+    from build_preview import md_to_html
+
+    h = md_to_html("<details>\n<summary>口播原文（3 字）</summary>\n正文一段\n</details>")
+    assert '<details class="fold">' in h
+    assert "&lt;details&gt;" not in h
+    assert "正文一段" in h
+
+
+def test_img_tag_uses_local_copy_despite_escaped_ampersand():
+    """_inline 先 escape 再调 _img_tag，&amp; 必须还原才能命中本地映射。"""
+    import build_preview as bp
+
+    url = "https://x.test/a.jpg?x=1&y=2"
+    bp._LOCAL_IMAGES[url] = "../../media/a.jpg"
+    try:
+        out = bp._inline(f"![图]({url})")
+        assert 'src="../../media/a.jpg"' in out
+        assert "&amp;" not in out.split('src="')[1].split('"')[0]
+    finally:
+        bp._LOCAL_IMAGES.pop(url, None)
+
+
+def test_backfill_bucket_passes_uid():
+    """不传 uid 就查不到模型兜底缓存，库里未归类会与卷长期打架。"""
+    src = (ROOT / "scripts" / "backfill_bucket.py").read_text(encoding="utf-8")
+    assert "uid=row[\"uid\"]" in src

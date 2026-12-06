@@ -357,6 +357,8 @@ def main() -> int:
                     "update items set transcript_status='not_requested' where uid=?",
                     (row["uid"],),
                 )
+                # 这个分支 continue，走不到循环末尾的统一提交（R30）。
+                conn.commit()
             revived += 1
             print(f"  ↻ [{index}/{len(rows)}] {(row['title'] or '')[:30]} → 人工复活，重置回待转录")
             continue
@@ -421,10 +423,11 @@ def main() -> int:
                     "update items set keep_status=?, keep_score=?, keep_reason=? where uid=?",
                     (status, score, reason, row["uid"]),
                 )
-            # Q81（2026-12-05）：每 10 条一 commit（原 50），缩短写锁窗口；
-            # 配合 store 的 WAL 模式，守护写库期间只读查询不再被阻塞
-            if index % 10 == 0:
-                conn.commit()
+            # R30：不在 update 后立刻提交，也不再「每 10 条一 commit」。
+            # 12-06 13:25 实测：第 1 条 update 就拿到写锁，接着第 2..10 条各
+            # 调一次 LLM（每次数秒），独立连接的成本记账被挡在锁外，连报 15 次
+            # 「database is locked」。写事务必须在本条全部写完（含 events）后
+            # 立即释放——见下方循环末尾的 conn.commit()。
         # Q72（2026-12-05）：记事件。此前「这周判了多少条、丢了多少」只能
         # 翻日志（日志会轮转清掉，格式还随改）。events 表给时间序列问题
         # 一个稳定答案。
@@ -439,6 +442,9 @@ def main() -> int:
                 )
             except sqlite3.OperationalError:
                 pass   # events 表还没迁移（老库），不该让质检整批失败
+            # 每条提交：让 LLM 调用期间连接不持有任何写事务（R30，见上）。
+            # 成本记账用的是独立连接，只要这里留着未提交事务就会被挡住。
+            conn.commit()
         mark = "✗" if status == "drop" else "✓"
         print(f"  {mark} [{index}/{len(rows)}] {(row['title'] or '')[:30]} → {reason[:60]}")
     if not args.dry_run:

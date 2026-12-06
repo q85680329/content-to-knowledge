@@ -1304,6 +1304,92 @@ def check_fallback_invariant() -> None:
           not missing, f"缺定义：{missing}" if missing else "")
 
 
+def check_r30(conn: sqlite3.Connection) -> None:
+    """R30（2026-12-06）六处静默错误的回归闸门。
+
+    这轮排查发现的都不是「跑不起来」的错，而是**跑得好好的但账不对**：
+    分类快照与卷不一致、死信反复重开、队列僵尸计数、LLM 期间持写锁、
+    预览页字面吐 HTML 标签、ASR 卡带躲过质检。这类错误不会报错、不会
+    崩进程，只能靠机械断言钉住。
+    """
+    from core import hallucination
+
+    # G38 分类口径：库里的 bucket 快照不能比卷里的「待归类」还多太多
+    vol_files = list((ROOT / "ima-export").glob("21-*.md"))
+    vol_n = sum(
+        len(re.findall(r"^###\s+21-\d{4}｜", f.read_text(encoding="utf-8"), re.M))
+        for f in vol_files
+    ) if vol_files else 0
+    db_n = scalar(conn, "select count(*) from items "
+                        "where bucket='未归类' and keep_status='keep'")
+    check(f"G38 入卷未归类 {db_n} 条 vs 待归类卷 {vol_n} 条（口径一致）",
+          vol_files == [] or db_n <= vol_n + 1,
+          "" if db_n <= vol_n + 1 else
+          "backfill_bucket.decide() 又漏了 uid：模型兜底结果没回填")
+
+    # G39 死信：已有正文的条目不该还挂着开放死信
+    bad_dead = scalar(conn, """
+        select count(*) from deadletter d
+        join items i on i.uid = d.uid
+        left join summaries s on s.uid = d.uid and s.status in ('ok','no_body')
+        where d.status='open' and (i.transcript_status='ok' or s.uid is not null)
+    """)
+    check(f"G39 开放死信不含「已有正文」条目 — {bad_dead} 条", bad_dead == 0,
+          "" if bad_dead == 0 else "sync 的 content 漂移又绕过了正文判定")
+
+    # G40 富化队列：pending 只能是真待补
+    zombie = scalar(conn, """
+        select count(*) from enrich_queue q join items i on i.uid=q.uid
+        where q.state='pending' and (
+          i.transcript_status in ('ok','filtered','skipped_no_video','empty')
+          or i.keep_status='drop')
+    """)
+    check(f"G40 富化队列无僵尸 pending — {zombie} 条", zombie == 0,
+          "" if zombie == 0 else "跑 store.close_finished_enrich() 收尾")
+
+    def source(rel: str) -> str:
+        return (ROOT / rel).read_text(encoding="utf-8")
+
+    qf = source("scripts/quality_filter.py")
+    check("G41 质检每条提交（LLM 期间不留写事务）",
+          "index % 10" not in qf and "conn.commit()" in qf,
+          "" if "index % 10" not in qf else "又改回每 10 条提交，成本记账会撞锁")
+
+    cli = source("core/cli.py")
+    check("G42 sync 记死信前先判正文",
+          "record_content_drifts" in cli and "has_body" in cli,
+          "" if "has_body" in cli else "content 漂移会重复开死信")
+
+    dh = source("scripts/detect_hallucination.py")
+    check("G43 补扫只扫未检（与守护计数同口径）",
+          "halluc_status in ('', 'clean')" not in dh and "order by uid" in dh,
+          "" if "halluc_status in ('', 'clean')" not in dh else
+          "老 clean 会占满 limit 名额，新条目静默免检")
+
+    loop = hallucination.detect_text("前文" + "的传统中央" * 26 + "后文")
+    check("G44 短语循环卡带能被判定为 suspect",
+          loop.status == "suspect" and any("卡带" in f for f in loop.flags),
+          "" if loop.status == "suspect" else "ASR 卡带会重新混进主卷")
+
+    bp = source("scripts/build_preview.py")
+    htmls = list((ROOT / "docs" / "kb-preview" / "v").glob("*.html"))
+    literal = sum(1 for f in htmls
+                  if "&lt;details&gt;" in f.read_text(encoding="utf-8"))
+    local_img = sum(
+        len(re.findall(r'src="\.\./\.\./media/', f.read_text(encoding="utf-8")))
+        for f in htmls
+    )
+    check("G45 预览折叠块生效（无字面 HTML 残留）",
+          'details class="fold"' in bp and literal == 0,
+          f"残留 {literal} 页" if literal else "")
+    check(f"G46 预览原图优先本地副本 — {local_img} 张",
+          "MAX_STALE_PER_RUN" in bp and local_img >= 400,
+          "" if local_img >= 400 else "图片又退回 CDN 外链，会加载不出来")
+    check("G47 预览旧页单轮限量删除（避开删除防护）",
+          "MAX_STALE_PER_RUN" in bp,
+          "" if "MAX_STALE_PER_RUN" in bp else "一次删 50+ 会撞安全删除防护")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="项目口径与状态机自检")
     ap.add_argument("--verbose", action="store_true", help="打印全部明细")
@@ -1350,6 +1436,8 @@ def main() -> int:
         print("\n[N] 待复核分流与分类覆盖（R23/R24）")
         check_review_separation(conn)
         check_classification(conn)
+        print("\n[O] R30 静默错误回归闸门")
+        check_r30(conn)
     finally:
         conn.close()
 

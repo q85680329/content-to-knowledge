@@ -192,6 +192,43 @@ def _run_sync(max_items: int, list_drift: bool) -> tuple[dict[str, Any], int]:
     return {}, process.returncode
 
 
+def record_content_drifts(conn: sqlite3.Connection, drifts: list[dict[str, Any]]) -> tuple[int, int]:
+    """content 漂移只给「确实缺正文」的条目记死信，已有正文的自动消解。
+
+    R30（2026-12-06）：sync 每次都会报同一批 content 字段缺失（该 aweme 的
+    采集结果本来就没有 desc），旧逻辑无条件 add_deadletter，于是
+    id=2 在 02:46 人工消解 → 05:18 同 uid 又开出 id=5，死信清不干净。
+    判断依据与知识库一致：有转录正文（ok）或已有摘要（ok/no_body），
+    就说明内容已经补齐，采集侧字段空只是老毛病，不影响入库。
+
+    返回 (新增死信数, 自动消解数)。
+    """
+    recorded = resolved = 0
+    for item in drifts:
+        if item.get("kind") != "content":
+            continue
+        native_id = str(item.get("aweme_id", ""))
+        uid = f"douyin:{native_id}"
+        has_body = conn.execute(
+            "select 1 from items i "
+            "left join summaries s on s.uid=i.uid and s.status in ('ok','no_body') "
+            "where i.uid=? and (i.transcript_status='ok' or s.uid is not null) limit 1",
+            (uid,),
+        ).fetchone()
+        if has_body:
+            resolved += store.resolve_deadletter(
+                conn, uid,
+                "已有转录/摘要正文，采集侧 content 字段缺失不影响入库（R30 自动消解）",
+            )
+            continue
+        if store.add_deadletter(
+            conn, uid=uid, platform="douyin", native_id=native_id,
+            kind="content", detail=json.dumps(item, ensure_ascii=False),
+        ):
+            recorded += 1
+    return recorded, resolved
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     if not SYNC_EXE.exists():
         _print({"status": "error", "error": f"找不到 {SYNC_EXE}"})
@@ -228,21 +265,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
         else:
             drift_detail_missing = True
 
-    recorded = 0
     with store.connect(DB_PATH) as conn:
-        for item in payload.get("drifts") or []:
-            if item.get("kind") != "content":
-                continue
-            native_id = str(item.get("aweme_id", ""))
-            if store.add_deadletter(
-                conn,
-                uid=f"douyin:{native_id}",
-                platform="douyin",
-                native_id=native_id,
-                kind="content",
-                detail=json.dumps(item, ensure_ascii=False),
-            ):
-                recorded += 1
+        recorded, auto_resolved = record_content_drifts(
+            conn, payload.get("drifts") or []
+        )
         store.finish_run(
             conn,
             run_id,
@@ -263,6 +289,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         "skipped_count": payload.get("skipped_count", 0),
         "content_drift_count": drift,
         "deadletter_recorded": recorded,
+        "deadletter_auto_resolved": auto_resolved,
         "catalog": index,
         "notes_on_disk": len(list(knowledge_dir().glob("*.md"))),
     }
@@ -279,11 +306,17 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
 def cmd_enrich_plan(args: argparse.Namespace) -> int:
     with store.connect(DB_PATH) as conn:
+        # R30：先收尾僵尸行，再按现行状态机重排。旧口径写的是
+        # ('skipped_image','success')——这两个值在 transcript_status 里根本
+        # 不存在（终态是 skipped_no_video / ok），等于「不过滤」，
+        # 已转录、已 drop 的条目会被反复塞回队列。
+        closed = store.close_finished_enrich(conn)
         rows = conn.execute(
             """
             select uid, platform, native_id from items
             where transcript_len = 0
-              and transcript_status not in ('skipped_image', 'success')
+              and transcript_status in ('not_requested', 'failed')
+              and (keep_status is null or keep_status != 'drop')
             order by observed_at desc
             limit ?
             """,
@@ -305,8 +338,10 @@ def cmd_enrich_plan(args: argparse.Namespace) -> int:
         "status": "planned",
         "enqueued": len(rows),
         "pending_total": pending,
+        "closed_stale": closed,
         "batch": [dict(row) for row in rows[:20]],
-        "next": "第 3 步（批转录）将消费该队列；本步只排队，不做转写",
+        "next": "本步只做登记；实际转录由 transcribe_batch / 常驻链路负责，"
+                "队列 pending 仅表示 still 待补正文（R30）",
     }
     if args.out:
         out = Path(args.out)

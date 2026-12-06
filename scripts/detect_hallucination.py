@@ -131,13 +131,16 @@ def _run_selfcheck(conn: sqlite3.Connection, limit: int = 0) -> dict:
 
 def rescan(conn: sqlite3.Connection, limit: int = 0,
            selfcheck: bool = False, selfcheck_limit: int = 0) -> int:
-    # 未检的补扫 + clean 的重审（黑名单扩充后老 clean 可能变 suspect）。
-    # detect_text/numeric_drift 都是纯规则，无 LLM 调用，重审成本低；
-    # limit 只在守护常态接入（Q61）时用于收窄单轮工作量。
+    # R30：只补扫「未检」。历史 clean 的重审改由 --rescan-clean 显式触发。
+    # 旧版把 clean 一起放进 limit 200 的池子且没有排序：老 clean 占满名额，
+    # 新入库的未检条目排不进去 → 补扫「无进展」、守护误判停滞；
+    # 而且每轮都用规则结果覆盖 clean 行的 note，会把采样一致性 / 人工复核
+    # 留下的痕迹抹掉。规则变更后跑一次 --rescan-clean 即可，且只升级不覆盖。
     sql = """
         select uid, native_id, text, halluc_status from transcripts
         where status = 'ok' and chars > 0
-          and halluc_status in ('', 'clean')
+          and (halluc_status = '' or halluc_status is null)
+        order by uid
     """
     if limit > 0:
         sql += f" limit {int(limit)}"
@@ -260,9 +263,52 @@ def write_review_list(conn: sqlite3.Connection) -> Path | None:
     return path
 
 
+def rescan_clean(conn: sqlite3.Connection, limit: int = 0) -> dict[str, int]:
+    """用当前文本规则重审 halluc_status='clean' 的历史转录（R30）。
+
+    为什么要单开一个开关：守护的 count_pending_halluc() 只算「未检」，
+    规则升级（新增短语循环检测）后，老 clean 永远不会再进补扫队列。
+    一次性重扫即可把漏网捞回来。
+
+    只升级 clean→suspect；仍判 clean 的行**不动**（保留采样一致性 / 人工
+    复核写进 note 的痕迹，不被规则结果覆盖）。
+    """
+    sql = (
+        "select uid, text, halluc_note from transcripts "
+        "where status='ok' and chars > 0 and halluc_status='clean'"
+    )
+    if limit > 0:
+        sql += f" limit {int(limit)}"
+    rows = conn.execute(sql).fetchall()
+    upgraded = 0
+    for row in rows:
+        result = detect_text(row["text"] or "")
+        if result.status != "suspect":
+            continue
+        try:
+            old = json.loads(row["halluc_note"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            old = {}
+        note = {
+            "flags": list(old.get("flags") or []) + list(result.flags),
+            "review": list(old.get("review") or []) + list(result.review[:6]),
+        }
+        conn.execute(
+            "update transcripts set halluc_status='suspect', halluc_note=? where uid=?",
+            (json.dumps(note, ensure_ascii=False), row["uid"]),
+        )
+        upgraded += 1
+        conn.commit()   # 纯规则、无 LLM；短事务即可
+    conn.commit()
+    print(f"clean 重审 {len(rows)} 条：升级 suspect {upgraded} 条（规则版本变化）")
+    return {"checked": len(rows), "upgraded": upgraded}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="补扫幻觉检测 + 出人工确认清单")
     parser.add_argument("--report-only", action="store_true", help="不补扫，只出清单")
+    parser.add_argument("--rescan-clean", action="store_true",
+                        help="R30：用现行文本规则重审历史 clean 转录，只升级漏网为 suspect")
     parser.add_argument("--limit", type=int, default=0,
                         help="单轮补扫条数上限，0 为不限（守护常态接入用 200，Q61）")
     parser.add_argument("--selfcheck", action="store_true",
@@ -280,6 +326,8 @@ def main() -> int:
         rescan(conn, limit=args.limit,
                selfcheck=args.selfcheck,
                selfcheck_limit=args.selfcheck_limit)
+        if args.rescan_clean:
+            rescan_clean(conn)
 
     counts = store.halluc_stats(conn)
     print(f"现状：clean {counts['clean']} / suspect {counts['suspect']} / 未检 {counts['unchecked']}")

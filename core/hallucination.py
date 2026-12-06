@@ -7,10 +7,16 @@ Whisper 在纯音乐、长静音、极弱的背景声上会凭空编出流畅的
 黑名单挡不住（换一种说法它又编）。所以只认破绽，不认内容：
 
 1. 单字连续重复 ≥20 次（正常说话不会把一个字连说二十遍）
+1b. 短语循环重复 ≥6 次（ASR 卡带，见下）
 2. 同一句话紧挨着重复 ≥3 次（真人的最终规则：连说三遍才判幻觉）
 3. 一段占满 ≥20 秒且含字（whisper 的段通常几秒，整段 20 秒不换气很反常）
 4. 置信度异常低：整段 avg_logprob < -1.0（模型自己都心虚）
 5. 已知幻觉句黑名单（作为快捷通道，命中即标）
+
+1b 是 R30（2026-12-06）补的：18-影视与读书卷里有一条抗战回顾视频，
+转录把「的传统中央」无标点连说 26 次，单字规则抓不到（不是同一个字），
+同句规则也抓不到（没有标点、整句不相等），于是 halluc_status=clean
+混进了主卷。短语循环是无标点 ASR 退化最常见的形态，必须单独认。
 
 判定输出三态：clean / suspect / ''（未检）。标记不删除，
 suspect 的进人工确认清单，由人决定留不留。
@@ -61,6 +67,9 @@ SUSPICIOUS_PATTERNS = (
 # 阈值（都可调，存 note 时带上，人工复核时知道为什么被标）
 CHAR_REPEAT_N = 20        # 单字连续重复次数
 SENT_REPEAT_N = 3         # 同句紧邻重复次数
+PHRASE_REPEAT_N = 6       # 短语循环重复次数（ASR 卡带，R30）
+PHRASE_MIN_LEN = 2        # 短语最短字数（单字交给 CHAR_REPEAT_N）
+PHRASE_MAX_LEN = 12       # 短语最长字数
 LONG_SEG_SECONDS = 20     # 单段时长上限
 LOW_LOGPROB = -1.0        # avg_logprob 下限
 SEGMENT_MIN_CHARS = 2     # 长段里至少要有几个字才算"含字"
@@ -98,6 +107,43 @@ def _normalize_sentence(s: str) -> str:
 def _sentences(text: str) -> list[str]:
     parts = re.split(r"[。！？；!?;\n]+", text)
     return [p.strip() for p in parts if p.strip()]
+
+
+def _phrase_loops(text: str, min_count: int = PHRASE_REPEAT_N):
+    """找出「同一短语无间隔连说 N 次」的循环段，yield (短语, 次数, 起, 止)。
+
+    性能：先比首字 `text[i] == text[i+p]`，中文文本里这一步就能滤掉绝大多数
+    (i, p) 组合，只有真循环才做切片比较；单条 1 万字转录是毫秒级。
+    单字型（len(set(unit))<2）跳过，交给 CHAR_REPEAT_N 规则，避免重复标注。
+    """
+    n = len(text)
+    i = 0
+    while i + PHRASE_MIN_LEN * min_count <= n:
+        hit = None
+        for p in range(PHRASE_MIN_LEN, PHRASE_MAX_LEN + 1):
+            if i + 2 * p > n:
+                break
+            if text[i] != text[i + p]:
+                continue
+            unit = text[i:i + p]
+            if text[i + p:i + 2 * p] != unit:
+                continue
+            if len(set(unit)) < 2:
+                continue
+            count = 2
+            while i + (count + 1) * p <= n \
+                    and text[i + count * p:i + (count + 1) * p] == unit:
+                count += 1
+            if count >= min_count and (
+                hit is None or count > hit[1] or (count == hit[1] and p < hit[2])
+            ):
+                hit = (unit, count, p)
+        if hit:
+            unit, count, p = hit
+            yield unit, count, i, i + count * p
+            i += count * p
+        else:
+            i += 1
 
 
 # 纠错数字漂移检测：LLM 编造最爱动数字（改价格、改参数、加数据）。
@@ -174,6 +220,13 @@ def detect_text(text: str) -> HallucResult:
         ch = match.group(1)
         result.flags.append(f"单字 {ch!r} 连续重复 {len(match.group(0))} 次")
         result.review.append(text[max(0, match.start() - 10): match.end() + 10])
+
+    # 1b. 短语循环重复（无标点 ASR 卡带）：单字/同句两条规则都抓不到它。
+    for phrase, count, start, end in _phrase_loops(text):
+        result.flags.append(
+            f"短语 {phrase!r} 连续重复 {count} 次（疑似 ASR 卡带，阈值 {PHRASE_REPEAT_N}）"
+        )
+        result.review.append(text[max(0, start - 12):min(len(text), end + 12)])
 
     # 2. 同句紧邻重复 ≥3 次（合并相邻相同句后数连续段）
     sents = [_normalize_sentence(s) for s in _sentences(text)]

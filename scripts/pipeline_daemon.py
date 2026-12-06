@@ -835,6 +835,16 @@ def run(args: argparse.Namespace) -> int:
             guard.close()
             return 1
 
+        # R30：富化队列僵尸行收尾（零 LLM、单条 UPDATE）。enrich_queue 没有
+        # 消费方，status 里的 enrich_pending 只能靠这里同步；失败不影响主流程。
+        try:
+            with store_mod.connect(DB) as _conn:
+                _closed = store_mod.close_finished_enrich(_conn)
+                if _closed:
+                    log(f"富化队列收尾 {_closed} 条（已有正文 / 已判 drop）")
+        except Exception as _exc:  # noqa: BLE001
+            log(f"⚠ 富化队列收尾失败（不影响主流程）：{_exc}")
+
         to_transcribe, to_polish, to_summarize = count_pending()
         to_rewrite = count_pending_rewrite()
         to_images = count_pending_images()

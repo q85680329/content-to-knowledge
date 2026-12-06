@@ -611,6 +611,31 @@ def resolve_deadletter(conn: sqlite3.Connection, uid: str, resolution: str) -> i
     return cursor.rowcount
 
 
+def close_finished_enrich(conn: sqlite3.Connection) -> int:
+    """富化队列：已经拿到正文 / 已判 drop 的 pending 收尾成 done。
+
+    R30（2026-12-06）：enrich_queue 只有 `enrich plan` 一个写入方，真正的
+    转录早改由 transcribe_batch 负责，队列从来没人消费。结果 12-03 排的
+    5 条到 12-06 还挂 pending（其中 4 条 transcript ok + 摘要 ok，
+    1 条已判 drop），status 里的 enrich_pending 成了僵尸计数。
+
+    判定口径：转录终态（ok / filtered / skipped_no_video / empty）或
+    keep_status='drop' 都不再需要富化；只有 not_requested / failed 还留着，
+    那部分由转录链路自己推进（不靠这条队列）。
+    """
+    cursor = conn.execute(
+        "update enrich_queue set state='done', updated_at=? "
+        "where state='pending' and uid in ("
+        "  select uid from items where transcript_status in "
+        "  ('ok','filtered','skipped_no_video','empty') or keep_status='drop'"
+        ")",
+        (utc_now(),),
+    )
+    # 与 resolve_deadletter 同理：调用方常直接调、忘了提交，close 时静默回滚。
+    conn.commit()
+    return cursor.rowcount
+
+
 def start_run(conn: sqlite3.Connection, command: str) -> int:
     cursor = conn.execute(
         "insert into runs (started_at, command) values (?,?)", (utc_now(), command)

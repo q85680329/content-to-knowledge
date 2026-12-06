@@ -52,6 +52,11 @@ def decide(rows: list[dict], content: dict[str, dict]) -> list[tuple[str, str, d
             tags=row["tags"],
             extra_tags=model_tags(extra.get("tags") or "", row.get("media_kind") or ""),
             media_kind=row.get("media_kind") or "",
+            # R30：uid 必须传。兜底链最后一环是 model_classify 的判定缓存
+            # （config/state/model_classify.json，按 uid 存），不传 uid 就等于
+            # 把「模型已判出领域」的条目当判不出——库会永远显示 268 条未归类，
+            # 而卷里实际只剩 24 条（卷归属走的是 build_kb，它传了 uid）。
+            uid=row["uid"],
         )
         if not cls["domains"]:
             continue
@@ -104,8 +109,14 @@ def main() -> int:
         left = conn.execute(
             "select count(*) from items where bucket='未归类'"
         ).fetchone()[0]
+        # 入卷口径才是「分类欠账」：drop 条目本来就不进卷，它的 bucket 是采集期
+        # 旧快照，留着无害。只报全库数会让人以为回填没生效（488 里大半是 drop）。
+        left_keep = conn.execute(
+            "select count(*) from items where bucket='未归类' and keep_status='keep'"
+        ).fetchone()[0]
         conn.close()
-    print(f"\n已回填 {changed} 条；库里 bucket='未归类' 余 {left}")
+    print(f"\n已回填 {changed} 条；入卷条目里 bucket='未归类' 余 {left_keep}；"
+          f"全库（含 drop）余 {left}")
     return 0
 
 

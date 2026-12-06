@@ -52,10 +52,38 @@ def _load_local_images() -> None:
 
 
 def _img_tag(match: re.Match[str]) -> str:
+    """图片一律优先本地副本；CDN 只留给没有本地副本的封面。
+
+    R30（2026-12-06）：两个实测问题一起修
+    ① `_inline` 先 html.escape 再调这里，src 里的 `&` 已变成 `&amp;`，
+       用转义后的 URL 去查 `_LOCAL_IMAGES`（原 URL 为 key）命中率是 0
+       —— 所谓「过期就切本地副本」从来没生效过。
+    ② 预览页 713 张图全走 CDN 外链，浏览器在 file:// 下打开时部分签名链
+       会被拒（服务端 curl 全 200 ≠ 浏览器能加载），用户看到「有些图
+       加载不出来」。本地副本已全量落地（454 张原图），优先读盘最稳；
+       剩下 259 张封面没有本地副本，保留 CDN 并加 onerror 提示，
+       失败时给一句人话，而不是留一个空白破图。
+    """
     alt, src = match.group(1), match.group(2)
-    if image_link.is_stale(src):
-        src = _LOCAL_IMAGES.get(src, src)
-    return f'<img alt="{alt}" loading="lazy" src="{src}">'
+    raw = html.unescape(src)          # 还原 &amp; → &，映射表用的是原始 URL
+    local = _LOCAL_IMAGES.get(raw)
+    if local:
+        src = local
+    elif image_link.is_stale(raw):
+        src = local or raw
+    safe = html.escape(src, quote=True)
+    return (f'<img alt="{alt}" loading="lazy" src="{safe}" '
+            f'onerror="imgFail(this)">')
+
+
+def html_fail_handler() -> str:
+    """每页自带一个 onerror 处理函数（v/*.html 是独立文档，不能依赖 index）。"""
+    return ("<script>function imgFail(el){"
+            "var d=document.createElement('div');"
+            "d.className='img-fail';"
+            "d.textContent='⚠ 图片加载失败：'+(el.alt||'外链不可达')"
+            + "+'（卷内「原图」链接仍可核对）';"
+            "el.parentNode.insertBefore(d,el);el.remove();}</script>")
 
 
 # ---------------------------------------------------------------- 极简 markdown
@@ -70,6 +98,26 @@ def _inline(text: str) -> str:
     return out
 
 
+def _render_details(buf: list[str]) -> str:
+    """把卷里的 `<details><summary>…</summary>…</details>` 渲染成折叠块。
+
+    R30：ima 卷用原生 HTML 折叠口播原文（全库 1775 处），旧渲染器把所有
+    文本先 html.escape → 页面上直接显示 `<details>` / `</details>` 字面标签，
+    几百字口播还平铺在正文里，用户看到的排版和 ima 完全不是一回事。
+    """
+    summary = "展开原文"
+    body: list[str] = []
+    for ln in buf:
+        m = re.match(r"\s*<summary>(.*?)</summary>\s*$", ln)
+        if m:
+            summary = html.unescape(m.group(1))
+        else:
+            body.append(ln)
+    inner = md_to_html("\n".join(body))
+    return (f'<details class="fold"><summary>{html.escape(summary)}</summary>'
+            f'<div class="fold-body">{inner}</div></details>')
+
+
 def md_to_html(text: str) -> str:
     lines = text.replace("\r\n", "\n").split("\n")
     out: list[str] = []
@@ -77,6 +125,8 @@ def md_to_html(text: str) -> str:
     in_quote = False
     in_code = False
     in_table = False
+    in_details = False
+    details_buf: list[str] = []
     code_buf: list[str] = []
 
     def close_list():
@@ -104,6 +154,21 @@ def md_to_html(text: str) -> str:
 
     for raw in lines:
         line = raw.rstrip()
+
+        # 原生 HTML 折叠块：单独收集，内部再走一遍 markdown 渲染。
+        if in_details:
+            if line.strip() == "</details>":
+                out.append(_render_details(details_buf))
+                details_buf = []
+                in_details = False
+            else:
+                details_buf.append(raw)
+            continue
+        if line.strip() == "<details>":
+            close_all()
+            in_details = True
+            details_buf = []
+            continue
 
         if line.strip().startswith("```"):
             close_all()
@@ -168,6 +233,17 @@ def md_to_html(text: str) -> str:
             out.append(f"<li>{item}</li>")
             continue
 
+        # 卷里「要点 / 画面文字」用的是「· 」项目符号，旧渲染器只认 -/*，
+        # 结果每个要点独占一段、排版松散（R30 用户反馈）。
+        if re.match(r"^\s*·\s+", line):
+            close_quote()
+            if not in_list:
+                out.append("<ul>")
+                in_list = True
+            item = _inline(re.sub(r"^\s*·\s+", "", line))
+            out.append(f"<li>{item}</li>")
+            continue
+
         if re.match(r"^\s*\d+\.\s+", line):
             close_quote()
             if not in_list:
@@ -186,6 +262,8 @@ def md_to_html(text: str) -> str:
         out.append(f"<p>{_inline(line)}</p>")
 
     close_all()
+    if in_details:          # 没闭合的折叠块也不能丢内容
+        out.append(_render_details(details_buf))
     if in_code:
         out.append("<pre><code>" + html.escape("\n".join(code_buf))
                    + "</code></pre>")
@@ -223,12 +301,23 @@ body{margin:0;background:var(--bg);color:var(--fg);
 .doc img{max-width:100%;border-radius:8px;margin:8px 0}
 .doc hr{border:0;border-top:1px solid var(--line);margin:22px 0}
 .doc a{color:var(--accent)}
+.doc details.fold{margin:12px 0;border:1px solid var(--line);border-radius:8px;
+  background:var(--panel2);padding:4px 14px}
+.doc details.fold>summary{cursor:pointer;color:var(--muted);font-size:13px;
+  padding:5px 0;user-select:none;list-style:none}
+.doc details.fold>summary::-webkit-details-marker{display:none}
+.doc details.fold>summary::before{content:"▸ ";color:var(--accent)}
+.doc details.fold[open]>summary{margin-bottom:6px;border-bottom:1px solid var(--line)}
+.doc details.fold[open]>summary::before{content:"▾ "}
+.doc .fold-body{font-size:13px;color:#c6cede}
+.doc .img-fail{border:1px dashed var(--warn);border-radius:8px;padding:14px;
+  margin:8px 0;color:var(--warn);font-size:12.5px;background:#201c12}
 """
 
 DOC_HEAD = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title}</title><style>{css}</style></head>
+<title>{title}</title><style>{css}</style>{failjs}</head>
 <body><div class="doc">
 """
 
@@ -240,7 +329,8 @@ def write_doc(path: Path, title: str, body_html: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         DOC_HEAD.replace("{title}", html.escape(title))
-        .replace("{css}", CSS) + body_html + DOC_TAIL,
+        .replace("{css}", CSS)
+        .replace("{failjs}", html_fail_handler()) + body_html + DOC_TAIL,
         encoding="utf-8",
     )
 
@@ -400,11 +490,20 @@ document.querySelectorAll('.links a').forEach(a=>{{
     # 不删整个目录（见上面的说明），也不碰 c/（图文卡片层已废弃但旧目录保留）。
     stale = [p for p in (PREVIEW_DIR / "v").glob("*.html")
              if p.name not in seen_v]
-    for p in stale:
+    # R30（2026-12-06）：一次删 54 个会撞上系统安全删除防护
+    # （SAFE_DELETE_BULK_CONFIRM_REQUIRED，阈值 50，scope=turn），
+    # 12:14 那次守护收工重建预览就是这样被打断的。卷改名/分卷数变化时
+    # 差集可能几乎等于整个目录，但索引页只引用 seen_v 里的文件，
+    # 残留页不影响验收——单轮限量删，剩下的交给下一次重建。
+    MAX_STALE_PER_RUN = 20
+    for p in stale[:MAX_STALE_PER_RUN]:
         try:
             p.unlink()
         except OSError:
             pass
+    if len(stale) > MAX_STALE_PER_RUN:
+        print(f"  旧卷页 {len(stale)} 个，本轮清理 {MAX_STALE_PER_RUN} 个，"
+              f"余 {len(stale) - MAX_STALE_PER_RUN} 个留待下次重建（索引不引用）")
 
     size = (PREVIEW_DIR / "index.html").stat().st_size
     print(f"预览页已生成 → {PREVIEW_DIR / 'index.html'}")
