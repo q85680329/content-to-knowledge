@@ -72,17 +72,23 @@ def _img_tag(match: re.Match[str]) -> str:
     elif image_link.is_stale(raw):
         src = local or raw
     safe = html.escape(src, quote=True)
+    # 本地副本在 file:// 下最稳，但 WorkBuddy 预览面板是静态 HTTP 服务，
+    # `../../media/` 会被 403 挡在站点根之外。于是本地失败先自动回退 CDN，
+    # 两种打开方式都能看到图；双失败才给明确提示。
+    cdn = html.escape(raw, quote=True)
     return (f'<img alt="{alt}" loading="lazy" src="{safe}" '
-            f'onerror="imgFail(this)">')
+            f'data-cdn="{cdn}" onerror="imgFail(this)">')
 
 
 def html_fail_handler() -> str:
     """每页自带一个 onerror 处理函数（v/*.html 是独立文档，不能依赖 index）。"""
     return ("<script>function imgFail(el){"
+            "var cdn=el.getAttribute('data-cdn');"
+            "if(cdn && !el.dataset.tried){el.dataset.tried='1';el.src=cdn;return;}"
             "var d=document.createElement('div');"
             "d.className='img-fail';"
-            "d.textContent='⚠ 图片加载失败：'+(el.alt||'外链不可达')"
-            + "+'（卷内「原图」链接仍可核对）';"
+            "d.textContent='⚠ 图片加载失败（本地副本与外链均不可达）：'+(el.alt||'')"
+            + "+'（可点卷内「原图」链接核对）';"
             "el.parentNode.insertBefore(d,el);el.remove();}</script>")
 
 
