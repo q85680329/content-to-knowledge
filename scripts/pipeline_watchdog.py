@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -97,31 +98,39 @@ def daemon_pid() -> int | None:
 
 
 def pending_counts() -> dict:
-    """与看护口径一致（不含关键帧/抽检，它们由守护自己循环处理）。"""
-    import sqlite3
-    db = ROOT / "config" / "state" / "catalog.sqlite3"
-    if not db.exists():
-        return {}
-    conn = sqlite3.connect(db, timeout=10)
+    """待办统计。口径唯一来源 = `pipeline_supervisor.pending_counts()`。
+
+    R21（2026-12-06）之前这里是**第四份口径**，而且「summarize」取的是
+    「status='ok' 但 faith_status 为空」的条数 —— 那是**忠实度还没判**的存量，
+    不是待摘要；又漏了 keep_status 过滤，drop 条目也被算进去。实测恒为 420，
+    于是看门狗永远认为「还有活」：每 5 分钟判一次「守护掉线」→ 拉起看护 →
+    看护按正确口径判 0 就退出，循环往复（日志刷屏，真掉线也被掩盖）。
+
+    现在直接复用看护的计数（它已与守护对齐），只额外补 keyframes ——
+    关键帧由守护自己循环处理，看护口径里没有这一项。
+    """
     try:
-        return {
-            "transcribe": conn.execute(
-                "select count(*) from items where transcript_status='not_requested'").fetchone()[0],
-            "polish": conn.execute(
-                "select count(*) from transcripts t join items i on i.uid=t.uid "
-                "where t.status='ok' and t.chars>0 and t.polish_status in ('not_requested','failed') "
-                "and i.keep_status!='drop'").fetchone()[0],
-            "summarize": conn.execute(
-                "select count(*) from summaries where status='ok' and (faith_status='' or faith_status is null)").fetchone()[0],
-            "keyframes": conn.execute(
-                "select count(*) from items where media_kind='video' and transcript_status='ok' "
-                "and coalesce(keep_status,'')!='drop' and (keyframe_status='' or keyframe_status is null)").fetchone()[0],
-        }
-    except Exception as exc:
+        import pipeline_supervisor as sup   # 同目录脚本，sys.path 已在文件头加好
+        counts = dict(sup.pending_counts())
+    except Exception as exc:  # noqa: BLE001
         log(f"待办统计失败: {type(exc).__name__}")
         return {}
-    finally:
-        conn.close()
+
+    db = ROOT / "config" / "state" / "catalog.sqlite3"
+    try:
+        conn = sqlite3.connect(db, timeout=10)
+        try:
+            counts["keyframes"] = conn.execute(
+                "select count(*) from items where media_kind='video' "
+                "and transcript_status='ok' and coalesce(keep_status,'')!='drop' "
+                "and (keyframe_status='' or keyframe_status is null)"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        log(f"关键帧待办统计失败: {type(exc).__name__}")
+        counts["keyframes"] = 0
+    return counts
 
 
 def age_minutes(path: Path) -> float | None:

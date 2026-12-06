@@ -45,6 +45,15 @@ def check(name: str, ok: bool, detail: str = "", warn: bool = False) -> None:
     print(f"  {mark} {name}" + (f" — {detail}" if detail else ""))
 
 
+def import_mod(name: str):
+    """导入 scripts/ 下的子脚本（用它们真实的计数函数，不另抄一遍 SQL）。"""
+    import importlib
+    scripts = ROOT / "scripts"
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    return importlib.import_module(name)
+
+
 def ro() -> sqlite3.Connection:
     conn = sqlite3.connect(f"file:{DB.as_posix()}?mode=ro", uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
@@ -65,6 +74,12 @@ def check_pending_alignment(conn: sqlite3.Connection) -> None:
     - 脚本选不到守护以为的条目 → 守护永远等不到清零；
     - 脚本多选了守护没算的条目 → 白烧算力（或反复重跑终态条目）。
     """
+    # 拿三家的**真实计数函数**来比，而不是抄一遍 SQL 自己跟自己比
+    daemon_mod = sup_mod = dog_mod = None
+    try:
+        daemon_mod = import_mod("pipeline_daemon")
+    except Exception as exc:  # noqa: BLE001
+        print(f"    （导入 pipeline_daemon 失败：{type(exc).__name__}: {exc}）")
     # A1 待纠错
     daemon = scalar(conn, """
         select count(*) from transcripts t join items i on i.uid = t.uid
@@ -79,17 +94,25 @@ def check_pending_alignment(conn: sqlite3.Connection) -> None:
     check("A1 待纠错口径（守护 == 脚本）", daemon == script,
           f"守护 {daemon} / 脚本 {script}")
 
-    # A2 待摘要
-    daemon = scalar(conn, """
+    # A2 待摘要：守护**实际计数函数** vs 独立真值。
+    # 注意：这里必须是「真调用 + 独立 SQL」，不能拿两段一样的 SQL 互相比——
+    # 原来的写法两边一模一样，永远通过（R21 就是靠这条才发现 no_body 漏排除）。
+    from core import store as _store
+    truth = scalar(conn, f"""
         select count(*) from transcripts t join items i on i.uid = t.uid
         where t.status='ok' and t.chars>0 and coalesce(i.keep_status,'')!='drop'
-          and not exists (select 1 from summaries s where s.uid=t.uid and s.status='ok')""")
-    script = scalar(conn, """
-        select count(*) from transcripts t join items i on i.uid = t.uid
-        where t.status='ok' and t.chars>0 and coalesce(i.keep_status,'')!='drop'
-          and not exists (select 1 from summaries s where s.uid=t.uid and s.status='ok')""")
-    check("A2 待摘要口径（守护 == 脚本）", daemon == script,
-          f"守护 {daemon} / 脚本 {script}")
+          and not exists (select 1 from summaries s where s.uid=t.uid and s.status='ok')
+          and not exists (select 1 from summaries s where s.uid=t.uid and s.status='no_body')
+          and not exists (select 1 from summaries s where s.uid=t.uid
+                            and s.status in ('failed','gave_up')
+                            and coalesce(s.attempts,0) >= {int(_store.SUMMARY_MAX_ATTEMPTS)})""")
+    try:
+        counted = int(daemon_mod.count_pending()[2]) if daemon_mod else -1
+    except Exception as exc:  # noqa: BLE001
+        counted = -1
+        print(f"    （守护计数调用失败：{type(exc).__name__}: {exc}）")
+    check("A2 待摘要口径（守护实际计数 == 独立真值）", counted == truth,
+          f"守护 {counted} / 真值 {truth}")
 
     # A3 待忠实度抽检：守护 count_pending_faith vs faithfulness_check.pending_count
     daemon = scalar(conn, """
@@ -118,6 +141,25 @@ def check_pending_alignment(conn: sqlite3.Connection) -> None:
           and coalesce(i.keep_status,'')!='drop'
           and (i.keyframe_status='' or i.keyframe_status is null)""")
     check("A4 待关键帧口径", daemon == script, f"守护 {daemon} / 脚本 {script}")
+
+    # A5 三方计数一致（R22）：看门狗曾经自己抄了一份口径——「summarize」取的
+    # 是「faith_status 为空」的存量（那是忠实度未判），又漏 keep 过滤，
+    # 于是恒为 420：永远认为还有活，每 5 分钟拉起一次看护，看护按正确口径
+    # 判 0 就退出 —— 日志刷屏，真正的「守护掉线」判定也被掩盖。
+    try:
+        sup_mod = import_mod("pipeline_supervisor")
+        dog_mod = import_mod("pipeline_watchdog")
+        d = daemon_mod.count_pending() if daemon_mod else (None, None, None)
+        s = sup_mod.pending_counts()
+        w = dog_mod.pending_counts()
+        same = (d[0] == s.get("transcribe") and d[1] == s.get("polish")
+                and d[2] == s.get("summarize")
+                and all(w.get(k) == s.get(k) for k in s))
+        detail = "" if same else f"守护 {d} / 看护 {s} / 看门狗 {w}"
+    except Exception as exc:  # noqa: BLE001
+        same = False
+        detail = f"调用失败：{type(exc).__name__}: {exc}"
+    check("A5 守护/看护/看门狗 待办计数一致", same, detail)
 
 
 # ---------------------------------------------------------------- B. 状态机
