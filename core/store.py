@@ -941,6 +941,23 @@ MAX_REWRITE = 1
 # 重新摘要，产出「内容乱码无法提取」这类垃圾摘要）。
 SUMMARY_MAX_ATTEMPTS = 3
 
+# 待摘要候选的**唯一** WHERE 子句（R25）。
+# count_summary_pending（计数）与 summarize_batch.pick_rows（挑选）共用它，
+# 两者不可能再分叉：过去计数和挑选各写一份，出现过「计数说没活、挑选
+# 还在挑」和反过来的两种空转。占位符是 attempts 上限（SUMMARY_MAX_ATTEMPTS）。
+SUMMARY_PENDING_WHERE = """
+    t.status = 'ok' and t.chars > 0
+    and coalesce(i.keep_status, '') != 'drop'
+    and not exists (select 1 from summaries s
+                    where s.uid = t.uid and s.status = 'ok')
+    and not exists (select 1 from summaries s
+                    where s.uid = t.uid and s.status = 'no_body')
+    and not exists (select 1 from summaries s
+                    where s.uid = t.uid
+                      and s.status in ('failed', 'gave_up')
+                      and coalesce(s.attempts, 0) >= ?)
+"""
+
 
 def mark_needs_rewrite(conn: sqlite3.Connection, uid: str) -> None:
     """质检判 suspect 时打上「需要重写」标记。"""
@@ -1013,16 +1030,32 @@ def bump_rewrite_attempts(conn: sqlite3.Connection, uid: str) -> int:
     return int(row[0] if row else 0)
 
 
+def count_summary_pending(conn: sqlite3.Connection) -> int:
+    """待摘要条数（唯一口径）。
+
+    R25：这个口径原来在四个地方各写一份（守护 / 看护 / summarize_batch /
+    summary_stats），每次少排除一个终态就多一批「永远清不掉的待办」。
+    现在只有这一份，其它位置一律调它。
+
+    排除的三类终态，每一类都是踩过的坑：
+    - ``no_body``：人工判定正文不可用（只留目录条目），重摘只会产出垃圾；
+    - ``failed/gave_up`` 且 attempts 到顶：模型侧放弃，转人工；
+    - ``keep_status='drop'``：不进知识库，摘要没有意义。
+    """
+    return int(conn.execute(
+        "select count(*) from transcripts t join items i on i.uid = t.uid "
+        f"where {SUMMARY_PENDING_WHERE}",
+        (SUMMARY_MAX_ATTEMPTS,),
+    ).fetchone()[0])
+
+
 def summary_stats(conn: sqlite3.Connection) -> dict[str, Any]:
     done = conn.execute("select count(*) as c from summaries where status='ok'").fetchone()["c"]
     failed = conn.execute("select count(*) as c from summaries where status='failed'").fetchone()["c"]
-    pending = conn.execute(
-        """
-        select count(*) as c from transcripts t
-        where t.status='ok' and t.chars>0
-          and not exists (select 1 from summaries s where s.uid=t.uid and s.status='ok')
-        """
-    ).fetchone()["c"]
+    # R25：原来这里另写了一份「没有 ok 摘要」的 SQL，既不排除 drop，
+    # 也不排除 no_body/gave_up —— 守护判 0、这里报 8，控制台永远显示
+    # 「待摘要 8 条」却没有任何进程会去处理它。统一走 count_summary_pending。
+    pending = count_summary_pending(conn)
     return {"summarized": done, "failed": failed, "pending": pending}
 
 

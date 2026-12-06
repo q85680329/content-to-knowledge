@@ -23,7 +23,6 @@ from __future__ import annotations
 import html
 import json
 import re
-import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -261,8 +260,12 @@ def build() -> int:
 
     _load_local_images()
 
-    if PREVIEW_DIR.exists():
-        shutil.rmtree(PREVIEW_DIR)
+    # R25：不再 shutil.rmtree(PREVIEW_DIR)。
+    # 原因有二：① 这一层是「删目录 + 重写」，目录里 55 个文件一次性删除，
+    # 任何删除防护（本项目自己就吃过「系统删除防护杀进程」的亏）都会拦，
+    # 守护夜间重建时预览直接失败 → 人工确认入口停在旧版；
+    # ② 完全没必要——生成的页面名由卷标题决定，逐卷覆盖即可，
+    # 只有卷数变少时才会有真正的残留，收尾时按名字差集删那几个。
     (PREVIEW_DIR / "v").mkdir(parents=True, exist_ok=True)
     (PREVIEW_DIR / "c").mkdir(parents=True, exist_ok=True)
 
@@ -392,6 +395,16 @@ document.querySelectorAll('.links a').forEach(a=>{{
 </script></body></html>
 """
     (PREVIEW_DIR / "index.html").write_text(index, encoding="utf-8")
+
+    # 卷数变少时才产生的残留页：按名字差集删，正常重建这里是 0 个。
+    # 不删整个目录（见上面的说明），也不碰 c/（图文卡片层已废弃但旧目录保留）。
+    stale = [p for p in (PREVIEW_DIR / "v").glob("*.html")
+             if p.name not in seen_v]
+    for p in stale:
+        try:
+            p.unlink()
+        except OSError:
+            pass
 
     size = (PREVIEW_DIR / "index.html").stat().st_size
     print(f"预览页已生成 → {PREVIEW_DIR / 'index.html'}")

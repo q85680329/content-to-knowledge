@@ -73,10 +73,10 @@ def collect_counts(conn: sqlite3.Connection) -> dict[str, int]:
             where t.status='ok' and t.chars>0
               and t.polish_status in ('not_requested','failed')
               and coalesce(i.keep_status,'')!='drop'"""),
-        "待摘要": _scalar(conn, """
-            select count(*) from transcripts t join items i on i.uid=t.uid
-            where t.status='ok' and t.chars>0 and coalesce(i.keep_status,'')!='drop'
-              and not exists (select 1 from summaries s where s.uid=t.uid and s.status='ok')"""),
+        # 待摘要：唯一口径在 core.store.count_summary_pending（排除 no_body /
+        # gave_up / drop）。原来这里自己写了一段「没有 ok 摘要」的 SQL，
+        # 比守护多算 8 条，控制台进度与守护日志长期对不上。
+        "待摘要": store.count_summary_pending(conn),
         # 待重写：判 suspect 的摘要。这批都有 ok 摘要，上面的「待摘要」看不到它们，
         # 所以必须单列——否则面板显示待办 0 而守护在跑重写，人无法判断进度。
         "待重写": store.count_rewrites(conn),

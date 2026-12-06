@@ -83,29 +83,29 @@ def daemon_alive() -> bool:
 
 
 def pending_counts() -> dict[str, int]:
-    """待办计数。**口径必须与守护的 count_pending() 完全一致**。
+    """待办计数。**唯一来源 = 守护各阶段的 count_pending_* 函数**。
 
-    2026-12-05 教训：这里原来少了 `keep_status != 'drop'` 的排除条件，
-    守护排除了、看护没排除，于是永远存在 5 条「看护认为是活、守护认为
-    已完工」的落差。守护跑完当场 rc=0 退出，看护又看到 has_work() 为真、
-    重新拉起，如此往复 —— 两个进程对同一句话各说各话，谁都没错，但
-    流水线永远停不下来。
+    2026-12-05/12-06 反复踩的坑：看护、看门狗各抄一份口径，每次都少排除
+    一个终态（gave_up / no_body / filtered / attempts 到顶），于是
+    「守护判 0、看护判有活」，两个进程对同一句话各说各话，流水线永远停不下来。
 
-    凡是「判是否还有活」的查询，只保留一份口径（守护的），看护这边抄齐。
+    R25：不再抄 SQL。除 `failed`（转录重试波次，守护自身不计数）外，
+    全部直接调 pipeline_daemon 的计数函数——同一个函数，不可能再分叉。
+
+    `topics` 故意不计入：主题归属是逐条 LLM，模型离线时永远归不完，
+    计进去会让看门狗每 5 分钟拉起一次守护（空转）。它由守护收尾时
+    有界排空，不属于「必须清零才能收工」的阶段。
     """
+    import pipeline_daemon as daemon
+
+    transcribe, polish, summarize = daemon.count_pending()
     conn = sqlite3.connect(DB, timeout=30)
     try:
-        to_transcribe = conn.execute(
-            "select count(*) from items where transcript_status = 'not_requested' "
-            "and (keep_status is null or keep_status != 'drop')"
-        ).fetchone()[0]
         # 只数**可重试**的失败：transcripts 表里 417 条 status='failed' 中，
         # 405 条对应 filtered、10 条 skipped_no_video——都是终态，重试一万次
-        # 也不会有结果。口径必须与 reset_failed_for_retry() 完全一致，
-        # 否则日志会一直显示「failed 417」而实际只有 2 条能重试。
-        # Q103：再叠上 attempts 上限——试满 3 次的视为放弃，不再进待办，
-        # 否则看护每天重启都会把同一批永久失败重新拉起来跑一遍。
-        failed = conn.execute(
+        # 也不会有结果。口径必须与 reset_failed_for_retry() 完全一致。
+        # Q103：再叠上 attempts 上限——试满 3 次的视为放弃，不再进待办。
+        failed = int(conn.execute(
             "select count(*) from transcripts t "
             "join items i on i.uid = t.uid "
             "where t.status = 'failed' "
@@ -113,63 +113,29 @@ def pending_counts() -> dict[str, int]:
             "    ('ok', 'empty', 'filtered', 'skipped_no_video') "
             "and coalesce(t.attempts, 0) < ?",
             (MAX_TRANSCRIPT_ATTEMPTS,),
-        ).fetchone()[0]
-        to_polish = conn.execute(
-            """
-            select count(*) from transcripts t join items i on i.uid = t.uid
-            where t.status = 'ok' and t.chars > 0
-              and t.polish_status in ('not_requested', 'failed')
-              and coalesce(i.keep_status, '') != 'drop'
-            """
-        ).fetchone()[0]
-        to_summarize = conn.execute(
-            """
-            select count(*) from transcripts t join items i on i.uid = t.uid
-            where t.status = 'ok' and t.chars > 0
-              and coalesce(i.keep_status, '') != 'drop'
-              and not exists (
-                  select 1 from summaries s where s.uid = t.uid and s.status = 'ok'
-              )
-              -- R21：'no_body' 是人工判定的终态（正文不可用，只留目录条目），
-              -- 'gave_up' 且 attempts 到顶是模型侧的终态。两者都算「已完成」，
-              -- 漏一个看护就会永远看到 summarize 不为 0 —— 守护每轮查完是 0，
-              -- 看护仍判「还有活」，不停拉起守护空转（R16 同一类坑）。
-              and not exists (
-                  select 1 from summaries s
-                  where s.uid = t.uid and s.status = 'no_body'
-              )
-              and not exists (
-                  select 1 from summaries s
-                  where s.uid = t.uid and s.status = 'gave_up'
-                    and coalesce(s.attempts, 0) >= ?
-              )
-            """,
-            (store.SUMMARY_MAX_ATTEMPTS,),
-        ).fetchone()[0]
-        to_images = conn.execute(
-            "select count(*) from items where media_kind='image' "
-            "and image_urls != '' and image_urls is not null "
-            "and (image_ocr_status = '' or image_ocr_status is null)"
-        ).fetchone()[0]
-        # 待重写：判 suspect 的摘要（都有 ok 摘要，所以 summarize 计数看不到它们）。
-        # 必须走 store.count_rewrites 这个唯一口径——看护若漏了它，会在重写
-        # 队列还有 384 条时宣布「全部待办清零」并停掉看护（2026-12-06 实测）。
-        to_rewrite = store.count_rewrites(conn)
-        return {
-            "transcribe": int(to_transcribe),
-            "failed": int(failed),
-            "polish": int(to_polish),
-            "summarize": int(to_summarize),
-            "rewrite": int(to_rewrite),
-            "images": int(to_images),
-        }
+        ).fetchone()[0])
     finally:
         conn.close()
 
+    return {
+        "transcribe": int(transcribe),
+        "failed": failed,
+        "polish": int(polish),
+        "summarize": int(summarize),
+        "rewrite": daemon.count_pending_rewrite(),
+        "images": daemon.count_pending_images(),
+        "keyframes": daemon.count_pending_keyframes(),
+        "faith": daemon.count_pending_faith(),
+        "halluc": daemon.count_pending_halluc(),
+        # 复核裁决置位的重建标记：守护已退出时，没有任何其它路径会重建卷，
+        # 控制台改完 keep/drop 后卷会一直停在旧版。计进待办 = 拉起守护一次。
+        "rebuild": 1 if daemon.needs_rebuild_flag() else 0,
+    }
+
 
 def has_work(counts: dict[str, int]) -> bool:
-    return bool(counts["transcribe"] or counts["polish"]
-                or counts["summarize"] or counts["rewrite"] or counts["images"])
+    """是否还有需要守护处理的工作（`rebuild` 也算：拉起后由守护重建卷）。"""
+    return any(int(v) > 0 for v in counts.values())
 
 
 def reset_failed_for_retry() -> int:

@@ -78,7 +78,11 @@ def apply_local(uid: str, decision: str) -> bool:
             # 清质检标记，回主卷；保留摘要/转录正文
             cur.execute("update summaries set faith_status='ok', faith_note='复核通过' "
                         "where uid=? and faith_status='suspect'", (uid,))
-            changed += cur.rowcount
+            # R25：人工判「通过」必须同时退出自动重写队列。此前只改 faith_status，
+            # needs_rewrite 仍是 1 → 守护下一轮照样 claim 去重写，
+            # 把人工确认过的摘要覆盖掉（人判的结果被机器推翻）。
+            cur.execute("update summaries set needs_rewrite=0, rewrite_attempts=0 "
+                        "where uid=?", (uid,))
             cur.execute("update transcripts set halluc_status='clean', halluc_note='复核通过' "
                         "where uid=? and halluc_status='suspect'", (uid,))
             changed += cur.rowcount

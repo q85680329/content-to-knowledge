@@ -152,14 +152,32 @@ def check_pending_alignment(conn: sqlite3.Connection) -> None:
         d = daemon_mod.count_pending() if daemon_mod else (None, None, None)
         s = sup_mod.pending_counts()
         w = dog_mod.pending_counts()
-        same = (d[0] == s.get("transcribe") and d[1] == s.get("polish")
+        # R25：不仅要比数值，还要比**覆盖了哪些阶段**。此前看护只数
+        # transcribe/failed/polish/summarize/rewrite/images，漏了
+        # halluc/keyframes/faith —— 这些阶段还有活时看门狗判「待办清零」，
+        # 守护掉线也不会被拉起，质检阶段会静默停摆（数值再相等也没用）。
+        need = {"transcribe", "polish", "summarize", "rewrite",
+                "images", "keyframes", "faith", "halluc", "rebuild"}
+        missing = sorted(need - set(s) - set(w))
+        same = (not missing
+                and d[0] == s.get("transcribe") and d[1] == s.get("polish")
                 and d[2] == s.get("summarize")
                 and all(w.get(k) == s.get(k) for k in s))
-        detail = "" if same else f"守护 {d} / 看护 {s} / 看门狗 {w}"
+        detail = ("" if same else
+                  (f"缺阶段 {missing}" if missing
+                   else f"守护 {d} / 看护 {s} / 看门狗 {w}"))
     except Exception as exc:  # noqa: BLE001
         same = False
         detail = f"调用失败：{type(exc).__name__}: {exc}"
     check("A5 守护/看护/看门狗 待办计数一致", same, detail)
+
+    # A6 进度/统计口径（R25）：summary_stats 与 publish_progress 控制台
+    # 曾各自写「没有 ok 摘要」的 SQL，比守护多算 8 条（no_body/gave_up 残留），
+    # 于是日志说 0、控制台说 8，永远对不上。
+    stats = _store.summary_stats(conn)
+    check("A6 统计待摘要 == 守护计数（summary_stats 单一口径）",
+          int(stats.get("pending", -1)) == truth,
+          f"统计 {stats.get('pending')} / 真值 {truth}")
 
 
 # ---------------------------------------------------------------- B. 状态机
@@ -1096,23 +1114,30 @@ def check_no_body_terminal(conn: sqlite3.Connection) -> None:
         "summarize_batch": ROOT / "scripts" / "summarize_batch.py",
         "pipeline_daemon": ROOT / "scripts" / "pipeline_daemon.py",
         "pipeline_supervisor": ROOT / "scripts" / "pipeline_supervisor.py",
+        "publish_progress": ROOT / "scripts" / "publish_progress.py",
     }
+    # R25：待摘要口径已收敛到 core.store.count_summary_pending 一处。
+    # 三个消费方不再各自写「no_body/gave_up/drop」的排除 SQL，
+    # 而是必须调用这个函数；只要有一处漏了，就说明又出现了分叉。
     missing = [n for n, p in paths.items()
-               if "status = 'no_body'" not in p.read_text(encoding="utf-8")
-               and "'no_body'" not in p.read_text(encoding="utf-8")]
-    check("G29 待摘要口径把 no_body 当终态（三处一致）", not missing,
+               if not any(k in p.read_text(encoding="utf-8")
+                          for k in ("count_summary_pending",
+                                    "SUMMARY_PENDING_WHERE",
+                                    "daemon.count_pending"))]
+    check("G29 待摘要口径唯一来源（四处都复用 store 的定义）", not missing,
           "" if not missing else f"漏了：{'、'.join(missing)}；会反复重新摘要")
 
     store_src = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
     same = ("SUMMARY_MAX_ATTEMPTS = " in store_src
-            and "store.SUMMARY_MAX_ATTEMPTS" in paths["pipeline_daemon"]
-            .read_text(encoding="utf-8")
+            and "SUMMARY_PENDING_WHERE = " in store_src
             and "store.SUMMARY_MAX_ATTEMPTS" in paths["summarize_batch"]
             .read_text(encoding="utf-8")
-            and "store.SUMMARY_MAX_ATTEMPTS" in paths["pipeline_supervisor"]
+            and "count_summary_pending" in paths["pipeline_daemon"]
+            .read_text(encoding="utf-8")
+            and "count_pending" in paths["pipeline_supervisor"]
             .read_text(encoding="utf-8"))
-    check("G30 摘要重试上限唯一来源（core/store.SUMMARY_MAX_ATTEMPTS）", same,
-          "" if same else "有一处还在自己写常量，改上限会两边不同步")
+    check("G30 摘要重试上限/候选条件唯一定义（core/store）", same,
+          "" if same else "有一处还在自己写常量或 SQL，改口径会不同步")
 
     keep_no_body = scalar(
         conn,

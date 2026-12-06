@@ -172,6 +172,19 @@ def start_supervisor() -> None:
 
 
 def check_once(dry_run: bool = False) -> None:
+    # 复核闭环：**先**把手机/控制台的决定落库，再统计待办。
+    # R25：此前顺序反了 —— 决定是在 counts 之后才执行的，它置位的
+    # needs_rebuild 这一轮根本看不到；而「待办清零」又会直接 return，
+    # 于是「流水线已收工 + 用户点了 keep/drop」时，卷永远不会重建，
+    # 要等第二天手工跑。顺序换过来，重建标记才会进 backlog。
+    try:
+        subprocess.run(
+            [str(PY), str(ROOT / "scripts" / "apply_review_decisions.py")],
+            cwd=str(ROOT), capture_output=True, timeout=120,
+        )
+    except Exception:
+        pass  # 复核执行失败只写自己的日志，下次巡检再试
+
     counts = pending_counts()
     backlog = sum(counts.values()) if counts else 0
     alive = daemon_alive()
@@ -181,15 +194,6 @@ def check_once(dry_run: bool = False) -> None:
         f"子进程日志={f'{child:.1f}min前' if child is not None else '无'} "
         f"进度报告={f'{hb:.1f}min前' if hb is not None else '无'}")
     log(f"待办={counts} 合计={backlog}")
-
-    # 复核闭环：每轮巡检顺带拉取手机决定并执行（约 1 次 HTTP，失败不影响巡检）
-    try:
-        subprocess.run(
-            [str(PY), str(ROOT / "scripts" / "apply_review_decisions.py")],
-            cwd=str(ROOT), capture_output=True, timeout=120,
-        )
-    except Exception:
-        pass  # 复核执行失败只写自己的日志，下次巡检再试
 
     if backlog == 0:
         log("待办清零，不干预（正常收尾）")

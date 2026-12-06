@@ -280,6 +280,22 @@ def rebuild_briefs() -> bool:
     return True
 
 
+def refresh_preview() -> bool:
+    """重建 docs/kb-preview/index.html（投递前人工确认的唯一入口）。
+
+    R25（2026-12-06）：此前守护**从不调用 build_preview** —— 预览页只在手工
+    执行时生成。守护夜间重建卷之后，预览还停在上一版：用户打开看到的
+    不是待投递的内容，人工确认这一步就失去了意义（ima 不可删，投出去
+    的错误内容收不回来）。纯本地渲染、秒级，失败只告警。
+    """
+    rc = call("build_preview.py")
+    if rc != 0:
+        log("⚠ 预览页重建失败（详见 logs/child-build_preview.log），"
+            "人工确认前请手动跑 build_preview.py")
+        return False
+    return True
+
+
 def deliver_to_ima() -> bool:
     """Q99：卷重建成功后把卷投到 ima。
 
@@ -381,33 +397,12 @@ SUMMARY_MAX_ATTEMPTS = store.SUMMARY_MAX_ATTEMPTS
 
 
 def _stage_counts(conn: sqlite3.Connection) -> tuple[int, int]:
-    """(待纠错, 待摘要)——进度报告用，查询口径与 count_pending 一致。"""
-    to_polish = conn.execute(
-        """
-        select count(*) from transcripts t
-        where t.status = 'ok' and t.chars > 0
-          and t.polish_status in ('not_requested', 'failed')
-        """
-    ).fetchone()[0]
-    to_summarize = conn.execute(
-        """
-        select count(*) from transcripts t
-        where t.status = 'ok' and t.chars > 0
-          and not exists (
-              select 1 from summaries s where s.uid = t.uid and s.status = 'ok'
-          )
-          and not exists (
-              select 1 from summaries s
-                where s.uid = t.uid and s.status = 'no_body'
-          )
-          and not exists (
-              select 1 from summaries s where s.uid = t.uid
-                and s.status in ('failed', 'gave_up')
-                and coalesce(s.attempts, 0) >= ?
-          )
-        """,
-        (SUMMARY_MAX_ATTEMPTS,),
-    ).fetchone()[0]
+    """(待纠错, 待摘要)——进度报告用。
+
+    R25：不再自己写 SQL。原实现漏了 keep 过滤（946 条 drop/failed 转录
+    被算成「待纠错」），控制台进度与守护实际判定长期对不上。
+    """
+    _, to_polish, to_summarize = count_pending()
     return int(to_polish), int(to_summarize)
 
 
@@ -434,28 +429,7 @@ def count_pending() -> tuple[int, int, int]:
               and coalesce(i.keep_status, '') != 'drop'
         """
         ).fetchone()[0]
-        to_summarize = conn.execute(
-            """
-            select count(*) from transcripts t join items i on i.uid = t.uid
-            where t.status = 'ok' and t.chars > 0
-              and coalesce(i.keep_status, '') != 'drop'
-              and not exists (
-                  select 1 from summaries s where s.uid = t.uid and s.status = 'ok'
-              )
-              -- no_body = 人工判定的终态（正文不可用，只留目录条目），
-              -- 不排除就会反复重新摘要（R21 实测 8 条乱码条目被打回 ok）。
-              and not exists (
-                  select 1 from summaries s
-                  where s.uid = t.uid and s.status = 'no_body'
-              )
-              and not exists (
-                  select 1 from summaries s where s.uid = t.uid
-                    and s.status in ('failed', 'gave_up')
-                    and coalesce(s.attempts, 0) >= ?
-              )
-            """,
-            (SUMMARY_MAX_ATTEMPTS,),
-        ).fetchone()[0]
+        to_summarize = store.count_summary_pending(conn)
         return int(to_transcribe), int(to_polish), int(to_summarize)
     finally:
         conn.close()
@@ -876,13 +850,29 @@ def run(args: argparse.Namespace) -> int:
         if selfcheck_msg:
             log(selfcheck_msg)
 
+        # 幻觉补扫也必须是退出条件：它是纯规则（零 LLM），永远不会卡住，
+        # 但每轮只扫 200 条。此前它不在这里 —— 新收藏一次进来 500 条时：
+        # 第一轮扫 200 条、摘要 400 条；第二轮开头「其余计数都是 0」→
+        # 直接退出，剩下 300 条**未经规则层检查**就当 clean 进了卷。
+        # 这是质量闸门被跳过，不只是计数不好看。
         if (to_transcribe == 0 and to_polish == 0 and to_summarize == 0
                 and to_rewrite == 0
                 and to_images == 0 and to_keyframes == 0 and to_faith == 0
+                and count_pending_halluc() == 0
                 and count_pending_filter() == 0):
             # 全部加工完成：先重建卷（新字段/新OCR内容进 md），再退出。
             # 卷重建失败不阻塞退出——明天交付前还会手动重建一次兜底。
             log("全部加工完成，自动重建 ima 卷…")
+            # 主题归属是**唯一不参与退出判定**的阶段（它依赖 LLM，模型不在线
+            # 时会把退出条件永久卡住）。但也不能直接跳过：一轮只归 50 条，
+            # 大批新收藏收尾时必然剩下一批未归属，综述卷就会缺条目。
+            # 这里在收工前有界排空（最多 3 批），失败就放弃、不阻塞退出。
+            for _ in range(3):
+                if count_pending_topics() <= 0:
+                    break
+                if call("topic_grow.py", "assign", "--limit", "200") != 0:
+                    log("⚠ 主题归属收尾未跑完，综述卷可能缺少部分条目")
+                    break
             # 收工前把综述刷新一遍（只重写条目数变过的主题，代价很低），
             # 否则最后一轮归属的结果不会进综述卷。
             call("topic_grow.py", "overview")
@@ -892,6 +882,8 @@ def run(args: argparse.Namespace) -> int:
             if rc == 0:
                 log("卷重建完成，流水线退出")
                 clear_rebuild_flag()  # Q79：重建已覆盖裁决结果，标记可清
+                # 预览页是投递前人工确认的唯一入口，卷变了它必须跟着变
+                refresh_preview()
                 # Q101：卷变了就同步刷新图片链接体检缓存（控制台 pill 读它）
                 call("image_link_audit.py")
                 # Q99：auto_deliver 打开时才真投；默认关（ima 不可删）。
@@ -1052,6 +1044,8 @@ def run(args: argparse.Namespace) -> int:
             if rc == 0:
                 clear_rebuild_flag()
                 log("卷重建完成（裁决结果已反映到交付卷）")
+                # 裁决会改卷内容，预览必须同步（人工确认入口不能停在旧版）
+                refresh_preview()
                 # Q101：卷变了就同步刷新图片链接体检缓存（控制台 pill 读它）
                 call("image_link_audit.py")
                 # Q99：auto_deliver 打开时，裁决结果直接进 ima。

@@ -505,20 +505,12 @@ def pick_rows(conn: sqlite3.Connection, limit: int, force: bool) -> list[dict]:
     sql = """
         select t.uid, t.native_id, t.text, t.polished, i.title, i.author, i.bucket, i.platform
         from transcripts t join items i on i.uid = t.uid
-        where t.status = 'ok' and t.chars > 0
-          and coalesce(i.keep_status, '') != 'drop'
+        where 1=1
     """
     if not force:
-        sql += ("""
-            and not exists (select 1 from summaries s
-                            where s.uid = t.uid and s.status = 'ok')
-            and not exists (select 1 from summaries s
-                            where s.uid = t.uid and s.status = 'no_body')
-            and not exists (select 1 from summaries s
-                            where s.uid = t.uid
-                              and s.status in ('failed', 'gave_up')
-                              and coalesce(s.attempts, 0) >= ?)
-        """)
+        # R25：候选条件复用 core.store.SUMMARY_PENDING_WHERE ——
+        # 与守护/看护的计数是同一个字符串，不可能再出现「计数 0、挑选非空」。
+        sql += f" and {store.SUMMARY_PENDING_WHERE}"
     sql += " order by t.chars desc limit ?"
     rows = []
     params: list = []
@@ -759,25 +751,39 @@ def run(args: argparse.Namespace) -> int:
             # 让守护每轮都判「无进展」，最终把整条流水线拖停。
             err = f"{type(exc).__name__}: {exc}"
             try:
-                thread_conn.execute(
-                    "update summaries set attempts = coalesce(attempts, 0) + 1 where uid=?",
-                    (row["uid"],),
-                )
-                thread_conn.commit()
-                attempts = int(thread_conn.execute(
-                    "select attempts from summaries where uid=?", (row["uid"],)
-                ).fetchone()[0])
-                final_status = "gave_up" if attempts >= MAX_ATTEMPTS else "failed"
-                store.save_summary(
-                    thread_conn,
-                    uid=row["uid"],
-                    native_id=row["native_id"],
-                    summary="", points=[], value="", tags=[], tools=[],
-                    questions=[], concepts=[], evidence="",
-                    model=args.model, source_len=len(text),
-                    status=final_status, error=err,
-                    platform=row.get("platform") or "douyin",
-                )
+                if row.get("is_rewrite"):
+                    # R25：重写失败**不能**走下面那条「清空摘要」的路径。
+                    # 原实现会 save_summary(summary="", status='failed')：
+                    #   ① 旧摘要被空空内容覆盖（version 归档里虽有，但不自动恢复）；
+                    #   ② needs_rewrite 仍为 1、rewrite_attempts 仍是 0 →
+                    #      下一轮又被 claim 去重写，同一份输入反复烧模型；
+                    #   ③ 同时它还算「待摘要」（status=failed）→ 摘要队列也来抢，
+                    #      一条坏数据被两套触发器同时反复重跑。
+                    # 正确语义：旧摘要原样保留（它只是可疑，不是不可用），
+                    # 记一次重写尝试把配额用掉（MAX_REWRITE=1 → 直接转人工）。
+                    attempts = store.bump_rewrite_attempts(thread_conn, row["uid"])
+                    log(f"  重写失败（第 {attempts} 次，上限 {store.MAX_REWRITE}），"
+                        f"保留旧摘要转人工：{row['title'][:30]}")
+                else:
+                    thread_conn.execute(
+                        "update summaries set attempts = coalesce(attempts, 0) + 1 where uid=?",
+                        (row["uid"],),
+                    )
+                    thread_conn.commit()
+                    attempts = int(thread_conn.execute(
+                        "select attempts from summaries where uid=?", (row["uid"],)
+                    ).fetchone()[0])
+                    final_status = "gave_up" if attempts >= MAX_ATTEMPTS else "failed"
+                    store.save_summary(
+                        thread_conn,
+                        uid=row["uid"],
+                        native_id=row["native_id"],
+                        summary="", points=[], value="", tags=[], tools=[],
+                        questions=[], concepts=[], evidence="",
+                        model=args.model, source_len=len(text),
+                        status=final_status, error=err,
+                        platform=row.get("platform") or "douyin",
+                    )
                 thread_conn.commit()
             except Exception:
                 pass
