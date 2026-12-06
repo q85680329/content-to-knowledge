@@ -63,16 +63,7 @@ _PROMPT_HASH = ''   # Q80：当前 prompt 指纹
 
 SYSTEM = "你是知识库编辑，负责给用户收藏的短视频写索引卡片。只输出 JSON，不要任何解释或代码块标记。"
 
-TEMPLATE = """下面是一条视频的口播转录，来自语音识别，可能没有标点、有同音错字。
-
-标题：{title}
-作者：{author}
-分类：{bucket}
-
-转录正文：
-{text}
-
-请严格依据上面的转录内容输出 JSON，不要添加转录里没有的信息。若发现明显的同音错字（如把「起止时间」识别成「旗帜时间」），按上下文纠正后再理解。
+TEMPLATE_SPEC = """请严格依据上面的转录内容输出 JSON，不要添加转录里没有的信息。若发现明显的同音错字（如把「起止时间」识别成「旗帜时间」），按上下文纠正后再理解。
 
 关于 tools 字段（重要）：
 - 只收视频里真实提到、能被读者直接去找来用的具体名字：软件、App、网站、模型、插件、硬件、书籍。
@@ -94,6 +85,52 @@ TEMPLATE = """下面是一条视频的口播转录，来自语音识别，可能
 
 输出格式：
 {{"summary":"一到两句话说明这条内容具体讲了什么，不超过80字","points":["要点1","要点2","要点3"],"value":"一句话说明它适合谁、能解决什么问题","tags":["主题词","主题词","主题词"],"tools":[{{"name":"工具名","use":"这条视频里用它做了什么"}}],"questions":["用户可能会怎么问1","用户可能会怎么问2","用户可能会怎么问3"],"concepts":[{{"term":"术语","def":"大白话解释"}}]}}"""
+
+
+# 普通摘要的头部。字段说明（TEMPLATE_SPEC）只写一份，重写模板复用——
+# 两处各抄一份必然漂移，而漂移后又看不出哪份才是口径。
+TEMPLATE_HEAD = """下面是一条视频的口播转录，来自语音识别，可能没有标点、有同音错字。
+
+标题：{title}
+作者：{author}
+分类：{bucket}
+
+转录正文：
+{text}
+
+"""
+
+# Q70 重写专用头部：把**质检给出的具体问题**交给模型。
+# 这里曾经只是用同一个 TEMPLATE 再跑一遍 —— 同样的原文、同样的要求，
+# 输出自然几乎逐字相同（实测重写前后只差一个「DIY」），
+# 两次重写全耗在重复劳动上，最后照样转人工。重写必须带上判据。
+REWRITE_HEAD = """下面是一条视频的口播转录，来自语音识别，可能没有标点、有同音错字。
+
+**这是一次重写**：上一版摘要已被判定「含原文查不到的内容」，必须按质检意见修正。
+
+质检指出的具体问题：
+{faith_note}
+
+上一版摘要（它含原文支持不了的内容，不要照抄，也不要换个说法保留）：
+{prev_summary}
+
+修正要求：
+- 质检指出「原文没有」的内容，直接删掉，不要改成别的说法继续保留；
+- 不要为了让摘要显得完整而补充推断；
+- 宁可只写一两句原文能直接支持的事实，也不要凑满 80 字；
+- points 只保留原文能逐条对上的；对不上的删掉，宁少不编。
+
+标题：{title}
+作者：{author}
+分类：{bucket}
+
+转录正文：
+{text}
+
+"""
+
+TEMPLATE = TEMPLATE_HEAD + TEMPLATE_SPEC
+REWRITE_TEMPLATE = REWRITE_HEAD + TEMPLATE_SPEC
 
 
 def prompt_hash() -> str:
@@ -400,6 +437,15 @@ def summarize_long(
         chunk_summaries=chunk_summaries, chunk_points=chunk_points,
         chunk_questions=chunk_questions or "（各段未提取问题）",
     )
+    if row.get("is_rewrite") and (row.get("faith_note") or "").strip():
+        # 超长条目的重写：合并这一步最容易再脑补（段小结已经压缩过一轮），
+        # 所以在最前面把质检意见和目标再钉一遍。
+        prompt = (
+            "【重写要求】上一版摘要被判含原文没有的内容。质检意见：\n"
+            f"{row['faith_note']}\n"
+            "本次合并只保留各段要点里原文能直接支持的内容，对不上的一律不写。\n\n"
+            + prompt
+        )
     try:
         raw = call_ollama(args.host, args.model, prompt, timeout=420,
                           task="summarize_merge")
@@ -527,8 +573,10 @@ def _load_rows_by_uid(conn: sqlite3.Connection, uids: set[str]) -> list[dict]:
     marks = ",".join("?" for _ in uids)
     sql = f"""
         select t.uid, t.native_id, t.text, t.polished, i.title, i.author,
-               i.bucket, i.platform
+               i.bucket, i.platform,
+               s.faith_note as faith_note, s.summary as prev_summary
         from transcripts t join items i on i.uid = t.uid
+        left join summaries s on s.uid = t.uid
         where t.uid in ({marks})
           and t.status = 'ok' and t.chars > 0
           and coalesce(i.keep_status, '') != 'drop'
@@ -607,10 +655,21 @@ def run(args: argparse.Namespace) -> int:
                 evidence = "口播转录（分段合并）"
             else:
                 masked = mask_sensitive(text) if USE_MASK else None
-                prompt = TEMPLATE.format(
-                    title=row["title"], author=row["author"], bucket=row["bucket"],
-                    text=masked.text if masked else text,
-                )
+                # Q70 重写：必须把质检给出的问题喂进去。用普通 TEMPLATE 再跑
+                # 一遍等于同一道题重做一次，输出逐字级相同（实测只差一个「DIY」）。
+                if row.get("is_rewrite"):
+                    prompt = REWRITE_TEMPLATE.format(
+                        title=row["title"], author=row["author"], bucket=row["bucket"],
+                        text=masked.text if masked else text,
+                        faith_note=(row.get("faith_note") or "").strip()
+                        or "（质检未给出具体问题：只写原文能直接支持的内容）",
+                        prev_summary=(row.get("prev_summary") or "").strip() or "（无）",
+                    )
+                else:
+                    prompt = TEMPLATE.format(
+                        title=row["title"], author=row["author"], bucket=row["bucket"],
+                        text=masked.text if masked else text,
+                    )
                 raw = call_ollama(args.host, args.model, prompt,
                                   task="summarize")
                 parsed = parse_json(raw)
@@ -661,7 +720,10 @@ def run(args: argparse.Namespace) -> int:
                 model=args.model,
                 source_len=len(text),
                 platform=row.get("platform") or "douyin",
-                prompt_hash=_PROMPT_HASH,   # Q80：版本化依据
+                # Q80：版本化依据。重写用的是另一套 prompt（带质检意见），
+                # 单独打标 —— 否则同 hash 会被当「同 prompt 幂等重跑」，
+                # 直接覆盖旧版、不留历史，也看不出这次是修正版。
+                prompt_hash=(_PROMPT_HASH + "-rw") if row.get("is_rewrite") else _PROMPT_HASH,
             )
             # Q70：这是重写 → 记一次尝试次数；重写后的摘要由忠实度检查
             # 重新判定（ok 就清掉 needs_rewrite，仍 suspect 就等下一轮，
