@@ -317,8 +317,26 @@ def test_image_local_copy_naming():
             image_link.IMAGE_ROOT = origin
 
 
-# ---------------------------------------------------------------- Q103 失败次数
+def test_preview_swaps_to_local_when_url_expired():
+    """预览页：链接过期后必须换成本地副本，否则验收时是一片破图。"""
+    import re
 
+    from build_preview import _LOCAL_IMAGES, _img_tag
+
+    expired = "https://x.example/a.webp?x-expires=1000000000"
+    alive = "https://x.example/b.webp?x-expires=9999999999"
+    _LOCAL_IMAGES[expired] = "../../media/douyin/1/01.jpg"
+    try:
+        hit = re.match(r"!\[([^\]]*)\]\(([^)]+)\)", f"![图 1]({expired})")
+        assert "media/douyin/1/01.jpg" in _img_tag(hit)
+        # 没过期不要换：CDN 的 webp 比本地原图小，预览加载更快
+        miss = re.match(r"!\[([^\]]*)\]\(([^)]+)\)", f"![图 2]({alive})")
+        assert alive in _img_tag(miss)
+    finally:
+        _LOCAL_IMAGES.pop(expired, None)
+
+
+# ---------------------------------------------------------------- Q103 失败次数
 def test_transcript_failure_attempts_persist():
     """失败次数必须落库：不落的话「试满 3 次放弃」根本无从判断。"""
     import tempfile
