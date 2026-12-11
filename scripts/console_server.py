@@ -45,7 +45,7 @@ import sys
 import threading
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -53,6 +53,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 PANEL = ROOT / "admin-panel" / "console.html"      # 本机控制台（离线、无 CDN）
 CLOUD_PANEL = ROOT / "admin-panel" / "index.html"   # 云端/手机面板，同域另一个路由
+PREVIEW_DIR = ROOT / "docs" / "kb-preview"          # 卷预览（R33 合并到统一入口）
+REVIEW_PAGE = PREVIEW_DIR / "console.html"          # A18 人工裁定页
+MEDIA_DIR = ROOT / "media"                          # 卷页里的本地图片（../../media/...）
 LOG_DIR = ROOT / "logs"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 LEDGER = ROOT / "config" / "state" / "ledger.sqlite3"
@@ -319,6 +322,487 @@ def ima_reconcile_page(refresh: bool = False) -> dict:
     }
 
 
+# ---------------------------------------------------------------- 运维与质量（2026-12-10 扩展）
+#
+# 只读为主：心跳 / 计划任务与备份 / 质量队列 / 模型用量 / 体检 / 趋势 / 失效收藏。
+# 写接口只有 /api/quality/action，且：
+#   * 必须带 X-Console-Token（与 /api/action 同规格）；
+#   * 两段确认：不带 confirm 先跑 dry-run 返回预览，带 confirm 才真正落库；
+#   * 只允许触发两个白名单脚本（rejudge_uids.py / summarize_batch.py），
+#     用 venv 解释器跑（守护同源 3.11），一次 ≤ 20 条（小批量纪律）。
+
+
+def _ro_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(f"file:{DB.as_posix()}?mode=ro", uri=True, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+_HEART_RE = re.compile(
+    r"^\[(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})\] 第 (\d+) 轮：(.*)$", re.M)
+_STAGE_RE = re.compile(r"待([^\s，,；]{1,8}?)\s*(\d+)\s*条")
+
+
+def heartbeat_page() -> dict:
+    """流水线心跳：解析 pipeline.log 最近几轮的「第 N 轮：待…」行。
+
+    守护是批处理式：一轮跑完就退出，计划任务每 5 分钟拉起。所以
+    「最近一轮距今多久」比「守护进程在不在」更接近真相——
+    超过 15 分钟没有新轮次就该看一眼了（Healthchecks 的 dead-man 思路）。
+    """
+    log_path = LOG_DIR / "pipeline.log"
+    rounds: list[dict] = []
+    skip_signature = False
+    if log_path.exists():
+        try:
+            with open(log_path, "rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - 128 * 1024))
+                text = f.read().decode("utf-8", errors="ignore")
+        except OSError:
+            text = ""
+        for m in _HEART_RE.finditer(text):
+            stages = {k: int(v) for k, v in _STAGE_RE.findall(m.group(4))}
+            rounds.append({
+                "at": f"{m.group(1)}T{m.group(2)}+08:00",
+                "round": int(m.group(3)),
+                "stages": stages,
+                "raw": m.group(4)[:160],
+            })
+        skip_signature = "签名一致" in text[-4000:]
+    rounds = rounds[-12:]
+    last_age = -1
+    level = "unknown"
+    if rounds:
+        try:
+            last = datetime.fromisoformat(rounds[-1]["at"])
+            last_age = int(time.time() - last.timestamp())
+        except ValueError:
+            last_age = -1
+        level = "ok" if 0 <= last_age < 900 else \
+            "warn" if last_age < 3600 else "stale"
+    try:
+        import publish_progress as pp
+        daemon_alive = any("pipeline_daemon" in ln for ln in pp.python_cmdlines())
+    except Exception:
+        daemon_alive = None
+    return {
+        "rounds": rounds,
+        "last_age_s": last_age,
+        "level": level,
+        "daemon_alive": daemon_alive,
+        "signature_skip": skip_signature,
+        "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+
+
+_TASKS = ["DouyinKB_PipelineDaemon", "DouyinKB_RefreshNewFavorites"]
+_task_cache: dict = {"at": 0.0, "data": None}
+_TASK_TTL = 120.0
+
+_TASK_KEYS = (
+    ("上次运行时间", "last_run"), ("Last Run Time", "last_run"),
+    ("上次结果", "last_result"), ("Last Result", "last_result"),
+    ("下次运行时间", "next_run"), ("Next Run Time", "next_run"),
+    ("任务状态", "status"), ("Status", "status"),
+    ("计划类型", "type"), ("Schedule Type", "type"),
+)
+
+
+def _query_task(name: str) -> dict:
+    try:
+        # 注意：不能用 text=True——schtasks 输出是 GBK，pythonw/UTF-8 环境
+        # 下 reader 线程按 utf-8 解码直接 UnicodeDecodeError，stdout 变空
+        # （2026-12-10 实测）。拿 bytes 手动按编码尝试解码。
+        r = subprocess.run(
+            ["schtasks", "/query", "/tn", name, "/fo", "LIST", "/v"],
+            capture_output=True, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"name": name, "error": str(exc)}
+    raw = r.stdout or b""
+    text = ""
+    for enc in ("utf-8", "gbk"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text:
+        text = raw.decode("utf-8", errors="ignore")
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        for label, key in _TASK_KEYS:
+            if label + ":" in line:
+                fields[key] = line.split(":", 1)[1].strip()
+                break
+    out = {"name": name, "raw": fields}
+    out.update(fields)
+    # 计划任务 Last Result 非 0 就是异常（267011=任务尚未运行，属正常）
+    code = str(fields.get("last_result", "")).strip()
+    out["result_code"] = code
+    # 0=成功；267009(0x41301)=正在运行；267011(0x41303)=尚未运行 —— 都算正常
+    out["result_ok"] = code in ("0", "267009", "267011", "")
+    return out
+
+
+def tasks_page() -> dict:
+    if _task_cache["data"] and time.time() - _task_cache["at"] < _TASK_TTL:
+        return _task_cache["data"]
+    tasks = [_query_task(n) for n in _TASKS]
+    watchdog = ""
+    try:
+        startup_dir = Path(os.environ.get("APPDATA", "")) / \
+            "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+        for cand in ("DouyinWatchdog.cmd", "DouyinWatchdog.bat"):
+            if (startup_dir / cand).exists():
+                watchdog = str(startup_dir / cand)
+                break
+    except OSError:
+        pass
+    backup_file = ROOT / "config" / "state" / "last_backup.txt"
+    last_backup = ""
+    try:
+        last_backup = backup_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    snaps = []
+    bdir = ROOT / "config" / "state" / "backups"
+    if bdir.is_dir():
+        for p in sorted(bdir.glob("*.sqlite3"),
+                        key=lambda x: x.stat().st_mtime, reverse=True)[:5]:
+            snaps.append({
+                "name": p.name,
+                "size": p.stat().st_size,
+                "mtime": datetime.fromtimestamp(
+                    p.stat().st_mtime).isoformat(timespec="seconds"),
+            })
+    data = {
+        "tasks": tasks,
+        "watchdog_startup": watchdog or None,
+        "last_backup_date": last_backup,
+        "backups": snaps,
+        "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    _task_cache["data"] = data
+    _task_cache["at"] = time.time()
+    return data
+
+
+QUALITY_CATS = {
+    "suspect": "s.faith_status = 'suspect' and s.status = 'ok'",
+    "no_body": "s.status = 'no_body'",
+    "faith_empty": "s.status = 'ok' and ifnull(s.faith_status, '') = ''",
+    "rewrite": "ifnull(s.needs_rewrite, 0) = 1",
+}
+
+
+def quality_page(cat: str = "suspect", page: int = 1, size: int = 20,
+                 q: str = "") -> dict:
+    if cat not in QUALITY_CATS:
+        raise ValueError(f"cat 必须是 {sorted(QUALITY_CATS)} 之一")
+    page = max(1, page)
+    size = min(50, max(1, size))
+    with _ro_conn() as conn:
+        counts = {}
+        for key, cond in QUALITY_CATS.items():
+            counts[key] = int(conn.execute(
+                f"select count(*) from summaries s join items i using(uid) "
+                f"where {cond}").fetchone()[0])
+        where = [QUALITY_CATS[cat]]
+        args: list = []
+        q = (q or "").strip()
+        if q:
+            where.append("(i.title like ? or i.uid like ? or i.native_id like ?)")
+            args += [f"%{q}%"] * 3
+        clause = " and " + " and ".join(where)
+        total = int(conn.execute(
+            "select count(*) from summaries s join items i using(uid) "
+            "where " + QUALITY_CATS[cat] + clause, tuple(args)).fetchone()[0])
+        rows = conn.execute(
+            "select i.uid, i.native_id, i.title, i.media_kind, i.gone_at, "
+            "i.decision_layer, i.decision_status, "
+            "s.status, s.faith_status, s.faith_note, s.needs_rewrite, "
+            "substr(ifnull(s.summary,''),1,220) as summary_head, "
+            "length(ifnull(s.summary,'')) as summary_len "
+            "from summaries s join items i using(uid) "
+            "where " + QUALITY_CATS[cat] + clause +
+            " order by i.native_id desc limit ? offset ?",
+            tuple(args) + (size, (page - 1) * size),
+        ).fetchall()
+    return {
+        "cat": cat, "counts": counts, "total": total,
+        "page": page, "size": size,
+        "pages": (total + size - 1) // size,
+        "rows": [dict(r) for r in rows],
+    }
+
+
+def llm_stats() -> dict:
+    """llm_calls 聚合：24h / 7d 的调用量、token、失败率、平均时长。"""
+    with _ro_conn() as conn:
+        out = {}
+        for label, days in (("24h", 1), ("7d", 7)):
+            cutoff = (datetime.utcnow().replace(microsecond=0)
+                      - timedelta(days=days)).isoformat()
+            rows = conn.execute(
+                "select task, model, count(*) n, sum(ok) ok_n, "
+                "sum(prompt_tokens) p_tok, sum(eval_tokens) e_tok, "
+                "avg(duration_ms) avg_ms "
+                "from llm_calls where ifnull(at,'') >= ? "
+                "group by task, model order by n desc", (cutoff,)
+            ).fetchall()
+            tasks: dict[str, dict] = {}
+            models: dict[str, dict] = {}
+            total = {"n": 0, "ok": 0, "tokens": 0}
+            for r in rows:
+                n = int(r["n"] or 0)
+                ok_n = int(r["ok_n"] or 0)
+                tok = int(r["p_tok"] or 0) + int(r["e_tok"] or 0)
+                total["n"] += n
+                total["ok"] += ok_n
+                total["tokens"] += tok
+                t = tasks.setdefault(r["task"], {"n": 0, "ok": 0, "tokens": 0})
+                t["n"] += n
+                t["ok"] += ok_n
+                t["tokens"] += tok
+                m = models.setdefault(r["model"], {"n": 0, "tokens": 0})
+                m["n"] += n
+                m["tokens"] += tok
+                if abs(float(r["avg_ms"] or 0)) > 0:
+                    tasks[r["task"]]["avg_ms"] = round(float(r["avg_ms"]))
+            out[label] = {
+                "total": total, "by_task": tasks, "by_model": models,
+                "rows": [dict(r) for r in rows][:40],
+            }
+    return out
+
+
+def selfcheck_page() -> dict:
+    """解析 logs/selfcheck.log 最后一段结果（selfcheck 每次收工追加）。"""
+    path = LOG_DIR / "selfcheck.log"
+    summary_line = ""
+    checks: list[str] = []
+    mtime = ""
+    if path.exists():
+        mtime = datetime.fromtimestamp(
+            path.stat().st_mtime).isoformat(timespec="seconds")
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - 512 * 1024))
+                text = f.read().decode("utf-8", errors="ignore")
+        except OSError:
+            text = ""
+        lines = text.splitlines()
+        idxs = [i for i, ln in enumerate(lines) if "合计：" in ln and "通过" in ln]
+        if idxs:
+            last = idxs[-1]
+            summary_line = lines[last].strip()
+            start = idxs[-2] + 1 if len(idxs) > 1 else max(0, last - 400)
+            for ln in lines[start:last]:
+                s = ln.strip()
+                if s[:1] in ("✓", "✗", "⚠"):
+                    checks.append(s[:200])
+    fails = [c for c in checks if not c.startswith(("✓",))]
+    warns = [c for c in fails if c[:1] == "⚠"]
+    fails = [c for c in fails if c[:1] != "⚠"]
+    m = re.search(r"合计：(\d+)\s*通过\s*/\s*(\d+)\s*警告\s*/\s*(\d+)\s*失败",
+                  summary_line)
+    parsed = {
+        "pass": int(m.group(1)) if m else None,
+        "warn": int(m.group(2)) if m else None,
+        "fail": int(m.group(3)) if m else None,
+    }
+    return {
+        "summary": summary_line, "parsed": parsed, "mtime": mtime,
+        "checks": checks[-260:], "warn_items": warns[:20],
+        "fail_items": [c for c in fails if c[:1] == "✗"][:20],
+        "other_items": [c for c in fails if c[:1] not in ("✗", "⚠")][:20],
+    }
+
+
+def trend_page(days: int = 30) -> dict:
+    """近 N 天三条曲线：人工裁定 / events / 新入库条目（按天计数）。"""
+    days = min(90, max(7, days))
+    with _ro_conn() as conn:
+        def daily(sql: str, args: tuple = ()) -> dict[str, int]:
+            return {
+                r[0]: int(r[1]) for r in
+                conn.execute(sql, args).fetchall() if r[0]
+            }
+        dec = daily(
+            "select substr(decided_at,1,10) d, count(*) from human_decisions "
+            "where undone = 0 group by 1 order by 1 desc limit ?", (days,))
+        ev = daily(
+            "select substr(at,1,10) d, count(*) from events "
+            "group by 1 order by 1 desc limit ?", (days,))
+        new = daily(
+            "select substr(first_seen,1,10) d, count(*) from items "
+            "group by 1 order by 1 desc limit ?", (days,))
+    out = []
+    for i in range(days):
+        d = (datetime.utcnow() - timedelta(days=days - 1 - i)).strftime("%Y-%m-%d")
+        out.append({"day": d, "decisions": dec.get(d, 0),
+                    "events": ev.get(d, 0), "new_items": new.get(d, 0)})
+    return {"days": days, "rows": out}
+
+
+def gone_page(page: int = 1, size: int = 20, q: str = "") -> dict:
+    """失效收藏（官方 CLI 判失效、标 gone_at 退出卷面；库内保留零删除）。
+
+    恢复方式 = 在抖音里加回收藏，下一轮 sync 自动清 gone_at——
+    控制台不提供手改 gone_at 的入口，那是伪造恢复。
+    """
+    page = max(1, page)
+    size = min(50, max(1, size))
+    with _ro_conn() as conn:
+        dist = {
+            r[0]: int(r[1]) for r in conn.execute(
+                "select coalesce(keep_status,'') k, count(*) from items "
+                "where gone_at is not null and gone_at != '' group by 1")
+        }
+        where = "gone_at is not null and gone_at != ''"
+        args: list = []
+        q = (q or "").strip()
+        if q:
+            where += " and (title like ? or uid like ? or native_id like ?)"
+            args += [f"%{q}%"] * 3
+        total = int(conn.execute(
+            f"select count(*) from items i where {where}", tuple(args)
+        ).fetchone()[0])
+        rows = conn.execute(
+            "select uid, native_id, title, keep_status, gone_at, "
+            "decision_layer, decision_status from items i "
+            f"where {where} order by gone_at desc limit ? offset ?",
+            tuple(args) + (size, (page - 1) * size),
+        ).fetchall()
+    return {
+        "total": total, "dist": dist, "page": page, "size": size,
+        "pages": (total + size - 1) // size,
+        "rows": [dict(r) for r in rows],
+    }
+
+
+_VENV_PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
+QUALITY_ACTIONS = {
+    # action -> (脚本, dry-run 参数, apply 参数, 描述)
+    "rejudge": (
+        SCRIPTS / "rejudge_uids.py",
+        ["--uids", "{file}"],
+        ["--uids", "{file}", "--apply"],
+        "定向忠实度重判（规则判定，秒级，dry-run 不写库）",
+    ),
+    "resummarize": (
+        SCRIPTS / "summarize_batch.py",
+        ["--uids", "{file}", "--force", "--dry-run"],
+        ["--uids", "{file}", "--force"],
+        "定向重摘要（走本地 qwen，写 summaries）",
+    ),
+}
+MAX_QUALITY_BATCH = 20
+
+
+def quality_action(action: str, uids: list, confirm: bool) -> dict:
+    if action not in QUALITY_ACTIONS:
+        raise ValueError(f"action 必须是 {sorted(QUALITY_ACTIONS)} 之一")
+    uids = [str(u).strip() for u in (uids or []) if str(u).strip()]
+    if not uids:
+        raise ValueError("uids 不能为空")
+    if len(uids) > MAX_QUALITY_BATCH:
+        raise ValueError(f"一次最多 {MAX_QUALITY_BATCH} 条（小批量纪律），收到 {len(uids)}")
+    uids = sorted(set(uids))
+    script, dry_args, apply_args, desc = QUALITY_ACTIONS[action]
+    with _ro_conn() as conn:
+        marks = ",".join("?" for _ in uids)
+        found = {r[0] for r in conn.execute(
+            f"select uid from items where uid in ({marks})", tuple(uids))}
+    missing = [u for u in uids if u not in found]
+    if missing:
+        raise ValueError(f"这些 uid 不在库内：{missing[:3]}")
+
+    out_dir = ROOT / "output"
+    out_dir.mkdir(exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    uid_file = out_dir / f"quality-{action}-{stamp}.txt"
+    uid_file.write_text("\n".join(uids) + "\n", encoding="utf-8")
+
+    py = str(_VENV_PY) if _VENV_PY.exists() else sys.executable
+    fmt = lambda args: [py, str(script)] + [
+        a.replace("{file}", str(uid_file)) for a in args]  # noqa: E731
+    if not confirm:
+        try:
+            r = subprocess.run(
+                fmt(dry_args), capture_output=True,
+                timeout=180, cwd=str(ROOT),
+            )
+            # bytes 手动解码：脚本输出混有 GBK/UTF-8，text=True 会炸 reader 线程
+            out_txt = (r.stdout or b"").decode("utf-8", errors="ignore")
+            err_txt = (r.stderr or b"").decode("utf-8", errors="ignore")
+            tail = "\n".join(out_txt.splitlines()[-60:])
+            if err_txt:
+                tail += "\n[stderr]\n" + "\n".join(err_txt.splitlines()[-10:])
+            return {"mode": "dry-run", "ok": r.returncode == 0,
+                    "uids": uids, "desc": desc, "output": tail[:6000],
+                    "uid_file": str(uid_file)}
+        except subprocess.SubprocessError as exc:
+            return {"mode": "dry-run", "ok": False, "uids": uids,
+                    "desc": desc, "output": f"dry-run 失败：{exc}"}
+    # 真执行：后台起，不占住 HTTP 线程；进度看 logs/console-spawn.log
+    log_file = LOG_DIR / "console-spawn.log"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    out = open(log_file, "a", encoding="utf-8")
+    try:
+        p = proc_flags.popen(
+            fmt(apply_args), cwd=str(ROOT), stdout=out, stderr=out,
+            stdin=subprocess.DEVNULL, close_fds=True,
+        )
+    finally:
+        out.close()
+    log(f"quality/{action} apply → pid={p.pid} uids={len(uids)}")
+    return {"mode": "apply", "ok": True, "pid": p.pid, "uids": uids,
+            "desc": desc, "uid_file": str(uid_file),
+            "message": "已后台开始，几十秒后刷新质量页看结果；日志见 console-spawn.log"}
+
+
+def static_file(rel: str, base: Path) -> bytes | None:
+    """R33：统一入口里提供预览卷页 / 本地图片。防目录穿越，只认 base 之下。"""
+    from urllib.parse import unquote
+    rel = unquote(rel).lstrip("/")
+    if not rel or ".." in Path(rel).parts:
+        return None
+    root = base.resolve()
+    p = (root / rel).resolve()
+    if p != root and root not in p.parents:
+        return None
+    if not p.is_file():
+        return None
+    try:
+        return p.read_bytes()
+    except OSError:
+        return None
+
+
+def judge_page_html() -> str:
+    """R33：把裁定页挂进统一入口。原 18737 服务读的是同一文件、行为不变；
+    这里只做两处字符串替换：① 注入 token 给写操作；② 预览页链接指向统一入口。"""
+    html = REVIEW_PAGE.read_text(encoding="utf-8")
+    inject = (
+        "<script>window.__KB_TOKEN__=" + json.dumps(CONSOLE_TOKEN) + ";" +
+        "(function(){var o=window.fetch;window.fetch=function(u,v){v=v||{};"
+        "if(typeof u==='string'&&u.indexOf('/api/')===0&&"
+        "(v.method||'GET').toUpperCase()==='POST'){"
+        "v.headers=Object.assign({},v.headers||{},"
+        "{'X-Console-Token':window.__KB_TOKEN__});}"
+        "return o.call(this,u,v);};})();</script>"
+    )
+    html = html.replace("</head>", inject + "</head>", 1)
+    html = html.replace('href="index.html"', 'href="/preview/"')
+    return html
+
+
 def tail_log(name: str, lines: int = 200) -> str:
     safe = Path(name).name           # 只允许 logs 下的文件名，禁止 ../ 穿越
     path = LOG_DIR / safe
@@ -526,12 +1010,40 @@ class Handler(BaseHTTPRequestHandler):
                            "text/html; charset=utf-8")
                 return
             if path == "/cloud":
-                # 云端那张页面同域也能看，但数据源仍走云端 SDK
-                self._send(200, CLOUD_PANEL.read_text(encoding="utf-8").encode("utf-8"),
-                           "text/html; charset=utf-8")
+                # 云端那张页面同域也能看，但数据源仍走云端 SDK。
+                # 本机打开（/cloud）时写接口同样要走 token——占位符在这里一并替换。
+                self._send(200, CLOUD_PANEL.read_text(encoding="utf-8")
+                           .replace("__CONSOLE_TOKEN__", CONSOLE_TOKEN)
+                           .encode("utf-8"), "text/html; charset=utf-8")
                 return
             if path == "/favicon.ico":
                 self._send(204, b"")
+                return
+            # ---- R33 统一入口：卷预览 / 人工裁定 / 本地图片 ----
+            if path in ("/preview", "/preview/"):
+                data = static_file("index.html", PREVIEW_DIR)
+                if data is None:
+                    self._json({"error": "预览页尚未生成"}, 404)
+                else:
+                    self._send(200, data, "text/html; charset=utf-8")
+                return
+            if path.startswith("/preview/v/"):
+                data = static_file(path[len("/preview/"):], PREVIEW_DIR)
+                if data is None:
+                    self._json({"error": "卷页不存在"}, 404)
+                else:
+                    self._send(200, data, "text/html; charset=utf-8")
+                return
+            if path.startswith("/media/"):
+                data = static_file(path[len("/media/"):], MEDIA_DIR)
+                if data is None:
+                    self._send(404, b"", "image/gif")
+                else:
+                    self._send(200, data, "image/jpeg")
+                return
+            if path in ("/review", "/review/"):
+                self._send(200, judge_page_html().encode("utf-8"),
+                           "text/html; charset=utf-8")
                 return
             if path == "/api/progress":
                 self._json(progress_snapshot())
@@ -567,6 +1079,53 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/ima/reconcile":
                 refresh = (q.get("refresh") or ["0"])[0] in ("1", "true")
                 self._json(ima_reconcile_page(refresh=refresh))
+                return
+            # ---- 2026-12-10 扩展：运维与质量（只读） ----
+            if path == "/api/heartbeat":
+                self._json(heartbeat_page())
+                return
+            if path == "/api/tasks":
+                self._json(tasks_page())
+                return
+            if path == "/api/quality":
+                self._json(quality_page(
+                    cat=(q.get("cat") or ["suspect"])[0],
+                    page=_int("page", 1), size=_int("size", 20),
+                    q=(q.get("q") or [""])[0],
+                ))
+                return
+            if path == "/api/llm":
+                self._json(llm_stats())
+                return
+            if path == "/api/selfcheck":
+                self._json(selfcheck_page())
+                return
+            if path == "/api/trend":
+                self._json(trend_page(days=_int("days", 30)))
+                return
+            if path == "/api/gone":
+                self._json(gone_page(
+                    page=_int("page", 1), size=_int("size", 20),
+                    q=(q.get("q") or [""])[0],
+                ))
+                return
+            # ---- R33：A18 裁定接口（复用 review_console，避免两套逻辑漂移）----
+            if path in ("/api/judge/stats", "/api/judge/items",
+                        "/api/judge/actions", "/api/judge/domains"):
+                import review_console as rc
+                from core.store import connect as db_connect
+                if path.endswith("/domains"):
+                    self._json(rc.api_domains())
+                    return
+                with db_connect(DB) as conn:
+                    if path.endswith("/stats"):
+                        self._json(rc.api_stats(conn))
+                    elif path.endswith("/items"):
+                        self._json(rc.api_items(conn, {
+                            k: v[0] for k, v in q.items()
+                        }))
+                    else:
+                        self._json(rc.api_actions(conn, _int("limit", 60)))
                 return
             if path == "/api/logs":
                 files = sorted(
@@ -622,6 +1181,31 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/deadletter/resolve":
                 self._json(deadletter_resolve(str(body.get("uid", "")),
                                               str(body.get("resolution", ""))))
+                return
+            # ---- 2026-12-10 扩展：质量动作（token + 两段确认，白名单子进程） ----
+            if path == "/api/quality/action":
+                if not _token_ok(self):
+                    return
+                uids = body.get("uids")
+                if not isinstance(uids, list):
+                    raise ValueError("uids 必须是数组")
+                self._json(quality_action(
+                    str(body.get("action", "")),
+                    uids,
+                    bool(body.get("confirm")),
+                ))
+                return
+            # ---- R33：裁定写入统一走 token 鉴权，且只落台账不碰生产字段 ----
+            if path in ("/api/judge/decision", "/api/judge/undo"):
+                if not _token_ok(self):
+                    return
+                import review_console as rc
+                from core.store import connect as db_connect
+                with db_connect(DB) as conn:
+                    result = (rc.post_decision(conn, body)
+                              if path.endswith("/decision")
+                              else rc.post_undo(conn, body))
+                self._json(result, 201 if path.endswith("/decision") else 200)
                 return
             self._json({"error": "not found"}, 404)
         except Exception as exc:      # noqa: BLE001

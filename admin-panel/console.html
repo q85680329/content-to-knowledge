@@ -217,6 +217,19 @@
     border-radius: var(--r-md); padding: var(--sp-4);
   }
   .card + .card { margin-top: var(--sp-3); }
+  /* R33：统一入口里嵌入的三个原页面 */
+  .frame {
+    width: 100%; height: min(78vh, 900px); display: block;
+    background: var(--bg); border: 1px solid var(--border);
+    border-radius: var(--r-md);
+  }
+  .rc-row {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r-md); padding: var(--sp-3); margin-bottom: var(--sp-2);
+    font-size: 12.5px;
+  }
+  .rc-row b { color: var(--fg); }
+  .rc-row .diff { color: var(--warn); }
   .card-h { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-3); }
   .card-h h2 { font-size: 13px; font-weight: 700; letter-spacing: 0.6px; color: var(--fg-dim); }
   .card-h .right { margin-left: auto; font-size: 12px; color: var(--muted); }
@@ -403,10 +416,58 @@
     .kpi .v { font-size: 22px; }
     .brand span { display: none; }
     .tabs { margin-left: calc(-1 * var(--sp-2)); }
+    /* R35 手机：搜索框原来的 inline min-width:260px 会把整页撑出屏幕；
+       页签改横向滚动而不是换行挤压；触控目标抬到 40px 以上；
+       长 uid / 判定理由强制换行，不再横向裁切。 */
+    #sq { min-width: 0 !important; }
+    .tabs { overflow-x: auto; flex-wrap: nowrap; -webkit-overflow-scrolling: touch;
+            scrollbar-width: none; }
+    .tabs::-webkit-scrollbar { display: none; }
+    .tab { flex: 0 0 auto; min-height: 44px; }
+    .seg { flex-wrap: wrap; }
+    .seg button { min-height: 40px; }
+    .card, .kv dd, .rv-why, .flow div, .hint { overflow-wrap: anywhere; }
   }
   @media (prefers-reduced-motion: reduce) {
     * { animation: none !important; transition: none !important; }
   }
+  /* ── 质量队列 / 体检 / 运维（2026-12-10 扩展）── */
+  .dialog p { white-space: pre-wrap; }          /* dry-run 预览保留换行 */
+  .hb-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .hb-light { width: 12px; height: 12px; border-radius: 50%; background: var(--muted); }
+  .hb-light.ok { background: var(--ok); }
+  .hb-light.warn { background: var(--warn); }
+  .hb-light.stale { background: var(--danger); }
+  .hb-sqs { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 10px; }
+  .hb-sq { width: 18px; height: 18px; border-radius: 4px; background: var(--surface-3);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 9px; color: var(--muted); cursor: default; }
+  .hb-sq.ok { background: rgba(34,197,94,0.35); color: var(--fg); }
+  .hb-sq.busy { background: rgba(59,130,246,0.35); color: var(--fg); }
+  .kv-ops { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px;
+    font-size: 13px; }
+  .kv-ops dt { color: var(--muted); white-space: nowrap; }
+  .kv-ops dd { margin: 0; font-variant-numeric: tabular-nums; word-break: break-all; }
+  .qcard { padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px;
+    margin-bottom: 8px; background: var(--surface-2); }
+  .qcard.sel { border-color: rgba(59,130,246,0.5); }
+  .qcard .qt { font-size: 14px; font-weight: 600; line-height: 1.5; }
+  .qcard .qmeta { font-size: 11.5px; color: var(--muted); margin-top: 4px;
+    display: flex; gap: 8px; flex-wrap: wrap; }
+  .qcard .qnote { font-size: 12px; color: var(--warn); background: var(--warn-bg, rgba(245,158,11,0.14));
+    border-radius: 8px; padding: 6px 9px; margin-top: 6px; line-height: 1.5;
+    white-space: pre-wrap; word-break: break-word; }
+  .qcard .qsum { font-size: 12.5px; color: var(--fg-dim); margin-top: 6px; line-height: 1.55; }
+  .minitable { width: 100%; font-size: 12px; border-collapse: collapse; }
+  .minitable th { text-align: left; color: var(--muted); font-weight: 500;
+    padding: 4px 8px; border-bottom: 1px solid var(--border); }
+  .minitable td { padding: 4px 8px; border-bottom: 1px solid var(--border);
+    font-variant-numeric: tabular-nums; }
+  .trend-svg { width: 100%; height: auto; }
+  .trend-legend { display: flex; gap: 14px; font-size: 11.5px; color: var(--muted);
+    margin-top: 8px; flex-wrap: wrap; }
+  .trend-legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px;
+    vertical-align: middle; margin-right: 4px; }
 </style>
 </head>
 <body>
@@ -451,10 +512,16 @@
   <nav class="tabs" role="tablist" aria-label="控制台页签">
     <button class="tab" role="tab" data-tab="overview" aria-selected="true" aria-controls="view-overview">概览</button>
     <button class="tab" role="tab" data-tab="search" aria-selected="false" aria-controls="view-search">搜索</button>
+    <button class="tab" role="tab" data-tab="quality" aria-selected="false" aria-controls="view-quality">质量<span class="count" id="tabQualityCount"></span></button>
+    <button class="tab" role="tab" data-tab="health" aria-selected="false" aria-controls="view-health">体检</button>
     <button class="tab" role="tab" data-tab="review" aria-selected="false" aria-controls="view-review">待复核<span class="count" id="tabReviewCount"></span></button>
     <button class="tab" role="tab" data-tab="log" aria-selected="false" aria-controls="view-log">日志</button>
     <button class="tab" role="tab" data-tab="alert" aria-selected="false" aria-controls="view-alert">告警<span class="count" id="tabAlertCount"></span></button>
     <button class="tab" role="tab" data-tab="dead" aria-selected="false" aria-controls="view-dead">死信<span class="count" id="tabDeadCount"></span></button>
+    <button class="tab" role="tab" data-tab="ops" aria-selected="false" aria-controls="view-ops">运维</button>
+    <button class="tab" role="tab" data-tab="preview" aria-selected="false" aria-controls="view-preview">卷预览</button>
+    <button class="tab" role="tab" data-tab="judge" aria-selected="false" aria-controls="view-judge">人工裁定</button>
+    <button class="tab" role="tab" data-tab="reconcile" aria-selected="false" aria-controls="view-reconcile">ima 对账</button>
   </nav>
 
   <!-- 概览 -->
@@ -536,6 +603,78 @@
       裁决后记录标记 resolved，不再出现。
     </div>
     <div id="deadList"><div class="empty">加载中…</div></div>
+  </section>
+
+  <!-- 质量队列（2026-12-10 扩展）：faith suspect / no_body / 未抽检 / 待重写 -->
+  <section id="view-quality" role="tabpanel" hidden>
+    <div class="toolbar">
+      <div class="seg" id="qSeg" role="group" aria-label="按质量类别筛选">
+        <button data-cat="suspect" aria-pressed="true">摘要疑点<span class="c" id="qcSuspect">0</span></button>
+        <button data-cat="no_body" aria-pressed="false">无正文<span class="c" id="qcNobody">0</span></button>
+        <button data-cat="faith_empty" aria-pressed="false">未抽检<span class="c" id="qcEmpty">0</span></button>
+        <button data-cat="rewrite" aria-pressed="false">待重写<span class="c" id="qcRewrite">0</span></button>
+      </div>
+      <input id="qSearch" class="input" type="search" placeholder="搜标题 / uid" style="flex:1;min-width:150px">
+      <div class="spacer"></div>
+      <button class="btn small" id="qRejudge" disabled>重判所选</button>
+      <button class="btn small" id="qResum" disabled>重摘要所选</button>
+    </div>
+    <div id="qInfo" class="hint" style="padding:0 18px 8px">
+      勾选条目后先「预览」（dry-run，不写库），确认输出再「执行」。一次最多 20 条。
+    </div>
+    <div id="qList"><div class="empty">加载中…</div></div>
+    <div class="pager" id="qPager"></div>
+  </section>
+
+  <!-- 体检（2026-12-10 扩展）：selfcheck 结果 / 模型用量 / 趋势 -->
+  <section id="view-health" role="tabpanel" hidden>
+    <div class="sec-title">体检 · selfcheck（收工时自动跑，双解释器各一遍）</div>
+    <div class="card" id="scBox"><div class="empty">加载中…</div></div>
+    <div class="sec-title">模型用量 · llm_calls</div>
+    <div class="card" id="llmBox"><div class="empty">—</div></div>
+    <div class="sec-title">近 30 天趋势</div>
+    <div class="card" id="trendBox"><div class="empty">—</div></div>
+  </section>
+
+  <!-- 运维（2026-12-10 扩展）：心跳 / 计划任务 / 备份 / 失效收藏 -->
+  <section id="view-ops" role="tabpanel" hidden>
+    <div class="sec-title">流水线心跳 · 计划任务每 5 分钟拉起一轮</div>
+    <div class="card" id="hbBox"><div class="empty">加载中…</div></div>
+    <div class="sec-title">计划任务</div>
+    <div class="card" id="tasksBox"><div class="empty">—</div></div>
+    <div class="sec-title">备份</div>
+    <div class="card" id="backupBox"><div class="empty">—</div></div>
+    <div class="sec-title">失效收藏 · gone（加回收藏自动恢复，控制台不改此标记）</div>
+    <div class="card" id="goneBox"><div class="empty">—</div></div>
+  </section>
+
+  <!-- R33 统一入口：三个页签用 iframe 嵌原页面，保留各自完整功能 -->
+  <section id="view-preview" role="tabpanel" hidden>
+    <div class="sec-title">投递前确认视图 · 63 卷（点卷名看正文，排版对齐 ima 实测）</div>
+    <div class="hint" style="margin-bottom:10px">
+      本页由 <code>build_preview.py</code> 生成；重建卷后需重新生成才会更新。原独立地址 <code>/preview/</code> 仍可用。
+    </div>
+    <iframe class="frame" data-src="/preview/" title="卷预览"></iframe>
+  </section>
+
+  <section id="view-judge" role="tabpanel" hidden>
+    <div class="sec-title">A18 人工裁定 · 先裁定后应用（只写台账，不立即改库/卷/ima）</div>
+    <div class="hint" style="margin-bottom:10px">
+      点「找回 / 排除 / 改分类」只写 <code>human_decisions</code>；真正生效要另跑 <code>apply_decisions.py --apply --confirm-apply</code>。原独立地址 <code>/review</code> 仍可用。
+    </div>
+    <iframe class="frame" data-src="/review" title="人工裁定"></iframe>
+  </section>
+
+  <section id="view-reconcile" role="tabpanel" hidden>
+    <div class="sec-title">ima ↔ 本地对账（只读展示，不自动投递）</div>
+    <div class="toolbar">
+      <button class="btn" id="rcReload">刷新结果</button>
+      <button class="btn small ghost" id="rcRefresh">后台重新对账</button>
+      <div class="spacer"></div>
+      <span class="hint">远端 178 个夹、限流 0.4s，一次约 1~2 分钟；用户资料区仅统计数量不列标题</span>
+    </div>
+    <div id="rcInfo" class="hint" style="padding:0 18px 8px"></div>
+    <div id="rcBox"><div class="empty">加载中…</div></div>
   </section>
 
   <div class="foot-note" id="footNote">本机控制台 · 127.0.0.1 · 不上云 · 数据 6 秒轮询</div>
@@ -652,6 +791,9 @@ const S = {
   },
   logs: [], logName: 'pipeline.log', logFollow: true, logTimer: null,
   alerts: [],
+  quality: { cat: 'suspect', page: 1, pages: 1, total: 0, q: '',
+             rows: [], counts: {}, selected: new Set() },
+  gone: { page: 1, pages: 1, total: 0, q: '' },
 };
 
 /* 环节名 ↔ 子脚本名：用来判断「当前这一步在跑」 */
@@ -1171,25 +1313,335 @@ $('#deadList').addEventListener('click', async ev => {
   }
 });
 
+/* ── 质量队列 / 体检 / 运维（2026-12-10 扩展）────────────────────────── */
+const QUALITY_LABEL = { suspect: '摘要疑点', no_body: '无正文',
+                        faith_empty: '未抽检', rewrite: '待重写' };
+
+async function loadQuality(reset) {
+  const Q = S.quality;
+  if (reset) Q.page = 1;
+  const box = $('#qList');
+  try {
+    const p = new URLSearchParams({ cat: Q.cat, page: Q.page, size: 20 });
+    if (Q.q) p.set('q', Q.q);
+    const j = await getJSON('/api/quality?' + p, 15000);
+    Q.rows = j.rows || []; Q.total = j.total || 0; Q.pages = j.pages || 1;
+    Q.counts = j.counts || {};
+    // 页签角标：疑点 + 待重写是需要人看的
+    const attention = (Q.counts.suspect || 0) + (Q.counts.rewrite || 0);
+    const tabEl = $('#tabQualityCount');
+    tabEl.textContent = num(attention);
+    tabEl.className = 'count' + (attention === 0 ? ' zero' : '');
+    $('#qcSuspect').textContent = num(Q.counts.suspect || 0);
+    $('#qcNobody').textContent = num(Q.counts.no_body || 0);
+    $('#qcEmpty').textContent = num(Q.counts.faith_empty || 0);
+    $('#qcRewrite').textContent = num(Q.counts.rewrite || 0);
+    if (!Q.rows.length) {
+      box.innerHTML = '<div class="empty">这一类当前是空的 👍</div>';
+      $('#qPager').innerHTML = '';
+      return;
+    }
+    box.innerHTML = Q.rows.map((r, i) => {
+      const sel = Q.selected.has(r.uid);
+      const layer = (r.decision_layer || '') + '/' + (r.decision_status || '');
+      const gone = (r.gone_at && String(r.gone_at).trim()) ? ' · 已失效' : '';
+      return `<div class="qcard${sel ? ' sel' : ''}" data-uid="${esc(r.uid)}">
+        <div style="display:flex;gap:9px;align-items:flex-start">
+          <input class="box" type="checkbox" ${sel ? 'checked' : ''} data-pick="1" aria-label="选择这条">
+          <div style="flex:1;min-width:0">
+            <div class="qt">${esc(r.title || '（无标题）')}</div>
+            <div class="qmeta">
+              <span>${esc(r.native_id)}</span><span>${esc(layer)}${gone}</span>
+              <span>${esc(r.media_kind || '')}</span>
+              <span>摘要 ${num(r.summary_len || 0)} 字 · ${esc(r.status || '')}/faith=${esc(r.faith_status || '(空)')}</span>
+            </div>
+            ${r.faith_note ? `<div class="qnote">⚑ ${esc(String(r.faith_note).slice(0, 220))}</div>` : ''}
+            ${r.summary_head ? `<div class="qsum">${esc(r.summary_head)}${(r.summary_len || 0) > 220 ? '…' : ''}</div>` : ''}
+          </div>
+        </div>
+      </div>`;
+    }).join('');
+    const pg = $('#qPager');
+    pg.innerHTML = '';
+    if (Q.pages > 1) {
+      pg.innerHTML =
+        `<button class="btn small ghost" data-page="prev" ${Q.page <= 1 ? 'disabled' : ''}>上一页</button>` +
+        `<span class="hint">第 ${Q.page} / ${Q.pages} 页 · 共 ${num(Q.total)} 条</span>` +
+        `<button class="btn small ghost" data-page="next" ${Q.page >= Q.pages ? 'disabled' : ''}>下一页</button>`;
+    }
+  } catch (e) {
+    box.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
+  }
+}
+
+function qUpdateBulk() {
+  const n = S.quality.sel.size;
+  $('#qRejudge').disabled = n === 0;
+  $('#qResum').disabled = n === 0;
+  $('#qRejudge').textContent = n ? `重判所选（${n}）` : '重判所选';
+  $('#qResum').textContent = n ? `重摘要所选（${n}）` : '重摘要所选';
+}
+
+async function qualityAction(action) {
+  const uids = [...S.quality.sel];
+  if (!uids.length) { toast('先勾选条目', 'warn'); return; }
+  const label = action === 'rejudge' ? '忠实度重判' : '重摘要';
+  toast(`${label} · 先跑 dry-run 预览…`);
+  let dry;
+  try {
+    dry = await postJSON('/api/quality/action',
+      { action, uids, confirm: false }, 90000);
+  } catch (e) { toast('预览失败：' + e.message, 'danger'); return; }
+  if (!dry.ok) {
+    toast('预览失败：' + String(dry.output || '').slice(-200), 'danger');
+    return;
+  }
+  const preview = String(dry.output || '').trim() || '（无输出）';
+  const tail = preview.length > 1200 ? '…' + preview.slice(-1200) : preview;
+  const ok = await askDialog(
+    `${label} · dry-run 预览（${uids.length} 条，尚未写库）`,
+    tail + '\n\n——确认执行？', '执行', action === 'resummarize');
+  if (!ok) return;
+  try {
+    const apply = await postJSON('/api/quality/action',
+      { action, uids, confirm: true }, 30000);
+    if (apply.mode === 'apply' && apply.ok) {
+      toast(`已后台执行（pid=${apply.pid}）；稍后刷新本页看结果`);
+    } else {
+      toast('执行返回：' + String(apply.message || apply.output || '').slice(0, 160),
+        apply.ok ? '' : 'danger');
+    }
+  } catch (e) { toast('执行失败：' + e.message, 'danger'); }
+}
+
+/* ── 体检 ── */
+function trendSVG(rows) {
+  const W = 560, H = 150, PAD = 6;
+  const series = [
+    ['new_items', '#3B82F6'], ['decisions', '#22C55E'], ['events', '#94A3B8'],
+  ];
+  const max = Math.max(1, ...rows.flatMap(r => series.map(([k]) => r[k] || 0)));
+  const n = Math.max(1, rows.length - 1);
+  const px = i => PAD + (W - PAD * 2) * i / n;
+  const py = v => H - PAD - (H - PAD * 2) * v / max;
+  const paths = series.map(([k, color]) => {
+    const d = rows.map((r, i) =>
+      `${i ? 'L' : 'M'}${px(i).toFixed(1)},${py(r[k] || 0).toFixed(1)}`).join('');
+    return `<path d="${d}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round"/>`;
+  }).join('');
+  const labels = rows.map((r, i) =>
+    (i % 5 === 0 || i === rows.length - 1)
+      ? `<text x="${px(i).toFixed(1)}" y="${H - 1}" font-size="9" fill="var(--muted)" text-anchor="middle">${r.day.slice(5)}</text>`
+      : '').join('');
+  return `<svg class="trend-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="近30天趋势">
+    ${paths}${labels}</svg>
+    <div class="trend-legend">
+      <span><i style="background:#3B82F6"></i>新入库条目</span>
+      <span><i style="background:#22C55E"></i>人工裁定</span>
+      <span><i style="background:#94A3B8"></i>events 记录</span>
+      <span>峰值 ${num(max)} 条/天</span>
+    </div>`;
+}
+
+async function loadHealth() {
+  // selfcheck
+  const sc = $('#scBox');
+  try {
+    const j = await getJSON('/api/selfcheck', 15000);
+    const p = j.parsed || {};
+    const tone = (p.fail || 0) > 0 ? 'danger' : (p.warn || 0) > 0 ? 'warn' : 'ok';
+    let html = `<div class="hb-line">
+      <span class="hb-light ${tone}"></span>
+      <b>${esc(j.summary || '没有解析到结果')}</b>
+      <span class="run-age">日志更新 ${esc((j.mtime || '').slice(5, 16))}</span></div>`;
+    if ((j.fail_items || []).length)
+      html += `<details class="tech" open><summary>失败 ${j.fail_items.length} 项</summary><pre>${esc(j.fail_items.join('\n'))}</pre></details>`;
+    if ((j.warn_items || []).length)
+      html += `<details class="tech"><summary>警告 ${j.warn_items.length} 项</summary><pre>${esc(j.warn_items.join('\n'))}</pre></details>`;
+    html += `<details class="tech"><summary>全部 ${num((j.checks || []).length)} 项明细</summary><pre>${esc((j.checks || []).join('\n'))}</pre></details>`;
+    sc.innerHTML = html;
+  } catch (e) {
+    sc.innerHTML = `<div class="empty">体检读取失败：${esc(e.message)}</div>`;
+  }
+  // llm
+  try {
+    const j = await getJSON('/api/llm', 15000);
+    const mk = (win) => {
+      const w = j[win] || {}; const t = w.total || {};
+      const fail = Math.max(0, (t.n || 0) - (t.ok || 0));
+      const rows = Object.entries(w.by_task || {})
+        .sort((a, b) => b[1].n - a[1].n).slice(0, 8);
+      return `<div class="hb-line" style="margin-bottom:8px">
+        <b>${win}</b>：调用 ${num(t.n || 0)} 次 · 失败 ${num(fail)} · token ${num(t.tokens || 0)}</div>
+        <table class="minitable"><tr><th>任务</th><th>次数</th><th>token</th></tr>
+        ${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${num(v.n)}</td><td>${num(v.tokens)}</td></tr>`).join('')}
+        </table>`;
+    };
+    $('#llmBox').innerHTML = mk('24h') + '<div style="height:10px"></div>' + mk('7d');
+  } catch (e) {
+    $('#llmBox').innerHTML = `<div class="empty">用量读取失败：${esc(e.message)}</div>`;
+  }
+  // trend
+  try {
+    const j = await getJSON('/api/trend?days=30', 15000);
+    $('#trendBox').innerHTML = trendSVG(j.rows || []);
+  } catch (e) {
+    $('#trendBox').innerHTML = `<div class="empty">趋势读取失败：${esc(e.message)}</div>`;
+  }
+}
+
+/* ── 运维 ── */
+async function loadOps() {
+  // 心跳
+  const hb = $('#hbBox');
+  try {
+    const j = await getJSON('/api/heartbeat', 15000);
+    const age = j.last_age_s;
+    const ageTxt = age >= 0 ? ago(age) : '（日志里还没有轮次行）';
+    const lv = j.level === 'ok' ? 'ok' : j.level === 'warn' ? 'warn' : 'stale';
+    const stages = (j.rounds.length ? j.rounds[j.rounds.length - 1].stages : {}) || {};
+    const stageTxt = Object.entries(stages).map(([k, v]) => `${k} ${v}`).join(' · ') || '—';
+    const sqs = (j.rounds || []).map(r => {
+      const pending = Object.values(r.stages || {}).reduce((a, b) => a + b, 0);
+      const cls = pending > 0 ? 'busy' : 'ok';
+      const title = `${r.at.slice(5, 16)} 第${r.round}轮 待办合计 ${pending}`;
+      return `<span class="hb-sq ${cls}" title="${esc(title)}">${r.round}</span>`;
+    }).join('');
+    hb.innerHTML = `
+      <div class="hb-line">
+        <span class="hb-light ${lv}"></span>
+        <b>最近一轮：${ageTxt}</b>
+        <span class="run-age">${j.rounds.length ? esc(j.rounds[j.rounds.length - 1].at.slice(5, 16)) + ' · 第 ' + j.rounds[j.rounds.length - 1].round + ' 轮' : ''}</span>
+        <span class="pill ${j.daemon_alive ? 'ok' : 'warn'}" style="margin-left:auto">守护 ${j.daemon_alive === null ? '未知' : j.daemon_alive ? '在跑' : '已退出（批处理式属正常）'}</span>
+      </div>
+      <div class="kv-ops" style="margin-top:10px">
+        <dt>上轮待办</dt><dd>${esc(stageTxt)}</dd>
+        <dt>卷重建</dt><dd>${j.signature_skip ? '签名一致，跳过（正常省时）' : '本轮有重建'}</dd>
+      </div>
+      <div class="hb-sqs">${sqs || '<span class="hint">暂无轮次记录</span>'}</div>
+      <div class="hint" style="margin-top:8px">超过 15 分钟没有新轮次变黄、超过 1 小时变红（Healthchecks 静默即告警的思路）。</div>`;
+  } catch (e) {
+    hb.innerHTML = `<div class="empty">心跳读取失败：${esc(e.message)}</div>`;
+  }
+  // 计划任务 + 备份
+  try {
+    const j = await getJSON('/api/tasks', 15000);
+    const rows = (j.tasks || []).map(t => `
+      <details class="tech"><summary>${esc(t.name)} · ${t.result_ok === false
+        ? '<span style="color:var(--danger)">上次结果 ' + esc(t.result_code) + '</span>'
+        : '正常'} · 上次 ${esc(t.last_run || '—')}</summary>
+        <pre>${esc(JSON.stringify(t.raw || {}, null, 2))}</pre></details>`).join('');
+    $('#tasksBox').innerHTML =
+      (j.watchdog_startup ? `<div class="hint" style="margin-bottom:8px">启动项看门狗：✓ ${esc(j.watchdog_startup)}</div>`
+        : '<div class="hint" style="margin-bottom:8px">启动项看门狗：未找到 DouyinWatchdog.cmd</div>')
+      + (rows || '<div class="empty">没有查到计划任务</div>');
+    const snaps = (j.backups || []);
+    $('#backupBox').innerHTML = `
+      <div class="kv-ops">
+        <dt>最近备份日</dt><dd>${esc(j.last_backup_date || '—')}</dd>
+        <dt>快照文件</dt><dd>${num(snaps.length)} 个（显示最近 5 个）</dd>
+      </div>
+      ${snaps.map(s => `<div class="run-line" style="margin-top:6px">
+        <span class="dot ok"></span><span class="run-name" style="color:var(--fg-dim)">${esc(s.name)}</span>
+        <span class="run-age">${bytes(s.size)} · ${esc((s.mtime || '').slice(5, 16))}</span></div>`).join('')}`;
+  } catch (e) {
+    $('#tasksBox').innerHTML = `<div class="empty">计划任务读取失败：${esc(e.message)}</div>`;
+    $('#backupBox').innerHTML = '';
+  }
+  // gone
+  const G = S.gone;
+  try {
+    const p = new URLSearchParams({ page: G.page, size: 20 });
+    if (G.q) p.set('q', G.q);
+    const j = await getJSON('/api/gone?' + p, 15000);
+    G.total = j.total || 0; G.pages = j.pages || 1;
+    const dist = j.dist || {};
+    $('#goneBox').innerHTML = `
+      <div class="toolbar" style="padding:0 0 10px">
+        <input id="goneSearch" class="input" type="search" placeholder="搜标题 / uid"
+          value="${esc(G.q)}" style="flex:1;min-width:150px">
+        <span class="hint">共 ${num(j.total)} 条 · drop ${num(dist.drop || 0)} / keep ${num(dist.keep || 0)}</span>
+      </div>
+      ${(j.rows || []).map(r => `<div class="run-line" style="margin-bottom:6px">
+        <span class="dot ${r.keep_status === 'keep' ? 'ok' : ''}"></span>
+        <span class="run-name" style="color:var(--fg-dim);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.title || r.native_id)}</span>
+        <span class="run-age">${esc((r.gone_at || '').slice(0, 10))} · ${esc(r.keep_status || '')}</span>
+      </div>`).join('') || '<div class="empty">没有记录</div>'}
+      <div class="pager" id="gonePager">
+        ${G.pages > 1 ? `<button class="btn small ghost" data-page="prev" ${G.page <= 1 ? 'disabled' : ''}>上一页</button>
+        <span class="hint">第 ${G.page} / ${G.pages} 页</span>
+        <button class="btn small ghost" data-page="next" ${G.page >= G.pages ? 'disabled' : ''}>下一页</button>` : ''}
+      </div>`;
+  } catch (e) {
+    $('#goneBox').innerHTML = `<div class="empty">失效收藏读取失败：${esc(e.message)}</div>`;
+  }
+}
+
 /* ── 页签与事件 ───────────────────────────────────────────────────────── */
+const ALL_TABS = ['overview', 'quality', 'health', 'review', 'log', 'alert',
+                  'dead', 'ops', 'preview', 'judge', 'reconcile'];
+
 function switchTab(tab, silent) {
   S.tab = tab;
   if (!silent) history.replaceState(null, '', '#' + tab);
   $$('.tab').forEach(t => t.setAttribute('aria-selected', String(t.dataset.tab === tab)));
-  ['overview', 'review', 'log', 'alert', 'dead'].forEach(k => {
+  ALL_TABS.forEach(k => {
     $('#view-' + k).hidden = k !== tab;
   });
   if (tab === 'review') loadReview(true);
   if (tab === 'log') { loadLogs(); loadLogText(true); }
   if (tab === 'alert') loadAlerts();
   if (tab === 'dead') loadDeadletter();
+  if (tab === 'quality') loadQuality(true);
+  if (tab === 'health') loadHealth();
+  if (tab === 'ops') loadOps();
+  // R33：iframe 懒加载——切到才加载，避免 18888 首屏同时拉两个大页面
+  if (tab === 'preview' || tab === 'judge') {
+    const f = $('#view-' + tab + ' iframe');
+    if (f && !f.src) f.src = f.dataset.src;
+  }
+  if (tab === 'reconcile') loadReconcile();
 }
 
 $$('.tab').forEach(t => t.addEventListener('click', () => switchTab(t.dataset.tab)));
 window.addEventListener('hashchange', () => {
   const t = (location.hash || '').replace('#', '');
-  if (['overview', 'review', 'log', 'alert', 'dead'].includes(t) && t !== S.tab) switchTab(t);
+  if (ALL_TABS.includes(t) && t !== S.tab) switchTab(t, true);
 });
+
+/* R33：ima 对账面板（只读；refresh 只触发后台跑，不现场等 1~2 分钟） */
+async function loadReconcile(refresh) {
+  const box = $('#rcBox'), info = $('#rcInfo');
+  try {
+    const j = await getJSON('/api/ima/reconcile' + (refresh ? '?refresh=1' : ''), 15000);
+    if (j.status === 'running') {
+      info.textContent = j.message || '对账已在后台开始';
+      box.innerHTML = '<div class="empty">后台对账中，点「刷新结果」稍后再看</div>';
+      return;
+    }
+    if (j.status === 'no_report') {
+      info.textContent = j.message || '';
+      box.innerHTML = '<div class="empty">还没有对账报告</div>';
+      return;
+    }
+    const rows = (j.differences || j.diff || j.rows || []);
+    info.textContent = [
+      '生成：' + (j.generated_at || j.at || '—'),
+      '远端文件夹：' + (j.remote_folders ?? '—'),
+      '差异：' + rows.length + ' 项',
+    ].join('　·　');
+    box.innerHTML = rows.length
+      ? rows.slice(0, 80).map(d => '<div class="rc-row"><b>' + esc(d.folder || d.path || d.name || '—')
+          + '</b> <span class="diff">' + esc(d.kind || d.status || '') + '</span>'
+          + (d.detail ? '<div>' + esc(d.detail) + '</div>' : '') + '</div>').join('')
+      : '<div class="empty">没有差异（或对账报告结构不同，看 info 行）</div>';
+  } catch (e) {
+    info.textContent = '';
+    box.innerHTML = '<div class="empty">加载失败：' + esc(e.message) + '</div>';
+  }
+}
+$('#rcReload').addEventListener('click', () => loadReconcile(false));
+$('#rcRefresh').addEventListener('click', () => loadReconcile(true));
 
 $('#actions').addEventListener('click', ev => {
   const btn = ev.target.closest('.btn');
@@ -1328,6 +1780,65 @@ $('#logList').addEventListener('click', ev => {
 $('#logFollow').addEventListener('change', ev => { S.logFollow = ev.target.checked; });
 $('#logReload').addEventListener('click', () => loadLogText(true));
 
+/* ── 质量队列 / 运维 事件（2026-12-10 扩展）── */
+$('#qSeg').addEventListener('click', ev => {
+  const b = ev.target.closest('button');
+  if (!b || S.quality.cat === b.dataset.cat) return;
+  S.quality.cat = b.dataset.cat;
+  $$('#qSeg button').forEach(x =>
+    x.setAttribute('aria-pressed', String(x === b)));
+  S.quality.selected.clear();
+  qUpdateBulk();
+  loadQuality(true);
+});
+let qSearchTimer = null;
+$('#qSearch').addEventListener('input', ev => {
+  clearTimeout(qSearchTimer);
+  qSearchTimer = setTimeout(() => {
+    S.quality.q = ev.target.value.trim();
+    S.quality.selected.clear();
+    qUpdateBulk();
+    loadQuality(true);
+  }, 350);
+});
+$('#qList').addEventListener('click', ev => {
+  const card = ev.target.closest('.qcard');
+  if (!card || !ev.target.matches('[data-pick]')) return;
+  const uid = card.dataset.uid;
+  if (ev.target.checked) S.quality.selected.add(uid);
+  else S.quality.selected.delete(uid);
+  card.classList.toggle('sel', ev.target.checked);
+  qUpdateBulk();
+});
+$('#qPager').addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-page]');
+  if (!b || b.disabled) return;
+  const Q = S.quality;
+  Q.page = b.dataset.page === 'next' ? Math.min(Q.pages, Q.page + 1)
+                                     : Math.max(1, Q.page - 1);
+  loadQuality(false);
+});
+$('#qRejudge').addEventListener('click', () => qualityAction('rejudge'));
+$('#qResum').addEventListener('click', () => qualityAction('resummarize'));
+
+$('#goneBox').addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-page]');
+  if (!b || b.disabled) return;
+  const G = S.gone;
+  G.page = b.dataset.page === 'next' ? Math.min(G.pages, G.page + 1)
+                                     : Math.max(1, G.page - 1);
+  loadOps();
+});
+$('#goneBox').addEventListener('input', ev => {
+  if (ev.target.id !== 'goneSearch') return;
+  clearTimeout(S._goneTimer);
+  S._goneTimer = setTimeout(() => {
+    S.gone.q = ev.target.value.trim();
+    S.gone.page = 1;
+    loadOps();
+  }, 400);
+});
+
 document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape') {
     if ($('#modal').classList.contains('on')) { $('#modalCancel').click(); return; }
@@ -1342,6 +1853,17 @@ let logTimer = setInterval(() => {
 }, 5000);
 
 setInterval(() => { if (!document.hidden) loadSnap(); }, 6000);
+// 新页签 30 秒轮询：质量/体检/运维的数据都来自库与日志，30 秒足够
+setInterval(() => {
+  if (document.hidden) return;
+  if (S.tab === 'quality') loadQuality(false);
+  if (S.tab === 'health') loadHealth();
+  if (S.tab === 'ops') loadOps();
+}, 30000);
+// 「重判/重摘要」执行后 60 秒自动刷一次质量页，让人不用手动点刷新
+setInterval(() => {
+  if (!document.hidden && S.tab === 'quality') loadQuality(false);
+}, 60000);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     loadSnap();
@@ -1356,7 +1878,7 @@ loadEvents();
 loadAlerts();
 // 支持 #review / #log / #alert 直接落地到对应页签（收藏成书签后不用每次点）
 const bootTab = (location.hash || '').replace('#', '');
-if (['review', 'log', 'alert'].includes(bootTab)) switchTab(bootTab, true);
+if (ALL_TABS.includes(bootTab)) switchTab(bootTab, true);
 </script>
 </body>
 </html>

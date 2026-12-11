@@ -224,6 +224,15 @@
     : WorkBuddyCloud.createWorkBuddyCloud(PUBLIC_CONFIG);
 
   async function api(path, opts) {
+    opts = opts || {};
+    if ((opts.method || "GET").toUpperCase() === "POST") {
+      // Q75：本机模式下写接口要求 X-Console-Token；云端模式下此占位符
+      // 未被替换，发出去也无害（云端写走 cloud SDK，不走本机 /api）。
+      opts.headers = Object.assign({}, opts.headers || {}, {
+        "Content-Type": "application/json",
+        "X-Console-Token": "__CONSOLE_TOKEN__",
+      });
+    }
     const r = await fetch(path, opts);
     if (!r.ok) throw new Error("HTTP " + r.status);
     return r.json();
