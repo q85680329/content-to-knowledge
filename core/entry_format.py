@@ -37,12 +37,82 @@ from core.ocr_shape import (  # R31：帧级碎片收敛 + 术语释义 + 语义
 #   · 文字1
 #   · 文字2
 _KEYFRAME_SPLIT = re.compile(r"\[关键帧\]\s*(\d+)?\s*\)?")
+# R32：12-0087 型。只有首帧带 [关键帧]，后续帧用行首「画面：」起头，
+# 原切分只认 [关键帧] 标记，3 块几乎相同的英文 UI 会被塞进同一段。
+_FRAME_HEAD = re.compile(
+    r"(?:^|\n)\s*(?:\[关键帧\]\s*)?(?:\d+[.、)]?\s*)?画面\s*[:：]")
 
 
-def humanize_keyframes(text: str) -> str:
+def _split_loose_frames(text: str) -> list[str]:
+    """把「首个 [关键帧] + 后续多个行首『画面：』」切成独立帧。"""
+    heads = list(_FRAME_HEAD.finditer(text))
+    if len(heads) < 2:
+        return []
+    out: list[str] = []
+    for i, m in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+        chunk = re.sub(r"^\s*\[关键帧\]\s*", "",
+                       text[m.start():end].strip()).strip()
+        if chunk:
+            out.append(chunk)
+    return out
+
+
+def _frame_signature(body: str) -> set[str]:
+    """帧内容的词集合，用来判「是不是同一界面重复出现」。"""
+    return set(re.findall(r"[A-Za-z]{3,}|[\u4e00-\u9fff]{2,}|\d{2,}",
+                          body.lower()))
+
+
+def _similar_frame(a: set[str], b: set[str]) -> bool:
+    """相邻两帧词汇重合度 ≥0.75 视为同一界面（只在渲染层合并，不改 L0 证据）。"""
+    if not a or not b:
+        return False
+    return len(a & b) / max(len(a | b), 1) >= 0.75
+
+
+def _parse_frame(body: str) -> tuple[str, str]:
+    """从一帧的正文里取出 (画面描述, 画面上的文字)。"""
+    desc = ""
+    words = ""
+    # 格式 A：带引号的「画面」/「文字」
+    m_desc = re.search(
+        r"「画面」\s*[:：]\s*(.+?)(?=\n\s*\d*[.、)]?\s*「文字」|\Z)", body, re.S)
+    m_words = re.search(
+        r"「文字」\s*[:：]\s*(.+?)(?=\n\s*\d*[.、)]?\s*「画面」|\Z)", body, re.S)
+    # 格式 B：不带引号的行首「画面：」「文字：」
+    if not m_desc:
+        m_desc = re.search(
+            r"(?:^|\n)\s*(?:\d+[.、)]?\s*)?画面\s*[:：]\s*(.+?)"
+            r"(?=\n\s*(?:\d+[.、)]?\s*)?文字\s*[:：]|\Z)", body, re.S)
+    if not m_words:
+        m_words = re.search(
+            r"(?:^|\n)\s*(?:\d+[.、)]?\s*)?文字\s*[:：]\s*(.+?)"
+            r"(?=\n\s*(?:\d+[.、)]?\s*)?画面\s*[:：]|\Z)", body, re.S)
+
+    if m_desc:
+        desc = m_desc.group(1).strip()
+    if m_words:
+        words = m_words.group(1).strip()
+        # 【2026-12-05 修】OCR 有时把整个界面文字读成**一行**
+        # （实测 890 字的一行）。正则捕获后不切，到后面再切就晚了——
+        # 因为 items 只有一个元素，整段会被当成一条。**在捕获时就切**。
+        if len(words) > 160:
+            words = "\n".join(
+                words[i:i + 160].strip()
+                for i in range(0, len(words), 160)
+                if words[i:i + 160].strip()
+            )
+    desc = re.sub(r"^\d+[.、)]\s*", "", desc)
+    return desc, words
+
+
+def humanize_keyframes(text: str, hint: str = "") -> str:
     """把关键帧 OCR 从模板格式改写成读者能扫的格式。
 
     两种源格式都要认（实测数据里两种都有）。
+    `hint` 是 render_ocr 返回的图注（build_kb 单独渲染成引用块），
+    只在去重时用到——谱面帧已经由它说明过一遍，这里就不再说第二遍。
     """
     text = (text or "").strip()
     if not text or "[关键帧]" not in text:
@@ -50,103 +120,115 @@ def humanize_keyframes(text: str) -> str:
 
     parts = _KEYFRAME_SPLIT.split(text)
     # parts = [前导, '1', 内容1, '2', 内容2, ...] 或 [前导, '', 内容1, '', ...]
+    slots = [((parts[i] or "").strip(), parts[i + 1].strip())
+             for i in range(1, len(parts) - 1, 2)]
+    slots = [(n, b) for n, b in slots if b]
+    parsed = [_parse_frame(b) for _n, b in slots]
+
+    # 同一帧被 OCR 拆成两段：「画面」写一遍、下一段再写一遍同样的「画面」
+    # 加新的「文字」。实测 247 条，卷里就出现两个「画面 N」配同一句描述。
+    # 只跳过**纯描述且下一段描述相同**的那一段，文字一个字都不丢。
+    skip: set[int] = set()
+    for i in range(len(parsed) - 1):
+        d_i, w_i = parsed[i]
+        if not d_i or w_i:
+            continue
+        if _similar_frame(_frame_signature(d_i), _frame_signature(parsed[i + 1][0])):
+            skip.add(i)
+
     out: list[str] = []
     seq = 0
-    for i in range(1, len(parts) - 1, 2):
-        # 可选捕获组在没有序号时是 None（格式 B）
-        num = (parts[i] or "").strip()
-        body = parts[i + 1].strip()
-        if not body:
+    for idx, (num, body) in enumerate(slots):
+        if idx in skip:
             continue
         seq += 1
         label = num if num else str(seq)
 
-        desc = ""
-        words = ""
-        # 格式 A：带引号的「画面」/「文字」
-        m_desc = re.search(
-            r"「画面」\s*[:：]\s*(.+?)(?=\n\s*\d*[.、)]?\s*「文字」|\Z)", body, re.S)
-        m_words = re.search(
-            r"「文字」\s*[:：]\s*(.+?)(?=\n\s*\d*[.、)]?\s*「画面」|\Z)", body, re.S)
-        # 格式 B：不带引号的行首「画面：」「文字：」
-        if not m_desc:
-            m_desc = re.search(
-                r"(?:^|\n)\s*(?:\d+[.、)]?\s*)?画面\s*[:：]\s*(.+?)"
-                r"(?=\n\s*(?:\d+[.、)]?\s*)?文字\s*[:：]|\Z)", body, re.S)
-        if not m_words:
-            m_words = re.search(
-                r"(?:^|\n)\s*(?:\d+[.、)]?\s*)?文字\s*[:：]\s*(.+?)"
-                r"(?=\n\s*(?:\d+[.、)]?\s*)?画面\s*[:：]|\Z)", body, re.S)
+        desc, words = parsed[idx]
 
-        if m_desc:
-            desc = m_desc.group(1).strip()
-        if m_words:
-            words = m_words.group(1).strip()
-            # 【2026-12-05 修】OCR 有时把整个界面文字读成**一行**
-            # （实测 890 字的一行）。正则捕获后不切，到后面再切就晚了——
-            # 因为 items 只有一个元素，整段会被当成一条。**在捕获时就切**。
-            if len(words) > 160:
-                words = "\n".join(
-                    words[i:i + 160].strip()
-                    for i in range(0, len(words), 160)
-                    if words[i:i + 160].strip()
-                )
-        desc = re.sub(r"^\d+[.、)]\s*", "", desc)
-        if desc:
+        # R32（2026-12-07）：短小的画面文字直接并进画面描述，不再单列
+        # 「画面上的文字」小标题。实测那条 AI 漫剧视频：「画面 1 + 空行 +
+        # 描述 + 小标题 + 两个词」占 7 行只传 2 个词；而且「画面上的文字」
+        # 是内部术语，读者看不出这是 OCR 出来的封面大字。
+        items, ui_note, terms = [], "", []
+        inline_words = ""
+        if words and words.strip() != "无":
+            items, ui_note = collapse_fragmented_words(words)
+            terms = term_notes(words) if ui_note else []
+            if (items and len(items) <= 2 and not terms and not ui_note
+                    and sum(len(it) for it in items) <= 30):
+                # items 可能带着原文的 markdown 列表符（- 出内鬼了），
+                # 内联进正文前要去掉，否则渲染成「画面文字：- 出内鬼了」。
+                clean_items = [re.sub(r"^[-*·]\s*", "", it).strip() for it in items]
+                inline_words = "　".join(x for x in clean_items if x)
+                items = []
+
+        if desc or inline_words:
             out.append(f"画面 {label}")
             out.append("")
+            line = desc
+            if inline_words:
+                line = (line + f"　画面文字：{inline_words}").strip("　")
             # 画面描述本身也可能超长（实测：一整段英文界面文字被 OCR 成
             # 一行 527 字）——同样要切，而且切得更细（limit=160）。
-            for piece in _wrap_long_item(desc, limit=160):
+            for piece in _wrap_long_item(line, limit=160):
                 out.append(piece)
                 out.append("")
-        if words and words.strip() != "无":
+        if items or terms or ui_note:
             # 「画面上的文字」本身常是 markdown 列表（- xxx / 1. xxx），
             # 而实测 ima 会剥掉列表符号 —— 渲染出来是一堆没有层次的行。
             # 统一改成「· 」前缀的独立段落。
-            # R31：帧级碎片收敛。关键帧 OCR 把软件界面控件、指法图数字、
-            # 节奏谱符号压成一列 token，逐条列出既读不懂又污染检索。
-            # 命中时只保留可读文字，并给一句说明；同时把原文里的英文/
-            # 专业术语抽成「术语速览」，避免「一略了之」看不懂。
-            items, ui_note = collapse_fragmented_words(words)
-            terms = term_notes(words) if ui_note else []
-            if items or terms or ui_note:
-                out.append("画面上的文字")
-                out.append("")
-                # R31：并列短项压成一行（全角空格分隔），别每条两行把
-                # 条目拉成长条；超过 60 字的长项仍独立成段并按标点断行
-                # （实测：一整张排行榜被压成一行 700 字就是一堵墙）。
-                short = [it for it in items if len(it) <= 60]
-                longs = [it for it in items if len(it) > 60]
-                if short:
-                    # 同样分批（≤240 字/行），别把并列项压成 400+ 字长行
-                    row = ""
-                    for it in short:
-                        piece = f"· {annotate_terms(it)}"
-                        if row and len(row) + len(piece) + 1 > 240:
-                            out.extend([row, ""])
-                            row = piece
-                        else:
-                            row = f"{row}　{piece}" if row else piece
-                    if row:
+            out.append("画面上的文字")
+            out.append("")
+            # R31：并列短项压成一行（全角空格分隔），别每条两行把
+            # 条目拉成长条；超过 60 字的长项仍独立成段并按标点断行
+            # （实测：一整张排行榜被压成一行 700 字就是一堵墙）。
+            short = [it for it in items if len(it) <= 60]
+            longs = [it for it in items if len(it) > 60]
+            if short:
+                # 同样分批（≤240 字/行），别把并列项压成 400+ 字长行
+                row = ""
+                for it in short:
+                    # R32：非碎片判定的帧会原样返回 OCR 行，里面可能带
+                    # 「- 贝斯」这种列表符；再前缀一个「· 」就成了「· - 贝斯」，
+                    # 换行后行首是减号 → markdown 渲染成列表、ima 剥掉符号
+                    # 只剩「贝」（自检 H3 抓到 11-3344）。
+                    cleaned = re.sub(r"^[-*+·]\s+", "", it)
+                    piece = f"· {annotate_terms(cleaned)}"
+                    if row and len(row) + len(piece) + 1 > 240:
                         out.extend([row, ""])
-                for it in longs:
-                    out.extend(_wrap_long_item(annotate_terms(it)))
-                    out.append("")
-                if terms:
-                    out.append("术语速览")
-                    out.append("")
-                    out.append("　".join(f"· {t}" for t in terms))
-                    out.append("")
-                if ui_note:
-                    # 语义提炼：无语义的单字符/控件名不占版面；有效记号
-                    # 已在「术语速览」译出，这里再补一句人话说明这帧是什么。
-                    # 一句到底，不堆符号、也不只甩一句「已略，看原图」。
-                    expl, kind = frame_explanation(words)
+                        row = piece
+                    else:
+                        row = f"{row}　{piece}" if row else piece
+                if row:
+                    out.extend([row, ""])
+            for it in longs:
+                out.extend(_wrap_long_item(
+                    annotate_terms(re.sub(r"^[-*+·]\s+", "", it))))
+                out.append("")
+            if terms:
+                out.append("术语速览")
+                out.append("")
+                out.append("　".join(f"· {t}" for t in terms))
+                out.append("")
+            if ui_note:
+                # 语义提炼：无语义的单字符/控件名不占版面；有效记号
+                # 已在「术语速览」译出，这里再补一句人话说明这帧是什么。
+                # 一句到底，不堆符号、也不只甩一句「已略，看原图」。
+                expl, kind = frame_explanation(words)
+                if kind == "吉他谱/简谱":
+                    # 谱例的 expl 已说明「谱面截图/只读出元信息/请看原图」，
+                    # 再拼「零散单字符、控件名」会把音符说成控件名，属于
+                    # 描述错误——同一个框里前后两句互相打脸。
+                    # 而且 render_ocr 已经给过谱面说明（SCORE_HINT）时，
+                    # 这里再说一遍就是同一事实两处表述，直接省掉。
+                    if "谱面" not in text and "谱面" not in hint:
+                        out.append(f"（本帧属{kind}：{expl}）")
+                else:
                     out.append(
                         f"（本帧属{kind}：{expl}零散单字符、控件名与二维"
                         "标号无独立语义，未逐条列出；需精确位置请看原图）")
-                    out.append("")
+                out.append("")
     if not out:
         return text
     return "\n".join(out).strip()
@@ -154,7 +236,7 @@ def humanize_keyframes(text: str) -> str:
 
 # ---------------------------------------------------------------- 一句话结论
 
-def one_liner(summary: str, limit: int = 60) -> str:
+def one_liner(summary: str, limit: int = 160) -> str:
     """抽「第一眼结论」：摘要的第一句完整话。
 
     R31（2026-12-06）用户定调：知识库是「替我消化」，不是「替我存档」；
@@ -164,6 +246,9 @@ def one_liner(summary: str, limit: int = 60) -> str:
 
     只认含句末标点的真摘要：图文 OCR 导读常是书名/控件名堆砌，没有
     句读，硬抽一句反而更糟——那种情况返回空，让「讲了什么」原位呈现。
+
+    R45：上限从 120 提到 160——实测全库首句 >120 字的仅 6 条、>160 字 0 条，
+    提到 160 后这 6 条不再被截断，可与 summary_after_lead 正常去重而不丢信息。
     """
     text = re.sub(r"（模型归纳[^）]*）", "", (summary or "").strip()).strip()
     if not text or not re.search(r"[。！？]", text):
@@ -173,6 +258,53 @@ def one_liner(summary: str, limit: int = 60) -> str:
     if not re.search(r"[一-鿿]", first) or len(first) < 8:
         return ""
     return first[:limit] + "…" if len(first) > limit else first
+
+
+def summary_after_lead(summary: str) -> str:
+    """第一屏结论已给出首句，返回「讲了什么」还该呈现的剩余句子。
+
+    R32（2026-12-06）：one_liner 抽的就是摘要首句，卷里再原样放一遍
+    「讲了什么」等于同一句话读两遍（实测 12-2622 / 12-0087 首句完全
+    重复）。首句已完整呈现在引用块里（上限 120 字，实测两条案例首句
+    分别 61 / 114 字），这里只返回后续句子；单句摘要返回空，让
+    「讲了什么」整块不出现，而不是留个空标题。要点/概念/工具等块
+    承载细节，省略重复摘要不会丢信息。
+    """
+    text = re.sub(r"（模型归纳[^）]*）", "", (summary or "").strip()).strip()
+    if not text or not re.search(r"[。！？]", text):
+        return text
+    sentences = [s.strip() for s in re.split(r"(?<=[。！？])", text) if s.strip()]
+    return "".join(sentences[1:]).strip()
+
+
+# ---------------------------------------------------------------- 正文可读性
+
+
+def is_low_readability(text: str) -> bool:
+    """口播是否「外文为主 / ASR 乱码」，决定要不要把全文堆给读者。
+
+    R32（2026-12-06）用户实例 12-0087：1564 字口播是英文原声被 ASR
+    硬听成中文（「弹幕的弹幕」「双挥双挥」），整段照录零信息量。
+    只用两个保守信号，不猜词、不调模型、不改写任何一个字：
+      1. 非中文字符占比 ≥ 0.38 —— 英文/外文原声为主；
+      2. 同一短语连续重复 ≥ 4 次 —— ASR 卡带。
+    命中时不收录全文，只留一句说明（来源链接仍在元信息表里，溯源不丢）；
+    中文清晰口播一律照旧保留全文。规则化、可回滚、零幻觉。
+    """
+    t = (text or "").strip()
+    if len(t) < 80:
+        return False
+    cn = len(re.findall(r"[\u4e00-\u9fff]", t))
+    if 1 - cn / len(t) >= 0.38:
+        return True
+    for n in (2, 3, 4, 5, 6):
+        for i in range(len(t) - n * 4 + 1):
+            unit = t[i:i + n]
+            if not re.search(r"[\u4e00-\u9fff]", unit):
+                continue
+            if t[i:i + n * 4] == unit * 4:
+                return True
+    return False
 
 
 # ---------------------------------------------------------------- 步骤

@@ -39,7 +39,11 @@ except ImportError:  # pragma: no cover - pypinyin 缺席时降级为非拼音�
 _LATIN = re.compile(r"[A-Za-z][A-Za-z0-9\-\+.]{2,}")
 _CJK = re.compile(r"[\u4e00-\u9fff]{2,8}")
 _NUM = re.compile(r"\d[\d,，.]*")
-_QUOTED = re.compile(r"[「『\"'“‘]([^」』\"'”’]{1,30})[」』\"'”’]")
+# p4：补书名号。实测「摘要中提到的电影名称《多灵之马》…为 ASR 误识」这类
+# 断言，候选词全在《》里；不认书名号就只能退化成剥样板后的「电影名称」，
+# 而它在原文里当然找不到 → 本该放行的点被留成 suspect。
+_QUOTED = re.compile(
+    r"[「『\"'“‘《〈]([^」』\"'”’》〉]{1,30})[」』\"'”’》〉]")
 
 _STRIP = re.compile(r"[，。、；：？！,.;:?!()（）\[\]【】\"'“”‘’「」『』]+")
 
@@ -244,8 +248,21 @@ _OMISSION = re.compile(
     r"|(扭曲|曲解|歪曲|偷换|断章取义|过度概括|强加|而非|指的不是|指的是)"
 )
 
+# p4（2026-12-07）：**只**表示「摘要少写了东西」的那一类，不含「扭曲」。
+# 口径修正：RAGAS 的 faithfulness 只算「被支持的断言比例」，遗漏属于
+# coverage（摘要本来就该省略），不该让一条摘要因此进待复核。实测
+# 23 条 suspect 的 53 个编造点里 22 个（41.5%）是这一类。
+# 「扭曲/曲解」是真违规（distortion），绝不能跟着一起跳过——所以必须
+# 和 _OMISSION 分开判，不能复用。
+_OMISSION_ONLY = re.compile(
+    r"(摘要|总结|概述)[^；;\n]{0,30}?"
+    r"(未提及|未提到|没有提到|遗漏|省略|仅概括|概括为|一笔带过|未覆盖|略过"
+    r"|未体现|没有体现|未反映)"
+)
 
-def adjudicate(source: str, problems: str, *, title: str = "") -> tuple[bool, str]:
+
+def adjudicate(source: str, problems: str, *, title: str = "",
+               ignore_omission: bool = False) -> tuple[bool, str]:
     """规则复核一组编造点。
 
     返回 (all_pass, basis)：
@@ -260,13 +277,22 @@ def adjudicate(source: str, problems: str, *, title: str = "") -> tuple[bool, st
     「原文没有」。实测 82 条可投递 suspect 里，确定性校验（数字/引文/
     英文专名）的硬缺口从「仅正文 16 条」降到「正文+标题 3 条」，
     13 条纯粹是口径冲突造成的假阳性。
+
+    p4（2026-12-07）：ignore_omission=True 时，「摘要未提及/省略」这类
+    点**跳过而不是残留**——遗漏不属于忠实度（RAGAS 口径），摘要本来就
+    该省略。默认 False 保留旧行为，避免影响已上线路径。
+    扭曲/曲解类不受影响，仍然算违规。
     """
     points = split_points(problems)
     if not points:
         return False, "无编造点可复核"
     passed: list[str] = []
     residual: list[str] = []
+    omitted: list[str] = []
     for point in points:
+        if ignore_omission and _OMISSION_ONLY.search(point):
+            omitted.append(point)
+            continue
         if _OMISSION.search(point):
             residual.append(f"{point}（遗漏/概括类，规则不判）")
             continue
@@ -289,4 +315,7 @@ def adjudicate(source: str, problems: str, *, title: str = "") -> tuple[bool, st
             residual.append(point)
     if residual:
         return False, "残留：" + "；".join(residual)
-    return True, "规则放行（同音/近音归一）：" + "；".join(passed)
+    basis = "规则放行（同音/近音归一）：" + "；".join(passed) if passed else "规则放行"
+    if omitted:
+        basis += f"；遗漏 {len(omitted)} 项不计入忠实度"
+    return True, basis

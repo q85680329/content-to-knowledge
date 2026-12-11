@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import socket
@@ -35,6 +36,7 @@ sys.path.insert(0, str(ROOT))
 
 from core.md_report import Report, clean_title  # noqa: E402
 from core import store
+from core.store import FAITH_PENDING_FROM, FAITH_PENDING_WHERE  # noqa: E402  待抽检口径唯一来源
 from core import store as store_mod  # noqa: E402  # Q79 app_state 读写
 from core import wakeup  # noqa: E402  Q74 探活
 
@@ -142,9 +144,20 @@ def count_pending_images() -> int:
 
 
 def count_pending_keyframes() -> int:
-    """待关键帧 OCR 的视频（有正文转录完结 + 未做过 + 未被过滤）。
-    empty/skipped_no_video（无语音，多为音乐/壁纸类）排除——纯烧视觉调用；
-    drop 条目全链路排除口径一致。独立计数，不参与空转判定。"""
+    """待关键帧 OCR 的视频。
+
+    2026-12-08：口径必须与 generate_video_keyframes.pick_items(process_all=True)
+    完全一致，否则守护看到的待办数与脚本实际能捡到的条数不同 → 「无进展」死循环。
+
+    原条件有两个错误（A17 切换后叠加成「永远 0 条」）：
+      ① `coalesce(i.keep_status,'') != 'drop'`——A17 后全库 keep_status 变 drop，
+         加此闸门后脚本一条都选不出来，视频帧 OCR 自 A17 起静默停摆；
+         历史生产字段不作闸门（全库 426 条 core/keep + keep_status=drop 先例）。
+      ② `transcript_status = 'ok'`——注释说「无语音多为音乐/壁纸，纯烧视觉调用」，
+         但无口播视频恰恰是画面信息最需要补的（用户点名的吉他教学多在此列），
+         把它们排除等于把最该做的挡在门外。
+    改为只排除 excluded（游戏/硬推销不进知识库，不为它们烧 GPU）。
+    """
     if not DB.exists():
         return 0
     conn = sqlite3.connect(DB, timeout=30)
@@ -152,10 +165,8 @@ def count_pending_keyframes() -> int:
         return int(conn.execute(
             """
             select count(*) from items i
-            left join transcripts t on t.uid = i.uid
             where i.media_kind = 'video'
-              and i.transcript_status = 'ok'
-              and coalesce(i.keep_status, '') != 'drop'
+              and i.decision_layer != 'excluded'
               and (i.keyframe_status = '' or i.keyframe_status is null)
             """
         ).fetchone()[0])
@@ -169,8 +180,12 @@ def count_pending_faith() -> int:
     """待忠实度抽检的摘要。口径必须与 scripts/faithfulness_check.py 的
     pending_count()/pick() 完全一致，否则守护永远等不到「抽检清零」。
 
-    口径（2026-12-04 修正）：
-    - 排除 drop 条目（不进知识库，抽检无意义）；
+    口径（2026-12-07 修正，A17 切生产）：
+    - **按「进不进卷」筛，不再按 keep_status 筛**：core/keep 进主卷、
+      review/hold 进 30 弃权卷，两者都会被用户看到，都要抽检；
+      asset/excluded 不进卷，抽检无意义。
+      旧口径的后果（实测）：378 条进卷摘要被算作「已完成」，
+      守护永远认为抽检清零，这些摘要从不被检查。
     - 必须有可用转录（join transcripts），否则抽检脚本永远选不到这条，
       计数卡在固定值 → 守护每轮都认为还有活干 → 空转到退出为止。
     """
@@ -182,14 +197,7 @@ def count_pending_faith() -> int:
         if "faith_status" not in cols:
             return 0  # 老库没这列，抽检脚本首次运行时会自动加
         return int(conn.execute(
-            """
-            select count(*) from summaries s
-            join transcripts t on t.uid = s.uid and t.status = 'ok' and t.chars > 0
-            join items i on i.uid = s.uid
-            where s.status = 'ok'
-              and (s.faith_status = '' or s.faith_status is null)
-              and coalesce(i.keep_status, '') != 'drop'
-            """
+            f"select count(*) {FAITH_PENDING_FROM} where {FAITH_PENDING_WHERE}"
         ).fetchone()[0])
     except sqlite3.OperationalError:
         return 0
@@ -243,6 +251,75 @@ def clear_rebuild_flag() -> None:
         pass
     finally:
         conn.close()
+
+
+# 收工空转保护（2026-12-10）：待办全 0 时，收工分支原本每轮都重建 67 卷 +
+# 11.4MB 预览（pipeline.log 累积 569 轮），由计划任务每 5 分钟拉起周而复始。
+# 用「内容签名」门禁：库里影响卷的字段 + 库外分类缓存的 hash 没变，就跳过重建
+# 直接退出。签名存库外独立文件——若存进 app_state 表，写入签名本身会改变库
+# dump → 签名自指，永远不相等。fail-safe：算不出签名时按「变了」处理（重建）。
+VOLUME_SIGNATURE_FILE = ROOT / "config" / "state" / ".last_volume_signature"
+
+
+def volume_content_signature() -> str:
+    """影响 ima 卷内容的输入签名：库全表 dump + 分类缓存。
+
+    dump 里 app_state 的 topic_overview:* 是综述卷正文（卷内容输入），必须计入；
+    只剔除 needs_rebuild 这一个键的 INSERT 行（写/清标记本身不应改变签名，
+    自指；且由调用方单独判断）。签名存库外文件，不进 dump。
+    覆盖库外缓存：model_classify.json / human_classify.json 改了会换卷归属，
+    但它们不在库 dump 里，必须单独计入，否则缓存变化会被误判为「无变化」。
+    """
+    h = hashlib.sha256()
+    if DB.exists():
+        conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=30)
+        try:
+            for line in conn.iterdump():
+                # app_state 里两类键要区别对待：
+                # - topic_overview:* 存着综述卷正文，是卷内容输入，必须计入；
+                # - needs_rebuild 是重建标记，写/清它本身不应改变签名（自指），
+                #   且它由调用方单独判断。只剔除这一个键的 INSERT 行。
+                if line.startswith('INSERT INTO "app_state"') and "'needs_rebuild'" in line:
+                    continue
+                h.update(line.encode("utf-8", "replace"))
+        finally:
+            conn.close()
+    else:
+        h.update(b"NO_DB")
+    for name in ("model_classify.json", "human_classify.json"):
+        p = ROOT / "config" / "state" / name
+        if p.exists():
+            h.update(p.read_bytes())
+        else:
+            h.update(name.encode())  # 文件缺失也是确定状态，不能与空文件混淆
+    return h.hexdigest()
+
+
+def volume_signature_unchanged() -> bool:
+    """本轮卷内容输入是否与上次成功重建一致（且无待处理的重建标记）。"""
+    if needs_rebuild_flag():
+        return False  # Q79 复核裁决等置位：必须重建，不能跳
+    try:
+        cur = volume_content_signature()
+    except Exception:  # noqa: BLE001 — 签名算不出来就按「变了」重建（fail-safe）
+        return False
+    if not VOLUME_SIGNATURE_FILE.exists():
+        return False  # 首次运行：没有基线，重建一次并落签名
+    try:
+        return VOLUME_SIGNATURE_FILE.read_text(encoding="utf-8").strip() == cur
+    except OSError:
+        return False
+
+
+def record_volume_signature() -> None:
+    """重建成功后落签名基线（库外文件，先写临时再替换，避免半截写入）。"""
+    try:
+        cur = volume_content_signature()
+        tmp = VOLUME_SIGNATURE_FILE.with_suffix(".tmp")
+        tmp.write_text(cur, encoding="utf-8")
+        tmp.replace(VOLUME_SIGNATURE_FILE)
+    except Exception as exc:  # noqa: BLE001 — 签名落盘失败不影响重建本身
+        log(f"⚠ 卷签名落盘失败（下轮会多重建一次，无数据风险）：{exc}")
 
 
 def auto_deliver_enabled() -> bool:
@@ -371,20 +448,43 @@ def count_pending_filter() -> int:
         conn.close()
 
 
-def count_pending_topics() -> int:
-    """待归属的条目（保留但还没落进任何主题）。
-
-    自生长闭环的入口：新增条目落库后，这里会变成非零，守护就会
-    跑一轮 topic_grow 把它归进主题，主题一变，综述卷跟着重写。
+def count_pending_llm_retry() -> int:
+    """`keep_reason` 以「LLM异常」开头的条目——曾经因一次 API 失败被默认放行，
+    `keep_score` 恒为 -1，之后默认 pick 只挑 `keep_status` 为空的条目，于是
+    永远不会被复审。2026-12-08 实测积压 214 条（170 条在 core/keep），
+    全部卡在弃权卷，原因不是内容差，是一次网络错误。
     """
     if not DB.exists():
         return 0
     conn = sqlite3.connect(DB, timeout=30)
     try:
         return int(conn.execute(
-            "select count(*) from items i"
-            " where (i.keep_status = '' or i.keep_status is null or i.keep_status = 'keep')"
-            " and not exists (select 1 from topic_entries e where e.uid = i.uid)"
+            "select count(*) from items where keep_status = 'keep'"
+            " and keep_reason like 'LLM异常%'"
+        ).fetchone()[0])
+    finally:
+        conn.close()
+
+
+def count_pending_topics() -> int:
+    """待归属的条目（保留但还没落进任何主题）。
+
+    自生长闭环的入口：新增条目落库后，这里会变成非零，守护就会
+    跑一轮 topic_grow 把它归进主题，主题一变，综述卷跟着重写。
+
+    【2026-12-10 口径统一】判据改为 in_volume_where（decision_* 四态 +
+    gone_at），与 topic_grow.load_items()/assign() 的实际处理集合同源。
+    原口径 keep_status in ('','keep') 是采集期快照：新收藏入库后 keep_status
+    已置 keep 但 decision 尚未打标时会被计入，assign 却按 in_volume_where
+    不处理它 → pending 永不归零 → 收工分支反复跑 assign 白烧 LLM。
+    """
+    if not DB.exists():
+        return 0
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        return int(conn.execute(
+            "select count(*) from items i where " + store.in_volume_where('i')
+            + " and not exists (select 1 from topic_entries e where e.uid = i.uid)"
         ).fetchone()[0])
     except sqlite3.OperationalError:
         return 0          # 还没迁移到 schema v4，没有 topic_entries 表
@@ -882,20 +982,56 @@ def run(args: argparse.Namespace) -> int:
             # 时会把退出条件永久卡住）。但也不能直接跳过：一轮只归 50 条，
             # 大批新收藏收尾时必然剩下一批未归属，综述卷就会缺条目。
             # 这里在收工前有界排空（最多 3 批），失败就放弃、不阻塞退出。
+            # 【2026-12-10 护栏】批次间比对未归属数：若 assign 跑完没有减少，
+            # 说明候选集与处理集口径分叉（如 purge 反复清掉刚写的归属），
+            # 继续重试只会白烧 LLM，立即停并留痕。count_pending_topics 已统一
+            # 到 in_volume_where，正常情况不会触发；这是一道独立于口径的保险。
             for _ in range(3):
-                if count_pending_topics() <= 0:
+                before = count_pending_topics()
+                if before <= 0:
                     break
                 if call("topic_grow.py", "assign", "--limit", "200") != 0:
                     log("⚠ 主题归属收尾未跑完，综述卷可能缺少部分条目")
                     break
+                after = count_pending_topics()
+                if after >= before:
+                    log(f"⚠ 主题归属 3 批内无进展（{before}→{after}），停止重试避免白烧 LLM")
+                    break
             # 收工前把综述刷新一遍（只重写条目数变过的主题，代价很低），
             # 否则最后一轮归属的结果不会进综述卷。
             call("topic_grow.py", "overview")
+            # 【A17 增量断点 2026-12-07】新收藏必须打 A17 判定才能进卷：
+            # build_kb 的进卷硬门槛是 core/keep + review/hold，decision 为空的
+            # 新条目会被静默过滤、永远到不了 ima。这里在收工重建卷之前补打标。
+            # --only-unmarked 只碰 policy_version 为空的新条目，不覆盖存量
+            # 3387 条（含 A17 复核结论），无新条目时脚本静默跳过、零副作用。
+            # 位置在转录/摘要/OCR 全部完成之后——判定要用到正文信号。
+            call("shadow_decision.py", "--apply", "--only-unmarked")
+            # 【R47 2026-12-08】证据变了就重判：转录/OCR/关键帧是**后补**的，
+            # 判完之后证据还在长。不重判，`decided_at` 就永远停在判定那一刻
+            # （实测 78% 停在 12-06 及更早，用今天的证据重算旧口径有 806 条
+            # 对不上）。靠 `items.evidence_fp` 逐条比对，指纹没变一律不动，
+            # 纯字符串、毫秒级、不调 LLM。
+            call("redecide_stale.py", "--apply", "--limit", "600")
+
+            # 【2026-12-10 空转保护】上面 4 个前置脚本在无待办时都零写库
+            # （model_classify「无需兜底」/ shadow_decision「跳过」/ redecide
+            # 「写库 0」/ topic「未变跳过」），所以此处签名是稳定的。若与上次
+            # 成功重建一致、且无 needs_rebuild 标记，说明这一轮没有任何输入
+            # 变化，跳过 67 卷 + 11.4MB 预览的重复重建，直接收工。
+            # fail-safe：签名算不出 / 无基线 / 有重建标记 → 照常重建。
+            if volume_signature_unchanged():
+                log("卷内容无变化（签名一致），跳过重复重建，流水线退出")
+                write_progress_report(round_no)
+                guard.close()
+                return 0
+
             # R20：简报/画像先刷再建卷——build_kb 投递时会带上这三个文件
             rebuild_briefs()
             rc = call("build_kb.py", "--export")
             if rc == 0:
                 log("卷重建完成，流水线退出")
+                record_volume_signature()  # 空转保护：记本次重建的输入基线
                 clear_rebuild_flag()  # Q79：重建已覆盖裁决结果，标记可清
                 # 预览页是投递前人工确认的唯一入口，卷变了它必须跟着变
                 refresh_preview()
@@ -924,6 +1060,18 @@ def run(args: argparse.Namespace) -> int:
                 progressed = True
                 log(f"价值审查推进 {to_filter - after} 条，剩余 {after} 条")
 
+        # 历史「LLM异常默认保留」补判。`--retry-errors` 在 quality_filter 里是
+        # 独占模式（走 elif 分支，替换默认选行），所以必须单独一次调用，不能
+        # 和上面的 --limit 400 合并。不补这一步，API 一抖动就会留下永久弃权。
+        to_retry = count_pending_llm_retry()
+        if to_retry > 0:
+            rc = call("quality_filter.py", "--retry-errors", "--limit", "200")
+            any_call_ok = any_call_ok or rc == 0
+            after_retry = count_pending_llm_retry()
+            if after_retry < to_retry:
+                progressed = True
+                log(f"LLM异常补判推进 {to_retry - after_retry} 条，剩余 {after_retry} 条")
+
         if to_transcribe > 0:
             before = to_transcribe
             rc = call("transcribe_batch.py", "--limit", "300", "--max-minutes", str(args.transcribe_minutes),
@@ -935,6 +1083,15 @@ def run(args: argparse.Namespace) -> int:
                 log(f"转录推进 {before - after} 条，剩余 {after} 条")
             else:
                 log("转录本轮无进展")
+
+        # Q146（2026-12-11）：失败转录退避重试。此前 failed 是终态——
+        # 35 条里 32 条 attempts=0、34 条错误写明「可重试」却无人捡起。
+        # 每轮限 10 条 + 15 分钟上限；脚本内部按 failure_class 退避，
+        # 未到期的下一轮再算，终态失败永不重捡。不参与 progressed 判定
+        # （count_pending 只数 not_requested，failed 减少不体现在那里）。
+        rc = call("transcribe_batch.py", "--retry-failed", "--limit", "10",
+                  "--max-minutes", "15", "--rm-media")
+        any_call_ok = any_call_ok or rc == 0
 
         # 幻觉补扫（Q61，2026-12-05 接入）：纯规则判定，零 LLM 开销。
         # 此前 detect_hallucination.py 无任何调用方，新条目以 halluc_status=''
@@ -1053,10 +1210,15 @@ def run(args: argparse.Namespace) -> int:
         # 重摘要」在一小时内反映到交付卷。失败保留标记，下轮重试。
         if needs_rebuild_flag():
             log("检测到复核裁决后的重建标记，重建知识库卷…")
+            # 【A17 增量断点】同收工分支：重建前补打新条目的 A17 判定，
+            # 否则这一轮重建仍会把 decision 为空的新收藏过滤掉。
+            call("shadow_decision.py", "--apply", "--only-unmarked")
+            call("redecide_stale.py", "--apply", "--limit", "600")
             # R20：裁决会改 keep/drop 与在库条数，画像卷必须同步刷
             rebuild_briefs()
             rc = call("build_kb.py", "--export")
             if rc == 0:
+                record_volume_signature()  # 空转保护：记本次重建的输入基线
                 clear_rebuild_flag()
                 log("卷重建完成（裁决结果已反映到交付卷）")
                 # 裁决会改卷内容，预览必须同步（人工确认入口不能停在旧版）

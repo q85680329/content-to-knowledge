@@ -35,6 +35,7 @@ from core.ima_target import kb_id as resolve_kb_id  # noqa: E402  Q90：kb_id �
 from core.ocr_shape import render_ocr  # noqa: E402  图形化 OCR 的识别与标注
 from core.textutil import ocr_lead as textutil_ocr_lead  # noqa: E402
 from core.upload_gate import require_confirm  # noqa: E402
+from core import store  # noqa: E402  进卷口径唯一来源（A17）
 from plan_structure import DOMAIN_GROUP, classify_item  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -78,8 +79,8 @@ def load_items() -> list[dict]:
         # 有没有口播，用来判断这份摘要能不能用。
         " (select count(*) from transcripts t where t.uid=i.uid and t.status='ok') as n_transcript"
         " from items i where i.media_kind='image'"
-        " and (i.keep_status is null or i.keep_status != 'drop')"
-        " order by i.uid"
+        " and " + store.in_volume_where("i")
+        + " order by i.uid"
     ).fetchall()
     conn.close()
     out = []

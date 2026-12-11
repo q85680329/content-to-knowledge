@@ -73,6 +73,14 @@ from plan_structure import (  # noqa: E402
 INTENT_SECTIONS = ("learn", "tool", "make", "buy", "unjudged", "inspire", "watch", "log")
 INTENT_SECTION_CN = {**INTENT_CN, "unjudged": "未标注用途"}
 
+
+def volume_section_label(row: dict) -> str:
+    """卷内分节名。asset 按标题归到领域卷后仍单列，避免和干货正文混排。"""
+    if row.get("_asset_in_domain"):
+        return TITLE_GALLERY
+    intent = (row.get("_cls") or {}).get("intent") or ""
+    return INTENT_SECTION_CN.get(intent, intent)
+
 ROOT = Path(__file__).resolve().parents[1]
 ROWS = ROOT / "scripts" / "rows.json"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
@@ -92,8 +100,22 @@ from core import md_design  # noqa: E402  2026-12-05：按 ima 实测的排版�
 from core.ima_target import kb_id as resolve_kb_id  # noqa: E402  Q90：kb_id 单一来源
 from core.hallucination import drift_only_note  # noqa: E402  R23：数字漂移不隔离
 from core.ocr_shape import render_ocr  # noqa: E402  图形化 OCR 的识别与标注
+from core.loop_fold import fold_loops  # noqa: E402  ASR 卡带就地折叠
+from core.hallucination import strip_boilerplate  # noqa: E402  ASR 幻觉句剔除
+from core.hallucination import effective_chars  # noqa: E402  剔幻觉后的有效正文长度
+from core.hallucination import mentions_boilerplate  # noqa: E402  派生问句的污染过滤
 from core.textutil import ocr_lead  # noqa: E402
+from core.textutil import JUNK_MARKS, JUNK_TAIL, strip_junk_tail  # noqa: E402  标题平台尾巴（单源）
+from core.evidence import (  # noqa: E402  R36 单源判据 + 单源阈值
+    ocr_evidence_chars, has_verifiable_body,
+    MIN_SPEECH_CHARS, MIN_OCR_EVIDENCE,
+)
 from core.upload_gate import require_confirm  # noqa: E402
+
+# 阈值不再在本文件另写数字：与 evidence / abstain 共用同一个常量。
+# 低于这个数的口播基本是 ASR 幻觉句或纯音乐，任何据此生成的摘要都不可核验。
+NO_VERIFIABLE_MIN_CHARS = MIN_SPEECH_CHARS
+OCR_GUIDE_MIN_CHARS = MIN_OCR_EVIDENCE
 
 # ---------------------------------------------------------------- 切卷参数
 MAX_ENTRIES = 600          # 单卷条数上限：ima 的检索在大文件上会变钝，600 条是实测可用的量级
@@ -144,6 +166,20 @@ SLOT_GROUP = {slot: name for name, slot in GROUP_SLOT.items()}
 SLOT_BUY_TOOL = 17
 SLOT_OTHER = 20            # 装「条数不够单独建夹」的小领域，也留给以后的新平台溢出
 SLOT_REVIEW = 29           # 待复核隔离卷：幻觉/摘要抽检不合格的条目，不混入主卷
+# 【A17 切生产 2026-12-07】review/hold 弃权条目独立卷，进 ima 供用户在手机上自己判断。
+# 与 SLOT_REVIEW(29) 是两批：29 = 正文不可信的幻觉 suspect（不进 ima）；
+# 30 = 证据不足/模型没判的弃权（进 ima）。两批分开，综述索引都排除。
+SLOT_HOLD = 30
+# 【R50 2026-12-08】素材与图集：asset/keep 的兜底归宿。
+# 为什么必须有这一卷：asset 的判据是「读不出可核验正文」，而**不等于没内容**。
+# 实测 65 条真教程（吉他六线谱、摄影构图、编绳接线、壶铃九动作、PPT 模板、
+# 43 种代码动画）因为知识载体是画面，被判进 asset；而 asset 此前不进卷
+# ——等于从知识库里静默消失。这类内容读者要的是「看原图 + 目录可检索」，
+# 不需要可核验正文，所以独立成节，而不是硬塞进主卷冒充干货。
+# 【2026-12-09】标题/标签能判出领域的 asset 归到对应领域卷的「素材与图集」节，
+# 只有判不出领域的才落这个兜底卷；编号仍统一用 31 前缀，跨卷也认得出是素材。
+# **不纳入质检**（in_volume_where 默认不含 asset），否则会产生永远做不完的假待办。
+SLOT_GALLERY = 31
 SLOT_OVERVIEW = 10         # 综述与清单：自生长产出的主题综述卷（Q109）
 SLOT_TOOLS = 8             # 工具清单：跨条目聚合的「收藏里提到过的工具」（用户要求）
 # Q110 批次 F：简报文件（由 scripts/build_briefing.py 生成）。
@@ -181,6 +217,10 @@ GROUP_DESC = {
     "家居维修": "五金工具、下水电路、门窗墙面与家电拆装维修",
 }
 DESC_BUY_TOOL = "测评、开箱、平替、推荐、避坑、价格与链接"
+TITLE_GALLERY = "素材与图集"
+DESC_GALLERY = ("没有可核验正文、但内容本身有价值的条目：演奏示范、穿搭与壁纸、"
+                "操作演示、图表与模板截图。保留标题、摘要、画面文字与原图，"
+                "供翻阅与检索——「读不出字」不等于「没有内容」，所以不丢弃。")
 DESC_OTHER = "领域归属偏小众、样本还不足以单独建夹的内容"
 TITLE_OVERVIEW = "综述与简报"
 DESC_OVERVIEW = ("按主题（簇）自动生成的综述卷。主题由自生长流程维护："
@@ -252,15 +292,20 @@ def load_rows() -> list[dict]:
     store.ensure_seq(conn)  # Q59：稳定序号，一次性分配、只增不改
     items = conn.execute(
         "select uid, native_id, title, author, bucket, note_path, first_seen, "
-        "source_url, seq, media_kind from items"
-        # 价值过滤判定为 drop 的条目不进卷。漏这一句的后果不是「少几条」，
-        # 而是 load_content 拿不到正文、条目仍以空壳身份被 plan 进卷——
-        # 2026-12-05 实测导出卷里混进 700 条已 drop 条目（含大量游戏攻略）。
+        "source_url, seq, media_kind, decision_layer, decision_status from items"
+        # 【A17 切生产 2026-12-07】进卷口径从 keep_status 两态切到 decision_*：
+        #   core/keep  → 主卷（正式分类卷）
+        #   review/hold→ 30 弃权卷（进 ima，用户自己判断）
+        #   asset/keep → 有领域则进对应领域卷的素材小节，判不出领域进 31 素材与图集卷
+        #   excluded/drop → 不进卷（明确排除）
+        # 旧口径只认 keep_status!='drop'（2228 条），会把 937 条「生产 drop 但
+        # A17 判 hold」的条目挡在外面——那是切生产要救回的主体，必须放行。
+        # keep_status 仍保持两态不动（文档 §2.4 铁律：hold 不得写进生产字段），
+        # 守护的 filtered 终态 / pick 选条 / drop 排除全部不受影响。
         #
         # Q68（2026-12-05）：gone_at 非空的条目（用户取消收藏 / 视频被删）
         # 也不进卷——它们已经不在 ima 里了，继续出现就是「ima 里找不到的条目」。
-        # 库内记录保留（gone_at 只是标记），用户加回收藏会自动恢复。
-        " where (keep_status is null or keep_status != 'drop')"
+        f" where {store.in_volume_where('', include_asset=True)}"
         " and (gone_at is null or gone_at = '')"
     ).fetchall()
     conn.close()
@@ -293,6 +338,9 @@ def load_rows() -> list[dict]:
                 # media_kind 决定这条是「视频」还是「纯图文」——图文没有口播，
                 # 它的正文载体是画面 OCR，渲染时要分开处理（见 render_entry）
                 "media_kind": it["media_kind"] or "",
+                # 【A17 切生产】分流来源：core/keep→主卷，review/hold→弃权卷
+                "decision_layer": it["decision_layer"] or "",
+                "decision_status": it["decision_status"] or "",
                 # first_seen 是「我们抓到的时刻」，不是「用户收藏的时刻」。
                 # 抖音收藏页不暴露收藏时间，雪花 ID 推出来的发布时间又对不上，
                 # 所以只如实标注收录月份，不假装是发布时间。
@@ -343,10 +391,14 @@ def load_content() -> dict[str, dict]:
     conn.row_factory = sqlite3.Row
     out: dict[str, dict] = {}
 
+    # 【A17 切生产】与 load_rows 同口径：core/keep + review/hold 才取正文。
+    # 937 条「生产 drop 但 A17 判 hold」的条目有 521 条带正文/OCR，
+    # 若沿用 keep_status!='drop' 会让弃权卷变成空壳，用户手机上无从判断。
+    # 【R50】加 asset/keep：素材与图集卷也要正文（画面文字是它唯一的正文载体）。
     for row in conn.execute(
         "select native_id, source_url, author, bucket, media_kind, ocr_text,"
         " image_urls, cover_url from items"
-        " where (keep_status is null or keep_status != 'drop')"
+        f" where {store.in_volume_where('', include_asset=True)}"
         " and (gone_at is null or gone_at = '')"
     ):
         out[row["native_id"]] = {
@@ -373,7 +425,8 @@ def load_content() -> dict[str, dict]:
         " from transcripts t"
         " join items i on i.uid = t.uid"
         " where t.status='ok' and t.chars > 0"
-        " and (i.keep_status is null or i.keep_status != 'drop')"
+        " and ((i.decision_layer='core' and i.decision_status='keep')"
+        "      or (i.decision_layer='review' and i.decision_status='hold'))"
     ):
         slot = out.setdefault(row["native_id"], {})
         body = (row["polished"] or "").strip() or (row["text"] or "")
@@ -397,7 +450,7 @@ def load_content() -> dict[str, dict]:
     # 「只有摘要、没有正文」的条目 —— 摘要只能靠标题猜，等于假知识。
     for row in conn.execute(
         "select s.native_id, s.summary, s.points, s.value, s.tags, s.tools,"
-        " s.questions, s.concepts, s.evidence, s.faith_status"
+        " s.questions, s.concepts, s.evidence, s.faith_status, s.faith_note"
         " from summaries s join transcripts t on t.uid = s.uid"
         " where s.status='ok' and t.status='ok' and coalesce(t.chars,0) > 0"
         " and trim(coalesce(t.text,'')) != ''"
@@ -417,7 +470,25 @@ def load_content() -> dict[str, dict]:
             #   - 在条目上标「⚑ 摘要待核」，读者知道这段摘要要核对
             # 依据：全库 660+152 条 keep 且只带忠实度/纠错标记。
             # 幻觉标记（转录本身可疑）仍然隔离——那是正文不可信，性质不同。
-            slot["summary_warn"] = "摘要忠实度待核（可能写了原文没有的话）"
+            #
+            # 【2026-12-07 区分两种情况】「无有效口播」不是「摘要待核」——
+            # 那类条目的正文只有音乐/画面，摘要**全部来自标题推测**，
+            # 没有任何原文可核。一律写「待核」会让读者以为再核对一下就行，
+            # 实际是根本无据可查。两种情况必须给不同的话。
+            note = row["faith_note"] or ""
+            if "正文无有效口播" in note:
+                slot["summary_warn"] = (
+                    "本条无有效口播（以音乐/画面为主），摘要仅据标题推测，"
+                    "不宜当事实引用")
+                # 【2026-12-08】要点与 FAQ 同样是模型从标题编的——留着比删掉
+                # 更糟：实测 29 卷挂着「哪里可以找到明镜与点点栏目的其他内容？」
+                # 这类由 ASR 幻觉句衍生出来的问句，看起来像真内容。
+                # 无原文可核的字段一律不渲染，只保留标题与那句来源说明。
+                slot["questions"] = []
+                slot["points"] = ""
+                slot["value"] = ""
+            else:
+                slot["summary_warn"] = "摘要忠实度待核（可能写了原文没有的话）"
             # 转录层已经判过幻觉的话，suspect_reason 还在，保持隔离。
             # 这里只在「没有幻觉标记」时补一个轻量提示，不覆盖隔离理由。
             if not slot.get("suspect_reason"):
@@ -453,6 +524,35 @@ def load_content() -> dict[str, dict]:
         # 而 related_map 会拿它算「相关条目」——配饰内容被连到江湖故事上。
         # 真实标签在 row["tags"]（从标题 # 提的），不受影响。
         slot["tags"] = ""
+
+    # 【R35 2026-12-08】「有没有可核验正文」改由正文直接算，不再依赖
+    # faith_note 里是否写过「正文无有效口播」。存量实测还有 55 条
+    # faith=ok 的假摘要：正文剔除 ASR 幻觉句后不足 40 字，摘要全靠标题编
+    # （「出了山海关就别回头」那条甚至编出了作者名），旧判定只看 faith
+    # 状态就把它们放进主卷当事实；p5 的阈值规则只对新判定生效，存量没重判。
+    #
+    # 口径与判定侧同源（自检 Q123 守两边相等）：
+    #   ① 口播剔幻觉后 ≥40 字 → 有正文；
+    #   ② 否则画面文字导读 ≥20 有效字 → 有正文（图文/关键帧的知识在画面）；
+    #   ③ 两者都不够 → 无可核验正文，卷里只留标题 + 画面文字原文，
+    #      摘要 / 要点 / 问句 / 概念 / 工具一律不渲染（它们都是拿标题编的）。
+    #
+    # 图文条目上面已把口播清空，靠 ② 判；视频有关键帧文字时也走 ②，
+    # 不会误伤「没口播但截图里有教程步骤」的条目。
+    for native_id, slot in out.items():
+        speech = effective_chars(strip_boilerplate(slot.get("text") or "")[0])
+        # R36：判证据必须看 L1 原文（ocr_evidence_chars），不能拿 ocr_lead
+        # 的有损导读字数——后者会在「怎么办？？？」处提前收尾，实测误杀 8 条
+        # 有教程的干货（3 条已在 core/keep）。与 abstain / shadow 共用此函数。
+        ocr_chars = ocr_evidence_chars(slot.get("ocr") or "")
+        # R70：第三类证据源（画面标签清单）在 has_verifiable_body 内部单源判定
+        has_body = has_verifiable_body(speech, slot.get("ocr") or "")
+        slot["no_verifiable_body"] = not has_body
+        # 视频有画面文字但没有有效口播：摘要仍可对照画面，只是要提醒读者
+        # 别把「口播」当来源。图文本来就无口播，元信息已写明，不再重复提示。
+        slot["weak_speech"] = bool(
+            has_body and slot.get("media_kind") != "image"
+            and speech < NO_VERIFIABLE_MIN_CHARS and ocr_chars >= OCR_GUIDE_MIN_CHARS)
 
     conn.close()
     return out
@@ -606,12 +706,22 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
     """
     title = (row["title"].strip() or "（无标题）")
     lines = [f"### {no}｜{entry_format.short_title(title)}", ""]
+    # R45：提前算好「是否呈现模型派生内容」——元信息表的「依据」行也用它。
+    # R35：没有可核验正文时，摘要/要点/问句/概念/工具全是模型拿标题编的，
+    # 一律不渲染；标题、元信息表、画面文字原文、原图仍照常保留。
+    show_derived = not extra.get("no_verifiable_body")
 
     # R31：结论优先（渐进式披露）。元信息表是溯源用的，不该占第一屏；
     # 开头先给一句人话结论，读者忘了内容也能 3 秒看懂这条在讲什么。
     # 引用块是 ima 实测唯一稳定保留的容器（docs/ima-markdown-rendering.md）。
+    # R35：没有可核验正文时，这句「一眼结论」本身就是拿标题编的，
+    # 放在第一屏比摘要更误导——宁可留白，只给标题与来源说明。
     lead = entry_format.one_liner(extra.get("summary") or "")
-    if lead:
+    # R45：引导句超 120 字会被 one_liner 截断加「…」。此时若再让
+    # summary_after_lead 删整句，首句 120 字之后的内容就丢了（实测 6 条）。
+    # 标记截断，摘要区保留全文，宁可重复也不丢信息。
+    lead_truncated = lead.endswith("…")
+    if lead and not extra.get("no_verifiable_body"):
         lines += [f"> {lead}", ""]
 
     images = extra.get("images") or []
@@ -628,22 +738,80 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
     if extra.get("chars"):
         meta_rows.append(("口播", f"{extra['chars']} 字"))
     if extra.get("media_kind") == "image":
-        meta_rows.append(("形态", f"图文 {len(images)} 张（无口播，知识在画面里）"))
+        # R35：画面文字若是水印/碎片/乱码，就不能再写「知识在画面里」——
+        # 那是在替一段读不懂的 OCR 背书。如实说明只保留原图与标题。
+        shape = (f"图文 {len(images)} 张（无有效画面文字，仅保留原图与标题）"
+                 if extra.get("no_verifiable_body")
+                 else f"图文 {len(images)} 张（无口播，知识在画面里）")
+        meta_rows.append(("形态", shape))
     elif ocr:
         meta_rows.append(("形态", f"视频，画面文字 {len(ocr)} 字"))
     if not extra.get("chars") and not ocr:
         meta_rows.append(("形态", "仅标题与链接"))
-    if extra.get("suspect_reason"):
+    # 【2026-12-07 修】「状态」与「提示」分成两条正交信息，不再共用一条 elif 链。
+    #
+    # 原来 hold_reason / suspect_reason / number_warn / summary_warn 是 if-elif，
+    # 一条同时「弃权」又「摘要待核」的条目只显示「弃权待判断」，忠实度提示被吞。
+    # 实测 A 轮重判后有 50 条处于这种状态——读者完全看不到「这段摘要可能不忠实」。
+    #
+    # 语义上两者本就不同：
+    #   状态 = 这条在哪个卷、要不要人工拍板（互斥，只能有一个）
+    #   提示 = 内容里哪一块要核对（可叠加：数字漂移与摘要待核可能是两回事）
+    if extra.get("hold_reason"):
+        # 【A17 切生产】弃权条目：没有判死也没有放行，提示读者自己判断。
+        meta_rows.append(("状态", "⚑ 弃权待判断（证据不足，请你自己看）"))
+    elif extra.get("suspect_reason"):
         # Q92：正文里不写内部状态词（keep_status / transcripts / faith_status），
         # 读者只需要知道「这条待复核」，具体原因在控制台与库里查。
         meta_rows.append(("状态", "⚑ 待复核（内容待人工确认）"))
-    elif extra.get("number_warn"):
+
+    # 提示类信息合并成一行（同一行里用「；」分隔），避免元信息表出现
+    # 重复的「提示」label；两者可能同时成立（数字漂移 + 摘要待核）。
+    hints: list[str] = []
+    if extra.get("number_warn"):
         # R23：只有数字漂移的条目留主卷，标一句提示（不隔离）。
-        meta_rows.append(("提示", f"⚑ {extra['number_warn']}"))
-    elif extra.get("summary_warn"):
+        hints.append(extra["number_warn"])
+    # R35：正文层统一判定优先于 faith 判定历史。
+    # 注意 Q112：状态与提示必须正交，number_warn / summary_warn 一律独立
+    # append，绝不共用 elif 链——弃权卷里「既待判又摘要待核」的条目会丢提示。
+    if extra.get("no_verifiable_body"):
+        # 只有「本来挂着摘要、这一轮被隐去」的条目才需要强提示。全库约
+        # 700 条纯目录条目本来就没有摘要，元信息表的「形态」已经说明，
+        # 再逐条挂一遍「不宜当事实引用」只会把警示变成噪音（R35 排版反馈）。
+        if extra.get("summary"):
+            hints.append("本条无可核验正文（无有效口播，画面文字也不足以还原内容），"
+                         "原有摘要已隐去，仅保留标题与画面文字，不宜当事实引用")
+    elif extra.get("weak_speech"):
+        hints.append("本条无有效口播，内容以画面文字为准，摘要仅供参考")
+    # 旧文案来自 faith_note，与新提示语义重复；只有两者都没命中时才补，
+    # 但用独立 if 而不是 elif，保证「数字漂移 + 摘要待核」仍能同时显示。
+    if extra.get("summary_warn") and not (
+            extra.get("no_verifiable_body") or extra.get("weak_speech")):
         # 【2026-12-05】「keep 优先」：摘要被判不可信但正文可信的条目回主卷，
         # 在这里标一句让读者知道这段摘要要核对口播原文。
-        meta_rows.append(("提示", f"⚑ {extra['summary_warn']}"))
+        # R35：存量里 5 条图文条目被旧判定写成「摘要仅据标题推测」，但卷层
+        # 实算它们有整屏 OCR 干货（Mesh 组网教程 / 电影片单 / 吉他谱），
+        # 摘要其实来自画面文字——旧文案是错的，改成如实说明来源。
+        sw = extra["summary_warn"]
+        # 旧文案有两种写法：「正文无有效口播」（faith_note）与
+        # 「本条无有效口播」（卷层），统一按「无有效口播」匹配。
+        if "无有效口播" in sw:
+            sw = "内容以画面文字为准，摘要仅供参考"
+        hints.append(sw)
+    if hints:
+        meta_rows.append(("提示", "⚑ " + "；".join(hints)))
+    # R45-E：「摘要有出入以口播为准」从每条独立成行改为并入元信息表「依据」，
+    # 每条少一整行；口径不变，只是位置更该在的地方。
+    #
+    # R50：无有效口播的条目（素材与图集卷的主体）不能写「以口播原文为准」——
+    # 它根本没有口播，而 summaries.evidence 字段是摘要模型自报的，这种条目上
+    # 会写着「口播转录（已纠错）」，与「本条无有效口播」的提示直接打架。
+    # 按真实证据载体改写，读者才不会去找一段不存在的口播。
+    _no_speech = bool(extra.get("weak_speech") or extra.get("no_verifiable_body"))
+    if show_derived and extra.get("evidence") and not _no_speech:
+        meta_rows.append(("依据", f"{extra['evidence']}，摘要有出入以口播原文为准"))
+    elif show_derived and _no_speech:
+        meta_rows.append(("依据", "画面文字，摘要有出入以画面文字为准"))
     table = md_design.meta_table(meta_rows)
     if table:
         lines += table + [""]
@@ -666,28 +834,46 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
     #
     # 但它是给检索用的，不是给人读的——三个问题各占一段太占版面，
     # 压成一行（实测 ima 会把换行拆开，同段内多个问句更紧凑）。
-    compact_q = entry_format.compact_questions(extra.get("questions") or [])
-    if compact_q:
+    # 【2026-12-08】滤掉「沾到 ASR 幻觉句」的问句：模型会把幻觉句当内容
+    # 编出「哪里可以找到明镜与点点栏目的其他内容？」这种问法，它像人话、
+    # 却不是这条视频的语义，留着只会污染检索。
+    # R35：没有可核验正文时，问句/摘要/要点/概念/工具全是模型拿标题编的，
+    # 留着比删掉更糟（实测 29 卷挂着由 ASR 幻觉句衍生出来的问句）。
+    # 一律不渲染；标题、元信息表、画面文字原文、原图仍照常保留。
+    show_derived = not extra.get("no_verifiable_body")
+    raw_qs = [q for q in (extra.get("questions") or [])
+              if not mentions_boilerplate(q)]
+    compact_q = entry_format.compact_questions(raw_qs)
+    if compact_q and show_derived:
         lines += ["", f"可能问到：{compact_q}"]
 
-    if extra.get("summary"):
-        lines += ["", "讲了什么", "", extra["summary"]]
+    if extra.get("summary") and show_derived:
+        # R45：接上 summary_after_lead（此前写好从未调用）——引用块已给首句，
+        # 这里只渲染剩余句子，消除「同一句读两遍」。截断/无引导句时保留全文，
+        # 单句摘要返回空则整块不出现（不留空标题）。
+        rest = (entry_format.summary_after_lead(extra["summary"])
+                if lead and not lead_truncated else extra["summary"])
+        if rest:
+            lines += ["", "讲了什么", "", rest]
 
-    points = [p for p in (extra.get("points") or "").split("|") if p.strip()]
+    # 要点同样过滤：点里若直接复述了 ASR 幻觉句，不是这条视频的内容
+    points = [p for p in (extra.get("points") or "").split("|")
+              if p.strip() and not mentions_boilerplate(p)]
 
     # 步骤：教程类内容的要点常自带顺序标记（「方法一：…」「第一步…」），
     # 单列成表格比混在要点里好读。用户明确要求「步骤等等关键信息要显示」。
     steps = entry_format.extract_steps(points)
-    if steps:
+    if steps and show_derived:
         lines += ["", "步骤", ""] + entry_format.steps_table(steps)
         # 已经单列成步骤的要点，不再在「要点」里重复一遍
         rest_points = [p for p in points if not entry_format._STEP_PREFIX.match(p)]
         if rest_points:
-            lines += ["", "要点"] + md_design.bullet_list(rest_points)
-    elif points:
-        lines += ["", "要点"] + md_design.bullet_list(points)
+            # R45：要点最多 8 条，超出收成提示行（教程类十条八条不再撑爆条目）
+            lines += ["", "要点"] + md_design.bullet_list(rest_points, max_items=8)
+    elif points and show_derived:
+        lines += ["", "要点"] + md_design.bullet_list(points, max_items=8)
 
-    if extra.get("concepts"):
+    if extra.get("concepts") and show_derived:
         pairs = [
             f"{c.get('term')}：{c.get('def')}"
             for c in extra["concepts"]
@@ -695,13 +881,13 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
         ]
         if pairs:
             lines += ["", "概念"] + md_design.bullet_list(pairs)
-    if extra.get("value"):
+    if extra.get("value") and show_derived:
         # 用户决定「适合谁」字段保留（2026-12-05）。它是模型对
         # 「这条对谁有用」的归纳，原文往往不直说——标一句让读者
         # 知道这是归纳而不是原话。
         lines += ["", "适合谁", "",
                   f"{extra['value']}（模型归纳，原文未必直说）"]
-    if extra.get("tools"):
+    if extra.get("tools") and show_derived:
         # 工具表：工具名 + 在这条里用它做什么。挤成一句话时工具一多就成了一坨。
         tool_rows = entry_format.tools_table(extra["tools"])
         if tool_rows:
@@ -710,18 +896,27 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
     tags = row.get("tags") or []
     if tags:
         lines += ["", "标签", "", "、".join(tags)]
-    if extra.get("evidence"):
-        # 「以上摘要为模型归纳，核对请看口播原文」每条都写太长，
-        # 压成一句；标签已经说明了来源类型。
-        lines += ["", f"（{extra['evidence']}，摘要有出入以口播原文为准）"]
-        if extra.get("related"):
-            # Q94：相关条目带标题，读者不看正文也知道那是什么。
-            # 纯编号（#0527）等于让读者猜。
-            lines += ["", "相关条目"] + md_design.bullet_list(
-                [f"{rel['title']}　{rel['no']}" for rel in extra["related"]])
+    # R45-E：原「摘要有出入以口播为准」已从这里的独立行移入元信息表「依据」。
+    # 顺带修掉一个隐藏耦合：相关条目原本嵌在 evidence 的 if 里，
+    # 没有 evidence 的条目（约 3000 条）连相关条目一起被吞——提成独立条件。
+    if extra.get("related") and show_derived:
+        # Q94：相关条目带标题，读者不看正文也知道那是什么。
+        # 纯编号（#0527）等于让读者猜。
+        lines += ["", "相关条目"] + md_design.bullet_list(
+            [f"{rel['title']}　{rel['no']}" for rel in extra["related"]])
 
     if extra.get("text"):
-        body = extra["text"].strip()
+        raw_body = extra["text"].strip()
+        # R32（2026-12-07）：ASR 卡带的兜底折叠。源头参数已加 no_repeat_ngram_size，
+        # 存量能重转的也重转了（scripts/repair_transcripts.py）；剩下音频已删的
+        # 只能在这里折叠——否则读者要翻几十屏「每天每夜每天每夜…」。
+        body, loop_notes = fold_loops(raw_body)
+        # 2026-12-07：ASR 幻觉句剔除。whisper 在纯音乐/静音段会编出
+        # 「请不吝点赞 订阅 转发 打赏支持明镜与点点栏目」——这句进正文，
+        # 读者会以为视频里真有人这么说（实测 58 条命中，最长一篇 5170
+        # 字的国单盘点里夹了一句）。只删黑名单精确命中的串，不猜着删；
+        # 整条是否隔离由上游 halluc_status 决定，这里只管正文干净。
+        body, bp_hits = strip_boilerplate(body)
         truncated = len(body) > MAX_TRANSCRIPT
         if truncated:
             body = body[:MAX_TRANSCRIPT]
@@ -735,8 +930,21 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
         # ima 没有 → 预览失真。改成「可见引导段 + 引用块」（ima 实测保留），
         # 不再承诺折叠；本地预览按同一份 markdown 渲染，两边一致。
         spoken = split_paragraphs(entry_format.clean_body(body))
-        folded = md_design.collapsible(
-            f"口播原文（{extra['chars']} 字，以下为全文）", spoken)
+        # R45-B：引导语明确告诉读者「可跳过」——结论已在上方引用块给出。
+        # 没有引导句时（无可核验正文）不能说「结论见上」，改说「先看标题」。
+        skip_hint = "可跳过，结论见上" if lead else "可跳过，先看标题"
+        head_txt = f"口播原文（{extra['chars']} 字 · {skip_hint}）"
+        # 一处以上噪音才说明；两处都命中时并列，别让后一个覆盖前一个
+        # （R32 教训：if-elif 链曾把弃权卷的忠实度提示整条吞掉）。
+        trim_notes = []
+        if loop_notes:
+            trim_notes.append(f"{len(loop_notes)} 处录音卡带已折叠")
+        if bp_hits:
+            trim_notes.append(f"{bp_hits} 处 ASR 幻觉句已剔除")
+        if trim_notes:
+            head_txt = (f"口播原文（原文 {extra['chars']} 字；"
+                        f"{'、'.join(trim_notes)} · {skip_hint}）")
+        folded = md_design.collapsible(head_txt, spoken)
         lines += ["", folded if folded else "口播原文", ""]
         if truncated:
             lines += ["", f"（原文共 {extra['chars']} 字，此处截断至 {MAX_TRANSCRIPT} 字）"]
@@ -781,7 +989,8 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
                 lines += [f"> {graphic_hint}", ""]
             # 关键帧的模板格式（「画面」/「文字」）是给模型看的，
             # 改写成读者能扫的形式：画面 N + 描述 + 画面上的文字。
-            lines += [entry_format.humanize_keyframes(entry_format.clean_body(body))]
+            lines += [entry_format.humanize_keyframes(
+                entry_format.clean_body(body), hint=graphic_hint)]
 
     # 原图：**内嵌**成 markdown 图片（Q91 之外的补充——用户明确要求图片出现在
     # md 里）。以前只给链接，ima 打开是一串网址，图片不会显示。
@@ -935,9 +1144,14 @@ class Folder:
 # 于是标题尾部挂上「……版本过低，升级后可展示全部信息」。
 # 292 条踩中这个，但前半截是真实内容（显卡散热、混音插件、吉他教学），
 # 所以只剥后缀不丢条目——整条丢掉等于白扔近 300 条干货。
-JUNK_TAIL = re.compile(r"[.…·\s]*版本过低[，,、]?\s*升级后可展示全部信息.*$")
-JUNK_MARKS = ("版本过低", "升级后可展示", "请升级", "当前版本不支持")
-SHORT_TITLE = 4
+#
+# 【2026-12-10】规则已提到 core.textutil：卷面展示与摘要生成必须共用同一份，
+# 否则摘要输入会带着垃圾尾巴（实测 4 条写进摘要）。此处只 import，不再定义。
+# 【2026-12-09 19:30】4 → 2：用户拍板让「练成了」「愿爱无忧」两条短标题
+# asset 进卷。全库受影响的恰好 3 条（len 3~4），无 1~2 字标题，降到 2 后
+# 3 条全部进卷（2 条进 31 兜底、1 条进 30 弃权），junk 清零。自检无白名单
+# 断言写死旧值（全库 grep SHORT_TITLE/标题过短 仅本文件与 archive）。
+SHORT_TITLE = 2
 
 
 def clean_row(row: dict) -> str:
@@ -978,6 +1192,8 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
         for g in GROUP_SLOT
     }
     folders[SLOT_BUY_TOOL] = Folder(SLOT_BUY_TOOL, NAME_BUY_TOOL, DESC_BUY_TOOL)
+    # 素材与图集（R50）：asset/keep 的兜底归宿；有领域的素材会归到对应领域卷。
+    folders[SLOT_GALLERY] = Folder(SLOT_GALLERY, TITLE_GALLERY, DESC_GALLERY)
     # 待归类卷（2026-12-05 用户要求：「判不出领域的干货先把不确定的放一边」）
     # 此前这批条目直接进 inbox（只在本地留个清单），不进任何卷 → 内容等于丢了。
     # 现在给它们一卷：分类器判不出领域，但内容本身是干货（实测 262 条里有
@@ -995,6 +1211,15 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
         "自动质检标记的待复核条目（转录疑似幻觉、纠错数字漂移、摘要忠实度抽检不合格）。"
         "标记不删除，人工逐条确认后：没问题就把 items/transcripts 的标记状态改回，"
         "下次重建自然回主卷；有问题直接 keep_status 改 drop。",
+        platform="",
+    )
+    # 【A17 切生产】弃权卷：A17 判 review/hold 的条目（证据不足 / 模型没判 /
+    # 灰区弃权），跟 29 卷的「正文不可信」是两批。这批进 ima，用户自己判断。
+    folders[SLOT_HOLD] = Folder(
+        SLOT_HOLD, "弃权待判断",
+        "A17 价值过滤弃权的条目：证据不足、模型没有判定，或处于灰区。"
+        "没有判死也没有放行——放在这里供你自己在手机上浏览判断；"
+        "认为有价值就到控制台标保留，认为没价值就标排除。",
         platform="",
     )
 
@@ -1018,6 +1243,33 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
         # 隔离进待复核卷，绝不混入主卷（ima 不可删，投错就是永久污染）
         if extra.get("suspect_reason"):
             folders[SLOT_REVIEW].entries.append((row, extra))
+            continue
+
+        # 【R50 2026-12-08】素材层进卷：asset/keep 的判据是「读不出可核验正文」，
+        # 不是「没内容」。它不能冒充主卷干货，但也不该消失——保留标题/摘要/
+        # 画面文字/原图，单列成「素材与图集」节。
+        # 【2026-12-09】归卷层按标题/标签判出的领域归到对应领域卷；
+        # 判不出领域时才落 31 兜底卷。判定层口径与「摘要不能自证」均不受影响。
+        # 放在 suspect 之后：一条既 suspect 又是 asset 的，正文不可信优先隔离。
+        if (row.get("decision_layer") == "asset"
+                and row.get("decision_status") == "keep"):
+            domains = (row.get("_cls") or {}).get("domains") or []
+            group = DOMAIN_GROUP.get(domains[0]) if domains else ""
+            target = folders.get(GROUP_SLOT.get(group, -1))
+            if target is not None:
+                row["_asset_in_domain"] = True
+                row["_asset_group"] = group
+                target.entries.append((row, extra))
+            else:
+                folders[SLOT_GALLERY].entries.append((row, extra))
+            continue
+
+        # 【A17 切生产】review/hold 弃权分流：与 suspect 是两批，进 ima 供用户判断。
+        # 放在 suspect 之后——一条既 suspect 又 hold 的条目，正文不可信优先，
+        # 归 29 卷（不进 ima），不重复出现。
+        if row.get("decision_layer") == "review" and row.get("decision_status") == "hold":
+            extra["hold_reason"] = True
+            folders[SLOT_HOLD].entries.append((row, extra))
             continue
 
         # 判据只有一个：领域判得出来吗。领域判不出才进「待归类」。
@@ -1045,18 +1297,30 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
         else:
             target.entries.append((row, extra))
 
-    # 小组并进 19：与其让 8 条户外独占一个夹、检索时永远命中不到，不如先合流
+    # 小组并进 20：与其让 8 条户外独占一个夹、检索时永远命中不到，不如先合流。
+    # 【2026-12-09 18:55 修正】门槛看「正常条目 + 本领域素材」总数。
+    # 只看正常条目是错的：体育正常 23 条 + 素材 9 条 = 32，本该独立成 19 卷，
+    # 却因只数正常条目（23 < 25）被并进 20-其他；结果是 19 卷只剩 9 条素材、
+    # 20 卷塞 23 条真体育——用户看到「体育 9 条能分类、23 条进其他」即此 bug。
+    # 素材是按标题归到本领域的真实内容，算进「这个领域够不够单独成卷」天经地义。
     demoted: list[Folder] = []
     for slot, folder in list(folders.items()):
-        if slot in (SLOT_REVIEW, SLOT_UNSORTED):
-            # 待复核是隔离夹，待归类是「分类待定」的暂存夹——两者都不是「小领域」，
+        if slot in (SLOT_REVIEW, SLOT_HOLD, SLOT_UNSORTED, SLOT_GALLERY):
+            # 待复核/弃权是隔离夹，待归类是「分类待定」的暂存夹——都不是「小领域」，
             # 不能因为条目少就并进 20-其他：并进去以后没人看得出哪些是分类没判出来的。
             # R29 实测：模型兜底后待归类只剩 24 条，被并进 20 卷，等于分类欠账被藏起来了。
+            # 素材与图集同理：它按「能否判出领域」成卷，与领域大小无关。
             continue
-        if folder.count and folder.count < group_slot_min(SLOT_GROUP.get(slot, "")):
-            demoted.append(folder)
-            spill.extend(folder.entries)
-            del folders[slot]
+        normal = [pair for pair in folder.entries if not pair[0].get("_asset_in_domain")]
+        assets = [pair for pair in folder.entries if pair[0].get("_asset_in_domain")]
+        # 门槛按总数判；真被降级时只搬正常条目，素材留原夹（对存量素材零迁移）。
+        if normal and len(normal) + len(assets) < group_slot_min(SLOT_GROUP.get(slot, "")):
+            spill.extend(normal)
+            if assets:
+                folder.entries = assets
+            else:
+                demoted.append(folder)
+                del folders[slot]
 
     if spill:
         other = Folder(SLOT_OTHER, "其他", DESC_OTHER)
@@ -1064,13 +1328,17 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
         folders[SLOT_OTHER] = other
 
     # 卷内排序：先按用途分节（教程 → 工具 → 购物 → 未标注 → 灵感娱乐），
-    # 节内「有正文优先 + 同作者相邻」。作者聚拢能让检索一次命中同一人的系列内容。
+    # 归到领域卷的素材排在最后单列一节；节内「有正文优先 + 同作者相邻」。
+    # 作者聚拢能让检索一次命中同一人的系列内容。
     # Q59：条目编号 = 领域号-稳定 seq（如 12-0417），与排序位置解耦——
-    # 插入新条目只影响它自己，其余编号零变化。
+    # 插入新条目只影响它自己，其余编号零变化。素材即使跨卷也保持 31 前缀。
     ordered = sorted(folders.values(), key=lambda f: f.slot)
     for folder in ordered:
         folder.entries.sort(
             key=lambda pair: (
+                1 if pair[0].get("_asset_in_domain") else 0,
+                ((pair[0].get("_cls") or {}).get("domains") or [""])[0]
+                if pair[0].get("_asset_in_domain") else "",
                 INTENT_SECTIONS.index(pair[0]["_cls"]["intent"])
                 if pair[0]["_cls"]["intent"] in INTENT_SECTIONS else 99,
                 0 if (pair[1].get("text") or pair[1].get("ocr")) else 1,
@@ -1078,7 +1346,10 @@ def plan(rows: list[dict], content: dict[str, dict]) -> tuple[list[Folder], list
                 pair[0].get("title") or "",
             )
         )
-        nos = [f"{folder.slot:02d}-{row['seq']:04d}" for row, _ in folder.entries]
+        nos = [
+            f"{SLOT_GALLERY if row.get('_asset_in_domain') else folder.slot:02d}-{row['seq']:04d}"
+            for row, _ in folder.entries
+        ]
         # 相关条目按标签重叠算好后，翻译成稳定编号注入（Q59：按编号引用
         # 不再随位置漂移，插入新条目后旧引用仍指向原条目）
         rmap = related_map(folder.entries)
@@ -1137,15 +1408,23 @@ def build_overview_folder(folders: list[Folder], conn: sqlite3.Connection) -> Fo
     # 待复核条目仍在本地 29-待复核-*.md 里复核，只是不进 ima 的综述索引。
     number_of: dict[str, tuple[int, str]] = {}
     for f in folders:
-        if f.slot == SLOT_REVIEW:
+        # 【A17 切生产】29 待复核(不进 ima)、30 弃权(进 ima 但用户拍板综述排除两批)
+        # 都不给综述编号——避免索引指向「综述读起来不像答案」的隔离内容。
+        # 【R50】31 素材与图集同理排除：它的条目进不了主题簇（topic_entries 只收
+        # 主卷），给了编号也指不到任何主题，反而让索引里出现孤立编号。
+        # 归到领域卷的素材也按同一口径排除——卷位置变了，素材身份没变。
+        if f.slot in (SLOT_REVIEW, SLOT_HOLD, SLOT_GALLERY):
             continue
         for row, _ in f.entries:
+            if row.get("_asset_in_domain"):
+                continue
             number_of[row["uid"]] = (f.slot, f"{f.slot:02d}-{row['seq']:04d}")
 
     # 与上面同一把尺子：只收录**确实会进 ima 主卷**的条目。
     # 判据 = 在 number_of 里（说明它落在某个正常分类夹里）。
     review_uids = {
-        row["uid"] for f in folders if f.slot == SLOT_REVIEW for row, _ in f.entries
+        row["uid"] for f in folders if f.slot in (SLOT_REVIEW, SLOT_HOLD)
+        for row, _ in f.entries
     }
 
     rows = conn.execute(
@@ -1155,7 +1434,7 @@ def build_overview_folder(folders: list[Folder], conn: sqlite3.Connection) -> Fo
         " from topic_entries e join items i on i.uid = e.uid"
         # 已 drop 的条目不进综述索引：ima 不可删，索引里挂一条判废的条目
         # 就是永久污染。topic_grow.purge_dropped 会清，但这里是最后一道闸。
-        " where i.keep_status is null or i.keep_status != 'drop'"
+        " where " + store.in_volume_where('i')
     ).fetchall()
     by_topic: dict[int, list] = {}
     for r in rows:
@@ -1327,10 +1606,14 @@ def overview_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
         "按编号去对应分类卷里搜即可。",
         "",
     ]
+    # R45-H：原 `- 编号　标题` 的 `- ` 会被 ima 剥掉，几十行挤成裸行墙。
+    # 改用实测保留的表格（与分类卷卷尾索引一致，编号/标题两列）。
+    head.append("| 编号 | 标题 |")
+    head.append("|---|---|")
     for row, _, no, _ in blocks:
         item_title = (row["title"].strip() or "（无标题）")
         short = item_title[:40] + ("…" if len(item_title) > 40 else "")
-        head.append(f"- {no}　{short}")
+        head.append(f"| {no} | {short.replace('|', '｜')} |")
     # 【2026-12-05】`---` 分隔线在 ima 里会变成空行（实测），所以不用。
     head += ["",
              f"共 {len(blocks)} 条 · 生成于 {now:%Y-%m-%d %H:%M} · 源：抖音收藏", ""]
@@ -1372,6 +1655,26 @@ def volume_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
         "",
     ]
 
+    # R45-G：规模表后置到分节速览之后——第一屏先回答「这卷讲什么」，
+    # 而不是「多少条」；规模信息仍在同一卷头，位置下移不影响检索。
+
+    # 分节速览：短到一眼扫完，告诉读者这卷里有什么
+    sections: list[tuple[str, int]] = []
+    for row, _, _, _ in vol["blocks"]:
+        label = volume_section_label(row)
+        if not sections or sections[-1][0] != label:
+            sections.append((label, 1))
+        else:
+            sections[-1] = (label, sections[-1][1] + 1)
+    if sections:
+        head.append("## 分节速览")
+        head.append("")
+        for idx, (label, n) in enumerate(sections):
+            # R45-F：「数字 + 全角空格」是纯文字，ima 保留；
+            # 原「· 一、」的顿号序号在 ima 里层次感弱。
+            head.append(f"{idx + 1}　{label}（{n} 条）")
+        head.append("")
+
     stat_rows = [("条目数", f"{len(vol['blocks'])} 条")]
     if body_count:
         stat_rows.append(("有口播全文", f"{body_count} 条"))
@@ -1381,33 +1684,16 @@ def volume_markdown(folder: Folder, vol: dict, total_vols: int) -> str:
     stat_rows.append(("分类", folder.title))
     head += md_design.meta_table(stat_rows) + [""]
 
-    # 分节速览：短到一眼扫完，告诉读者这卷里有什么
-    sections: list[tuple[str, int]] = []
-    for row, _, _, _ in vol["blocks"]:
-        intent = row["_cls"]["intent"]
-        label = INTENT_SECTION_CN.get(intent, intent)
-        if not sections or sections[-1][0] != label:
-            sections.append((label, 1))
-        else:
-            sections[-1] = (label, sections[-1][1] + 1)
-    if sections:
-        head.append("## 分节速览")
-        head.append("")
-        for idx, (label, n) in enumerate(sections):
-            head.append(f"· {'一二三四五六七八九十'[min(idx, 9)]}、{label}　{n} 条")
-        head.append("")
-
     parts = ["\n".join(head)]
     current = None
     section_no = 0
     for row, _, _, block in vol["blocks"]:
-        intent = row["_cls"]["intent"]
-        if intent != current:
+        label = volume_section_label(row)
+        if label != current:
             # 同一个用途跨卷时，第二卷开头会再起一次标题，标「续」更清楚
             section_no += 1
-            label = INTENT_SECTION_CN.get(intent, intent)
             parts.append(f"\n## {'一二三四五六七八九十'[min(section_no - 1, 9)]}、{label}\n")
-            current = intent
+            current = label
         parts.append(block)
 
     # ---------------------------------------------------------------- 卷尾索引
@@ -1655,9 +1941,10 @@ def sync_volumes(
         if only and only not in folder.name:
             continue
 
-        # 待复核卷不进 ima：这些条目是质检判定为不可信的内容（疑似幻觉、
-        # 数字漂移、摘要不忠实）。ima 的语义检索是全库范围的，混进去会污染
-        # 正常答案。复核在本机控制台做（Q79 的 /api/review），不需要在 ima 看。
+        # 只有 29 待复核卷不进 ima：这些条目是质检判定为不可信的内容（疑似幻觉、
+        # 摘要不忠实）。ima 的语义检索是全库范围的，混进去会污染正常答案。
+        # 【A17 切生产】30 弃权卷照常投递（用户 13:05 拍板接受检索稀释）——
+        # 那是「证据不足」不是「正文不可信」，与 29 是两批，不能用同一把尺子跳。
         # 本地 md 照常生成（main 里的 export 分支独立），复核时仍可读。
         if folder.slot == SLOT_REVIEW:
             print(f"  - 跳过「{folder.folder_name}」"

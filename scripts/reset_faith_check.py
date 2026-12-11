@@ -35,6 +35,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from core import store  # noqa: E402  进卷口径唯一来源（A17）
 
 ROOT = Path(__file__).resolve().parents[1]
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
@@ -76,12 +77,12 @@ def main() -> int:
     }
     # 修正后口径下的待检量
     pending_now = conn.execute(
-        """
+        f"""
         select count(*) from summaries s
         join transcripts t on t.uid=s.uid and t.status='ok' and t.chars>0
         join items i on i.uid=s.uid
         where s.status='ok' and (s.faith_status='' or s.faith_status is null)
-          and coalesce(i.keep_status,'')!='drop'
+          and {store.in_volume_where('i')}
         """
     ).fetchone()[0]
     conn.close()

@@ -69,7 +69,7 @@ def load_candidates(conn: sqlite3.Connection) -> list[dict]:
     out: list[dict] = []
     for row in conn.execute(
         "select uid, native_id, seq, title, media_kind, ocr_text, keep_status, keep_reason "
-        " from items where keep_status is null or keep_status != 'drop'"
+        " from items where " + store.in_volume_where('')
     ):
         ocr = (row["ocr_text"] or "")
         summary = summaries.get(row["native_id"], "")

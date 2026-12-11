@@ -84,12 +84,15 @@ def collect_counts(conn: sqlite3.Connection) -> dict[str, int]:
             select count(*) from items
             where (keep_status='' or keep_status is null)
               and transcript_status in ('not_requested','ok','empty')"""),
-        "待忠实度抽检": _scalar(conn, """
+        # 【2026-12-07】改与守护同口径（进卷）。原来这里还是 keep_status!='drop'，
+        # 而 faithfulness_check.pending_count 已切成进卷口径 → 面板与守护报的
+        # 不是同一个数，看面板会以为「守护漏跑了」。
+        "待忠实度抽检": _scalar(conn, f"""
             select count(*) from summaries s
             join transcripts t on t.uid=s.uid and t.status='ok' and t.chars>0
             join items i on i.uid=s.uid
             where s.status='ok' and (s.faith_status='' or s.faith_status is null)
-              and coalesce(i.keep_status,'')!='drop'"""),
+              and {store.in_volume_where('i')}"""),
         "待关键帧": _scalar(conn, """
             select count(*) from items i
             where i.media_kind='video' and i.transcript_status='ok'
@@ -98,12 +101,12 @@ def collect_counts(conn: sqlite3.Connection) -> dict[str, int]:
         "已转录": _scalar(conn, "select count(*) from items where transcript_status='ok'"),
         "已摘要": _scalar(conn, "select count(*) from summaries where status='ok'"),
         "价值过滤剔除": _scalar(conn, "select count(*) from items where keep_status='drop'"),
-        "待复核": _scalar(conn, """
+        "待复核": _scalar(conn, f"""
             -- 必须去重：同一条目既可能判摘要忠实度 suspect、又可能判转录幻觉
             -- suspect。原实现是两条 count 相加，同一 uid 被算两次，面板显示
             -- 1015 而复核队列只有 981，人一对账就发现「数不准」。
             select count(*) from items i
-            where coalesce(i.keep_status, '') != 'drop'
+            where {store.in_volume_where('i')}
               and (
                 exists (select 1 from summaries s
                         where s.uid = i.uid and s.status = 'ok'

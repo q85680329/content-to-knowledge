@@ -312,11 +312,11 @@ def cmd_enrich_plan(args: argparse.Namespace) -> int:
         # 已转录、已 drop 的条目会被反复塞回队列。
         closed = store.close_finished_enrich(conn)
         rows = conn.execute(
-            """
+            f"""
             select uid, platform, native_id from items
             where transcript_len = 0
               and transcript_status in ('not_requested', 'failed')
-              and (keep_status is null or keep_status != 'drop')
+              and {store.in_volume_where('')}
             order by observed_at desc
             limit ?
             """,

@@ -67,6 +67,10 @@ MIN_CHARS = 50            # 输出短于这个判失败
 RATIO_LOW, RATIO_HIGH = 0.80, 1.30   # 长度比安全带
 EN_TOKEN_KEEP = 0.5       # 英文词保全率下限，低于这个判 rejected
 
+# polish_note 里以这些前缀开头的段属于「确定性正向修正」，不算数字漂移，
+# 不能当 suspect 隔离（2026-12-07：数量词纠回与术语纠正同性质）。
+_NOTE_NOT_DRIFT = ("术语纠正", "数量词纠回")
+
 PROMPT = """下面是一段语音识别（ASR）的中文口播，错字很多：专有名词被听错、没有标点、混着繁体字。
 
 {anchor}
@@ -277,6 +281,14 @@ def build_term_hint(text: str) -> str:
 
 def build_prompt(text: str, tags: list[str], title: str) -> str:
     term_hint = build_term_hint(text)
+    # 【2026-12-07 标题锚点】标题是用户自己写的，比 ASR 可靠。
+    # 实测「20 个工具」被纠错成「2 个」、「十佳」被听成「释迦个人」，
+    # 错误再扩散进摘要 → 忠实度/数字漂移连环报警。锚点明确禁止改数值与专名。
+    # 开源实践：RLLM-CF 三阶段与 Whisper 后处理模板都要求「保留数字、
+    # 无法确定就返回原文」；ASR-EC Benchmark 实测无条件 LLM 纠错反而抬高 CER。
+    from core.title_anchor import title_anchor_line
+    title_anchor = title_anchor_line(title)
+
     # 标签是最可靠的锚点：用户自己打的词就写在那儿，等于告诉模型「这段话里该出现什么」
     anchors = [t for t in tags if 1 < len(t) <= 20][:12]
     if anchors:
@@ -285,14 +297,20 @@ def build_prompt(text: str, tags: list[str], title: str) -> str:
             + "\n（这些正是原文里出现过的产品名或主题词，被 ASR 听成了别的样子。"
             + "仅供你判断哪些词该被纠正回来，绝对不要把这段参考资料写进你的输出。）"
         )
+        if title_anchor:
+            anchor_line += "\n" + title_anchor
         return PROMPT.format(anchor=anchor_line, term_hint=term_hint, text=text)
     # 没有标签时退回标题：标题里的英文词通常就是产品名
     title_en = re.findall(r"[A-Za-z][A-Za-z0-9._+-]{2,}", title or "")
-    if title_en:
-        anchor_line = ("【参考资料·不要输出】这段视频谈到的产品/工具有："
-                       + "、".join(dict.fromkeys(title_en))[:200]
-                       + "\n（仅供你判断哪些词该被纠正回来，绝对不要写进你的输出。）")
-        return PROMPT.format(anchor=anchor_line, term_hint=term_hint, text=text)
+    if title_en or title_anchor:
+        parts = []
+        if title_en:
+            parts.append("【参考资料·不要输出】这段视频谈到的产品/工具有："
+                         + "、".join(dict.fromkeys(title_en))[:200]
+                         + "\n（仅供你判断哪些词该被纠正回来，绝对不要写进你的输出。）")
+        if title_anchor:
+            parts.append(title_anchor)
+        return PROMPT.format(anchor="\n".join(parts), term_hint=term_hint, text=text)
     return PROMPT_NO_TAGS.format(term_hint=term_hint, text=text)
 
 
@@ -561,12 +579,49 @@ def main() -> int:
             counts[status] += 1
             done_n += 1
 
+            # 【2026-12-07 修】force 重跑时若新稿被拒/失败，保留旧 polished，
+            # 不能写空——原来 ok 的纠错稿是资产，被一次采样波动（temperature=0.2
+            # 不为 0，同一条两次结果可能一 ok 一 rejected）清成空串就是纯损失。
+            # 非 force（正常流水线）时旧稿本就为空，逻辑不受影响。
+            old_polished = (row.get("polished") or "").strip()
+            if status != "ok" and old_polished:
+                kept_note = (row.get("polish_note") or "").strip()
+                note = (kept_note + " ｜ " if kept_note else "") + \
+                    f"[force重跑{status}，保留旧稿：{note[:60]}]"
+                text = old_polished
+                # status 保持 rejected 记账（反映本次模型判定），但库里留旧稿。
+                # 用 polish_status='ok' 写回，避免把已 ok 的资产降级。
+                write_status = "ok"
+            else:
+                write_status = status
+            # 【G9 2026-12-07】LLM 纠错会把被偏置抖坏的量词「改得更通顺」：
+            # 实测标题「16 万星」→ ASR「16 万新」→ LLM「16 万个新」（自己补了
+            # 个「个」）。用标题做确定性纠回，判据见 core/quantity_fix.py。
+            if status == "ok" and text:
+                from core.quantity_fix import fix_quantity_near_homophone
+                fixed, q_fixes = fix_quantity_near_homophone(
+                    row.get("title") or "", text)
+                if q_fixes:
+                    text = fixed
+                    note = ((note + " ｜ ") if note else "") + \
+                        "数量词纠回：" + "；".join(q_fixes)
             conn.execute(
                 "update transcripts set polished=?, polish_status=?, polish_model=?, polish_note=?"
                 " where uid=?",
-                (text, status, MODEL, note, row["uid"]),
+                (text, write_status, MODEL, note, row["uid"]),
             )
-            if status == "ok" and note:
+            # 【2026-12-07 修2】只认 numeric_drift 的真漂移文案才算 suspect。
+            # 「术语纠正 N 处」是确定性的正向修正（把音近错写改对），不是漂移；
+            # 「数量词纠回」同理（按标题把被偏置抖坏的量词改回来）。
+            # 原实现把整个 note 塞进「数字漂移：」flag，导致纯术语纠正条目被
+            # 误标 suspect、主卷挂出「个别数字经纠错调整」的误导提示。
+            # numeric_drift 的返回值用「；」连接多段、术语纠正用「｜」拼接，
+            # 按「｜」分段剥掉这些修正段，剩下的才是真漂移。
+            drift_part = "｜".join(
+                seg for seg in (note or "").split("｜")
+                if seg and not seg.startswith(_NOTE_NOT_DRIFT)
+            )
+            if status == "ok" and drift_part:
                 # 数字漂移 → suspect 进人工复核清单。
                 #
                 # 这里必须【合并】而不是覆盖原有的 halluc_note：
@@ -589,9 +644,13 @@ def main() -> int:
                             old_review = [str(r) for r in (old.get("review") or [])]
                     except (json.JSONDecodeError, TypeError):
                         old_flags = [str(row_note[0])[:200]]  # 非严格 JSON：原文留证
-                drift_flag = f"数字漂移：{note}"
+                drift_flag = f"数字漂移：{drift_part}"
+                # 【2026-12-07 修3】force 重跑同一条会反复累加相同 flag
+                # （实测一条出现 3 条一模一样的「数字漂移：…」）。去重。
+                if drift_flag not in old_flags:
+                    old_flags.append(drift_flag)
                 merged = json.dumps(
-                    {"flags": old_flags + [drift_flag], "review": old_review[:6]},
+                    {"flags": old_flags, "review": old_review[:6]},
                     ensure_ascii=False,
                 )
                 conn.execute(

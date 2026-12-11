@@ -300,8 +300,14 @@ def split_by_figure(text: str) -> list[tuple[str, str]]:
         return [("", text)]
 
     # 统一成一个切分模式：两种图注都是「行首的 [xxx]」
+    # 两个坑都要避开：
+    # 1) 图注必须放**捕获组**——`re.split` 只把捕获组的内容留在结果里，
+    #    写成 `(?:...)` 的话图注被整个丢弃，下面的 is_marker 永远判 False，
+    #    label 恒为空（多图条目全部显示成「该图」）。
+    # 2) 前导空白只能写 `[ \t]*`——`\s*` 在 MULTILINE 下会吞掉行前的换行。
+    # 实测（2026-12-07，vintage 店铺 3 图那条）：两个坑叠在一起，3 个图注全丢。
     marker = re.compile(
-        r"^\s*(?:\[图\s*\d+\s*\.\s*[a-zA-Z0-9]+\]|\[关键帧\][^\n]*)",
+        r"^[ \t]*(\[图\s*\d+\s*\.\s*[a-zA-Z0-9]+\]|\[关键帧\][^\n]*)",
         re.M)
     parts = marker.split(text)
     if len(parts) < 3:
@@ -446,7 +452,7 @@ def graphic_note(shape: OcrShape, image_count: int) -> str:
         return ""
     where = "原图" if image_count else "图片链接"
     n = len(shape.graphic_blocks)
-    scope = "整条内容" if shape.is_graphic else f"{n} 张图"
+    scope = "整条内容" if shape.is_graphic else f"其中 {n} 张图"
     # 不用 **强调**：实测 ima 会剥掉粗体标记，留着只是噪音。
     return (
         f"⚠ 这{scope}的主体是图形/图示（{shape.kind}），"
@@ -454,6 +460,114 @@ def graphic_note(shape: OcrShape, image_count: int) -> str:
         f"（横纵位置、左右对应关系已丢失，无法还原成可读的谱面/图表）。"
         f"下面只保留了能读出的文字，完整信息请看{where}。"
     )
+
+
+# ---------------------------------------------------------------- 标签流收敛（R32）
+# 2026-12-07 用户第二次指出同一处（vintage 店铺分享，744 字 OCR）：
+# 「为什么还有竖着排列占这么长位置的内容」。病灶不在图形判定——那是
+# **一行一个短标签**的截图（店铺主页 / 商品卡 / 软件列表）：行数二三十，
+# 每行只有 2~8 字，没有句读，被判成「普通文本」后原样照录，在卷里排成
+# 一根竖条，占满一屏只传递了十来个词。
+#
+# 处理原则仍是 L1「不删字、不改字」：只把「OCR 的伪分行」按原顺序合并成
+# 少数几行，用 ` · ` 分隔，保留全部字词与先后次序，换行信息本来就是
+# 版面丢失后的产物、不承载语义。判定条件刻意收窄，正常段落一行不动。
+
+LABEL_JOINER = " · "
+LABEL_LINE_MAX = 200      # 合并后单行上限（自检 H6 是 240）
+LABEL_HINT = ("（该图为截图/界面，OCR 读出的是零散标签，"
+              "已按出现顺序合并；原排版请看原图）")
+# 谱面帧不能套上面那句：它的「零散标号」是音符与弦位，不是界面控件。
+# 实测「喜剧之王」一帧里前半句写着「截图/界面、零散标签」，后半句写着
+# 「本帧属吉他谱/简谱」，同一屏自相矛盾，读者不知道这是软件还是谱。
+SCORE_HINT = ("（该图为谱面截图，OCR 读出的是调号、速度、曲名等元信息；"
+              "音符的弦位与节拍已失真，请看原图）")
+
+
+def is_label_stream(lines: list[str], allow_prose: bool = False) -> bool:
+    """一段 OCR 行是不是「一行一个短标签」（截图/界面/商品卡）。
+
+    阈值来自本条的实测分布（37 行、平均 5.6 字、无句读），并留出余量：
+    - 行数够多才值得收敛（≥8 行），否则两行合并毫无收益；
+    - 平均行长 < 14（正常段落 15~60）；
+    - 带句读或 ≥22 字的「真句子」占比 < 15%（有连续叙述就不是标签流）；
+    - 短行（≤14 字）占比 ≥ 75%。
+
+    2026-12-08（理想音响均衡器）：图形界面的 OCR 常是「一串 UI 标签 +
+    一小段说明句」交织（图 02：10 个标签 + 3 句爵士音效说明）。原判据
+    把说明句也算进 prose，占比 3/16=19% > 15% → 整块放弃，卷里 16 行
+    一行一词。`allow_prose=True` 时放宽到「短标签 ≥ 60% 且说明句 ≤ 35%」，
+    只认标签仍占多数的情况；正常段落（短行少）依旧不动。
+    """
+    clean = [ln.strip() for ln in lines if ln.strip()]
+    if len(clean) < 8:
+        return False
+    lens = [len(ln) for ln in clean]
+    if sum(lens) / len(lens) >= 14:
+        return False
+    prose = [ln for ln in clean if len(ln) >= 22 or re.search(r"[，。？！；]", ln)]
+    short = [ln for ln in clean if len(ln) <= 14]
+    if allow_prose:
+        return (len(short) / len(clean) >= 0.60
+                and len(prose) / len(clean) <= 0.35)
+    if len(prose) / len(clean) > 0.15:
+        return False
+    return len(short) / len(clean) >= 0.75
+
+
+def collapse_label_stream(lines: list[str], allow_prose: bool = False) -> tuple[list[str], bool]:
+    """把标签流的行合并成少数几行，返回 (新行, 是否收敛)。
+
+    不命中就原样返回（零影响）；命中也不删任何字、不改任何字。
+    `allow_prose=True`（图形块的可读头专用）允许标签里夹少量说明句：
+    标签按原顺序合并成一行、说明句合并成一行，各自成行不混排，避免
+    「16 行一行一词」的竖条版面。两类行都逐字保留。
+    """
+    clean = [ln.strip() for ln in lines if ln.strip()]
+    if not is_label_stream(clean, allow_prose=allow_prose):
+        return lines, False
+
+    def join(segment: list[str]) -> list[str]:
+        out: list[str] = []
+        cur = ""
+        for ln in segment:
+            # 截图里的项目符号（- 全部 / - 人声）是 OCR 抄下来的符号，合并时
+            # 必须去掉，否则拼成「· - 全部 · - 人声」，换行处就成了 markdown
+            # 减号列表（自检 H3 抓到 11-3344 的「- 贝」）。
+            ln = re.sub(r"^[-*+·]\s+", "", ln).strip()
+            if not ln:
+                continue
+            cand = f"{cur}{LABEL_JOINER}{ln}" if cur else ln
+            if cur and len(cand) > LABEL_LINE_MAX:
+                out.append(cur)
+                cur = ln
+            else:
+                cur = cand
+        if cur:
+            out.append(cur)
+        return out
+
+    if not allow_prose:
+        return join(clean), True
+
+    # 按「连续同类块」分组：连续 ≥22 字的长句为一段（说明文字），
+    # 其余（含带句读的短句、UI 标签）为一段各自合并。这样 3 句 14 字
+    # 说明合成一行，不会跟「自定义/默认/摇滚」这些标签混排。
+    merged: list[str] = []
+    buf: list[str] = []
+    in_prose = False
+    for ln in clean:
+        # 长句或带句读的短句都算说明文字；连续同类合成一段，
+        # 与 UI 标签分段，避免「自定义 · … · 使节奏感增强」混在一行。
+        prose = len(ln) >= 22 or bool(re.search(r"[，。？！；]", ln))
+        if buf and prose != in_prose:
+            merged.extend(join(buf))
+            buf = []
+        in_prose = prose
+        buf.append(ln)
+    if buf:
+        merged.extend(join(buf))
+    return merged, True
 
 
 def render_ocr(text: str, image_count: int = 0) -> tuple[str, str]:
@@ -469,6 +583,25 @@ def render_ocr(text: str, image_count: int = 0) -> tuple[str, str]:
     """
     shape = detect_graphic_ocr(text)
     if not shape.graphic_blocks:
+        # R32：整条都不是图形、但是「一行一个短标签」的截图——同样要收敛。
+        # 这类条目此前原样返回，卷里排成二三十行竖条，是本轮用户反馈的直接病灶。
+        parts: list[str] = []
+        collapsed = False
+        for label, chunk in split_by_figure(text):
+            lines = _strip_fig_labels(chunk)
+            merged, hit = collapse_label_stream(lines)
+            collapsed = collapsed or hit
+            if label:
+                parts.append(label)
+            parts.extend(merged)
+            parts.append("")
+        if collapsed:
+            body = re.sub(r"\n{3,}", "\n\n", "\n".join(parts)).strip()
+            body = re.sub(r"(?m)^[-*+]\s+", "· ", body)
+            # 谱面帧（含调号/速度）不能套「截图/界面、零散标签」——
+            # 那会把音符说成界面控件，且与渲染层「本帧属吉他谱/简谱」打架。
+            return body, (SCORE_HINT if _META_TOKEN_RE.search(body)
+                          else LABEL_HINT)
         return (text or ""), ""
 
     note = graphic_note(shape, image_count)
@@ -480,7 +613,18 @@ def render_ocr(text: str, image_count: int = 0) -> tuple[str, str]:
         if block.label:
             out.append(block.label)
         if not block.is_graphic:
-            out.extend(lines)
+            merged, hit = collapse_label_stream(lines)
+            out.extend(merged)
+            if hit:
+                out.append("")
+                if _META_TOKEN_RE.search(" ".join(lines)):
+                    out.append(SCORE_HINT)       # 谱面：音符不是界面控件
+                elif block.label.strip():
+                    out.append(f"（{block.label.strip()} 为截图/界面，"
+                               "OCR 读出的是零散标签，已按出现顺序合并；原排版请看原图）")
+                else:
+                    # 没有图号时用 LABEL_HINT，别拼成「（该图 为截图」多一个空格
+                    out.append(LABEL_HINT)
             out.append("")
             continue
         # 图形段：头部保留，符号流替换为标注
@@ -493,18 +637,44 @@ def render_ocr(text: str, image_count: int = 0) -> tuple[str, str]:
             or sum(1 for ln in lines if _is_panel_token(ln)) >= 5
         )
         head, _rest = readable_head(lines, panel_mode=panel_like)
+        # R32：图形块的可读头同样常是「一行一个标签」（本条第 1 张图 20 行），
+        # 一样合并，否则前面收敛的收益又被这一段吃掉。
+        # 2026-12-08（理想音响均衡器图 02/03）：图形界面的可读头常是
+        # 「10 个 UI 标签 + 3 句说明」交织，allow_prose 让标签与说明各自
+        # 成行收敛；否则 16 行一行一词铺满一屏（实测 is_label_stream 返回
+        # False → 整块放弃）。谱面块不启用，弦名/指法符号必须逐行留着。
+        head, head_collapsed = collapse_label_stream(
+            head, allow_prose=(block.kind != "谱面"))
         if head:
             out.extend(head)
             out.append("")
-        out.append(
-            f"（以下为 {block.label or '该图'} 的图形内容，"
-            f"OCR 只读出零散字符、无法还原结构，请看原图）"
-        )
+        if head_collapsed:
+            # 可读头本身就是「一行一个标签」→ 和图 2/3 走同一条路时，
+            # 说明文案必须一致，否则同一页里前半句说「已按出现顺序合并」、
+            # 后半句说「以下为图形内容」，读者会以为两张图性质不同。
+            who = block.label.strip()
+            if _META_TOKEN_RE.search(" ".join(head)):
+                out.append(SCORE_HINT)           # 谱面：音符不是界面控件
+            elif who:
+                out.append(f"（{who} 为截图/界面，OCR 读出的是零散标签，"
+                           "已按出现顺序合并；原排版请看原图）")
+            else:
+                out.append(LABEL_HINT)
+        else:
+            who = block.label.strip()
+            out.append(
+                f"（以下为{' ' + who + ' ' if who else '该图'}的图形内容，"
+                f"OCR 只读出零散字符、无法还原结构，请看原图）"
+            )
         out.append("")
 
     # 合并多余空行
     body = "\n".join(out)
     body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    # 行首的 `- ` / `* ` 是 OCR 抄下来的界面项目符号，不是正文结构。
+    # 留着会被当成 markdown 列表渲染，ima 还会把符号剥掉只剩一个字
+    # （自检 H3：11-3344 的「- 贝」）。换成「· 」视觉等价、不改任何字。
+    body = re.sub(r"(?m)^[-*+]\s+", "· ", body)
     return body, note
 
 
@@ -537,6 +707,22 @@ _UI_WORDS = (
 _FRAGMENT_RE = re.compile(r"^[0-9A-Za-z./\-+=×XxVv\s]{1,8}$")
 _HEX_PARAM_RE = re.compile(r"^[\d.%#\sA-Fa-f]+$")
 _SEMANTIC_PUNCT_RE = re.compile(r"[？?！!。→]")
+# 简谱调号 1=C / 1=G / 1=bB / 1=#F —— 是元信息，不是零散标号。
+# `_FRAGMENT_RE` 允许 [0-9A-Za-z./\-+=]，`1=E` 正好落进去被判碎片剔掉：
+# 实测 11 条谱例的调式在卷里消失（`1=#D` 因带 # 不在字符集里反而保留，
+# 同一帧里 `1=C` 被丢、`1=#D` 留着，规则自相矛盾）。调号是谱的检索入口
+# （用户会搜「G调前奏」「1=E」），丢了等于这条谱搜不到。
+_KEY_SIG_RE = re.compile(r"^[1-7]\s*=\s*[#b]?[A-Ga-g]$")
+
+# 谱面「元信息头部」：调号 / 速度 / BPM与调性。渲染层的设计承诺是
+# 「只保留可读的元信息头部（曲名/调弦/速度/制谱人）」，这类 token 有独立
+# 检索价值（用户会搜「1=C 前奏」「Bpm 139」），不能跟着零散标号一起清掉。
+_META_TOKEN_RE = re.compile(
+    r"[1-7]\s*=\s*[#b]?\s*[A-Ga-g]"
+    r"|♩\s*=\s*\d+"
+    r"|(?:bpm|key|tempo)\s*[:：]\s*\S+",
+    re.I,
+)
 
 
 def _is_fragment_token(token: str) -> bool:
@@ -547,6 +733,8 @@ def _is_fragment_token(token: str) -> bool:
     if len(t) >= 9:                       # 够长 → 有语义，保留
         return False
     if _SEMANTIC_PUNCT_RE.search(t):      # 带句读 → 可读句子，保留
+        return False
+    if _KEY_SIG_RE.fullmatch(t):          # 1=C/1=bB 调号：元信息，必须留
         return False
     if _FRAGMENT_RE.fullmatch(t):         # 4/4、X.X、XXX、V、C、G-C=7
         return True
@@ -582,7 +770,10 @@ def collapse_fragmented_words(words: str) -> tuple[list[str], str]:
         if len(line) > 60:
             parts = (re.split(r"[、，,]", line) if re.search(r"[、，,]", line)
                      else re.split(r"\s+", line))
-            raw += [x.strip() for x in parts if x.strip()]
+            # 拆分后的碎片仍可能带列表符（实测 11-3344：「- 贝」被切到行首，
+            # 卷里渲染成 markdown 减号列表，ima 会把符号剥掉只剩「贝」）。
+            # 只清「- 空格」，不动「-7.5」这类负数/区间。
+            raw += [re.sub(r"^[-*+·]\s+", "", x.strip()) for x in parts if x.strip()]
         else:
             raw.append(line)
     original = [ln.strip() for ln in (words or "").splitlines() if ln.strip()]
@@ -594,8 +785,10 @@ def collapse_fragmented_words(words: str) -> tuple[list[str], str]:
     kept = [t for t in raw if not _is_fragment_token(t)]
     # 剩下的若只是几个零散短词（如 Studio One 界面残留的「插件」「均衡」），
     # 留着仍是一堵看不懂的字墙——索性只给说明，让读者看原图。
+    # 但谱面元信息（1=C / ♩=60 / Bpm:139）必须留：它是这条谱的检索入口，
+    # 实测「喜剧之王」「Tokyo Flash」两条吉他谱因此丢了调号，搜不到。
     if len(" ".join(kept)) < 20:
-        kept = []
+        kept = [t for t in kept if _META_TOKEN_RE.search(t)]
     # 碎片不逐条呈现（无语义、占版面），但也不「一丢了之」：
     # 有效信息由 term_notes() 译出、frame_explanation() 概括，
     # 这条 note 只作为「判定成立」的信号传给渲染层。
@@ -617,10 +810,24 @@ def frame_explanation(words: str) -> tuple[str, str]:
     """
     text = words or ""
     hits: list[str] = []
-    for key, cn in TERM_GLOSSARY.items():
+    # 谱例帧优先判：调号 1=C / 速度 ♩=60 是谱面最强信号，必须先于
+    # 「软件界面」兜底——否则吉他谱会被说成「软件界面/图示、画面文字
+    # 多为控件名与标号」，而它其实是音符，读者会被误导去找界面控件。
+    if re.search(r"[1-7]\s*=\s*[#b]?[A-Ga-g]|♩\s*=", text) or \
+            re.search(r"\bBPM\b", text, re.I):
+        for key in TERM_GLOSSARY:
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])",
+                         text, re.I):
+                hits.append(f"{key} 指{_gloss_text(key)}")
+        expl = ("该帧是谱面截图，OCR 只读出调号、速度、曲名等元信息；"
+                "音符的弦位与节拍已失真，请看原图。")
+        if hits:
+            expl = "；".join(hits[:3]) + "。" + expl
+        return expl, "吉他谱/简谱"
+    for key in TERM_GLOSSARY:
         if re.search(rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])",
                      text, re.I):
-            hits.append(f"{key} 指{cn}")
+            hits.append(f"{key} 指{_gloss_text(key)}")
     if re.search(r"caged|和弦|根音|指法", text, re.I):
         kind = "吉他指法/和弦图示"
     elif re.search(r"4/4|X\.X|XXX|节拍|节奏|BPM", text, re.I):
@@ -639,9 +846,9 @@ def frame_explanation(words: str) -> tuple[str, str]:
 # （会幻觉、也拖慢重建），而是**词典驱动的确定注释**：只收录能核实的
 # 常识词条，词典没命中的原样保留、绝不猜。词表可增量扩充。
 TERM_GLOSSARY: dict[str, str] = {
-    "studio one": "PreSonus Studio One，音乐制作软件（DAW）",
+    "studio one": "PreSonus Studio One，音乐制作软件 DAW",
     "jitter": "Jitter，在线动态图形与视频模板工具",
-    "coze": "扣子（Coze），AI 应用与工作流开发平台",
+    "coze": "扣子，AI 应用与工作流开发平台",
     "maag eq4": "Maag EQ4，音频均衡器插件",
     "vocoder": "声码器，把人声合成电子音色的效果器",
     "vocals": "人声轨",
@@ -649,8 +856,8 @@ TERM_GLOSSARY: dict[str, str] = {
     "daw": "数字音频工作站",
     "vst": "虚拟乐器/效果器插件格式",
     "midi": "乐器数字接口，音符与控制信息协议",
-    "bpm": "每分钟拍数（速度）",
-    "eq": "均衡器（Equalizer），调节各频段音量",
+    "bpm": "每分钟拍数，即速度",
+    "eq": "均衡器 Equalizer，调节各频段音量",
     "fx": "效果（Effects）通道",
     "ffx": "效果通道",
     "plugin": "插件",
@@ -664,7 +871,7 @@ TERM_GLOSSARY: dict[str, str] = {
     "192khz": "采样率 192kHz",
     "320kbps": "音频码率 320kbps",
     "4/4": "四四拍：每小节 4 拍，四分音符为 1 拍",
-    "caged": "吉他 CAGED 和弦系统（C/A/G/E/D 五种把位）",
+    "caged": "吉他 CAGED 和弦系统，C/A/G/E/D 五种把位",
     "x.x": "节奏记谱，X 为一击/一音，点为附点",
     "xxx": "节奏记谱，连续三击/三音",
     "xxxx": "节奏记谱，连续四击/四音",
@@ -688,10 +895,20 @@ _TERM_RE = re.compile(
 )
 
 
+def _gloss_text(key: str) -> str:
+    """释义要被塞进「原文（释义）」的括注里，自身不能再带括号。
+
+    否则会出现 `Bpm（每分钟拍数（速度））` 这种双重嵌套——语义没错，
+    但人读起来卡壳，版面也乱。词条本身已改成无括号写法，这里再兜一层，
+    防止以后新增词条（如「均衡器（Equalizer）」）把这个坑带回来。
+    """
+    return TERM_GLOSSARY[key].replace("（", "，").replace("）", "")
+
+
 def annotate_terms(line: str) -> str:
     """给一行文字里命中的英文/专业术语加中文括注；不改原字、不猜词。"""
     return _TERM_RE.sub(
-        lambda m: f"{m.group(1)}（{TERM_GLOSSARY[m.group(1).lower()]}）",
+        lambda m: f"{m.group(1)}（{_gloss_text(m.group(1).lower())}）",
         line or "",
     )
 
@@ -709,7 +926,7 @@ def term_notes(words: str, limit: int = 12) -> list[str]:
         if key in seen:
             continue
         seen.add(key)
-        hits.append(f"{m.group(1)}（{TERM_GLOSSARY[key]}）")
+        hits.append(f"{m.group(1)}（{_gloss_text(key)}）")
         if len(hits) >= limit:
             break
     return hits

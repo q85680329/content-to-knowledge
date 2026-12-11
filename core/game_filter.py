@@ -100,11 +100,16 @@ GAME_WORKS_CN: tuple[str, ...] = (
 )
 
 # 英文/数字作品名——必须按词边界匹配，否则 "fc" 会命中 "fc" 之类噪声。
+# 【2026-12-11 R72 收紧】`cod\d{0,2}` 允许零数字，裸英文词 "cod"（鳕鱼）
+# 和 Whisper 幻觉伪词（Sprinter 案的「Cast、Cod、Kick」词表）都会撞上
+# COD（使命召唤）。改成必须带数字或 m（CODM）；裸 cod 收掉。生产库实测：
+# 含裸 cod 的 9 条里，真游戏条目都有其他锚点兜住（「使命召唤」「战地」
+# 「开黑」玩法词），收紧后无一漏放。
 GAME_WORKS_RE = re.compile(
     r"(?<![a-z0-9])(?:"
     r"(?:ea)?fc\d{2,3}"
     r"|fifa\d*"
-    r"|cod\d{0,2}"
+    r"|cod(?:m|\d+)"     # 使命召唤：COD19/CODM；裸 cod 不是作品名（R72）
     r"|bf\d"
     r"|fm\d{2,3}"          # 足球经理 FM24（分类器判不出 game 领域，只能靠作品名兜）
     r"|warframe|wayfinder|warhaven"

@@ -1,78 +1,84 @@
 # 语音识别热词表：中文口播里的英文产品名最容易被听错，这里给 Whisper 一点先验。
 # 每行一个，可用 # 注释。改完下次转录自动生效，不需要改代码。
-ChatGPT
-GPT-4o
-Claude
+#
+# 2026-12-07 G8：本表按「库内 3387 条标题的命中频次」降序排列，
+# scripts/transcribe_batch.py 只取前 PROMPT_WORDS=28 个进 initial_prompt
+# （28 词 ≈236 字符 ≈165 token，whisper 上限 224 token，超限会截掉引导句）。
+# 重排命令见 output/g8-ab2-20261207.md；新增热词请插到对应频次位置。
+
 Gemini
-Gemma
-DeepSeek
-Grok
-Qwen
-LLaMA
-Mistral
-GLM
-Kimi
 豆包
-通义千问
-文心一言
-智谱
-Ollama
-LM Studio
-SiliconFlow
-Cursor
-Windsurf
-Copilot
-Claude Code
+Suno
 Codex
-Antigravity
-Vibe Coding
+Claude
+DeepSeek
+Udio
+ComfyUI
+剪映
+即梦
 MCP
 RAG
-Embedding
-Obsidian
-Notion
-Figma
-Canva
-Midjourney
-Stable Diffusion
-ComfyUI
-Flux
-Sora
-Runway
-即梦
-可灵
-剪映
-Premiere
-DaVinci
-After Effects
-Blender
-Cubase
-Logic Pro
-FL Studio
-Studio One
-Ableton
-Kontakt
-Synthesizer V
 Waves
-FabFilter
-NVIDIA
-RTX
-群晖
-极空间
+Grok
+ChatGPT
+Claude Code
+Sora
+Antigravity
+Gemma
+Studio One
+Canva
+Cursor
+Figma
+GLM
+Kimi
+Obsidian
+Qwen
+Cubase
+LLaMA
+Midjourney
+Vibe Coding
+Blender
+Copilot
 Coze
-Dify
+ElevenLabs
+Flux
+Logic Pro
+Mistral
+NVIDIA
+Ollama
+RTX
+Runway
+SiliconFlow
+Synthesizer V
 n8n
-Zapier
-Telegram
-Lumi
-Obsidian Web Clipper
+智谱
+群晖
+Ableton
+After Effects
+DaVinci
+Dify
+Embedding
+FL Studio
+FabFilter
+GPT-4o
 Google Docs
 Google Sheets
-Notion AI
-Perplexity
-Suno
-Udio
-ElevenLabs
 HeyGen
 Kling
+Kontakt
+LM Studio
+Lumi
+Notion
+Notion AI
+Obsidian Web Clipper
+Perplexity
+Premiere
 Runway ML
+Stable Diffusion
+Telegram
+Windsurf
+Zapier
+可灵
+文心一言
+极空间
+通义千问

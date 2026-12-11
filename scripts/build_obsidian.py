@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""把编目库导出为 Obsidian vault（2026-12-08）。
+
+设计要点
+--------
+1. **口径不重造**：分类/编号/证据判定全部复用 build_kb 的 load_rows /
+   load_content / plan，避免「ima 一套、Obsidian 另一套」的静默分叉。
+2. **一条一笔记**：2943 条各自成 md，带 frontmatter，可被 Bases 查询、
+   可被 [[双链]] 关联；原来的「600 条一卷」只保留为阅读视图。
+3. **增量安全**：--incremental 只重写 AUTO 区与 frontmatter，用户在
+   「我的笔记」区手写的内容永远保留；内容 hash 相同则整篇跳过。
+4. **本地优先**：图片清单写到 99-附件/image-manifest.json，由
+   download_obsidian_images.py 下载 CDn 图到本地（CDN 2026-12-17 到期）。
+
+用法
+----
+    python scripts/build_obsidian.py                 # 全量生成
+    python scripts/build_obsidian.py --incremental   # 增量（守护增量后调用）
+    python scripts/build_obsidian.py --limit 8       # 小样验证
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import urllib.parse
+import re
+import shutil
+import sqlite3
+import sys
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import build_kb as bk  # noqa: E402  复用唯一分类/证据口径
+
+# 可用环境变量 OBSIDIAN_VAULT 指向真正的 vault 根目录（如 F:\Obsidian仓库）。
+# 生成器不碰 .obsidian/ 里的用户配置，只写自己的目录与首页/Bases。
+VAULT = Path(os.environ.get("OBSIDIAN_VAULT") or (ROOT / "obsidian-vault"))
+COLLECT = VAULT / "01-收藏"
+PENDING = VAULT / "02-待判断"
+NAV = VAULT / "00-导航"
+BRIEF = VAULT / "03-简报"
+ARCHIVE = VAULT / "98-已归档"
+ATTACH = VAULT / "99-附件"
+
+AUTO_BEGIN = "<!-- AUTO: BEGIN · 由 build_obsidian.py 生成，请勿手改 -->"
+AUTO_END = "<!-- AUTO: END -->"
+USER_BEGIN = "<!-- USER NOTES: BEGIN · 这里的内容不会被覆盖 -->"
+USER_END = "<!-- USER NOTES: END -->"
+USER_DEFAULT = "\n\n## 我的笔记\n\n"
+
+# 「待归类/待复核/弃权待判断」是决策状态，不是知识领域。
+# 它们与 12 个真实领域平铺会让 Obsidian 文件浏览器里最大的一块变成待处理队列，
+# 因此在 vault 里单独放一层；frontmatter 的 domain 与编号都不变，Bases 照常可筛。
+STATUS_SLOTS = {21, 29, 30}
+
+# 文件名非法字符（Windows + Obsidian 通用）
+# # 和 ^ 在 Obsidian 的 [[链接]] 里分别是标题锚点与块引用分隔符，
+# 文件名里留着会让双链断掉；[] 同理。
+_BAD = re.compile(r'[\\/:*?"<>|#^\[\]\r\n\t]+')
+
+
+def safe_name(text: str, limit: int = 44) -> str:
+    s = _BAD.sub(" ", text or "").strip()
+    s = re.sub(r"\s+", " ", s)
+    return (s[:limit] or "无标题").strip()
+
+
+def image_ext_of(url: str) -> str:
+    """与 download_obsidian_images.py 同源的扩展名推断（用于本地化判断）。"""
+    path = urllib.parse.urlparse(url).path.lower()
+    for ext in (".webp", ".jpg", ".jpeg", ".png", ".gif", ".bmp"):
+        if path.endswith(ext):
+            return ".jpg" if ext == ".jpeg" else ext
+    return ".webp"
+
+
+def local_image_of(url: str) -> Path:
+    return ATTACH / "images" / (
+        f"img_{hashlib.md5(url.encode()).hexdigest()[:12]}{image_ext_of(url)}")
+
+
+# 内容指纹要把「同一张图的两种表示」视为同一内容：
+# 下载前是 ![图 N](https://cdn...)，下载后是 ![[images/xxx.webp]]。
+# 若按原文算 hash，图片本地化一次就会让全库增量都误判为变化。
+_IMG_LINK_RE = re.compile(
+    r"!\[\[images/[^\]]+\]\]|!\[[^\]]*\]\(https?://[^)]+\)")
+
+
+def content_fingerprint(auto: str) -> str:
+    return hashlib.md5(
+        _IMG_LINK_RE.sub("![IMAGE]", auto).encode("utf-8")).hexdigest()[:12]
+
+
+def tagify(text: str) -> str:
+    """领域/标签 → Obsidian 层级标签片段（无空格、无斜杠歧义）。"""
+    s = re.sub(r"\s+", "", text or "")
+    return _BAD.sub("", s) or "未分类"
+
+
+def yq(value) -> str:
+    """JSON 是 YAML 子集：用 json.dumps 保证 frontmatter 转义安全。"""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def md_quote(text: str, prefix: str = "> ") -> str:
+    lines = (text or "").splitlines() or [""]
+    return "\n".join(prefix + ln if ln else prefix.rstrip() for ln in lines)
+
+
+def build_note(row: dict, extra: dict, no: str, domain: str,
+               link_index: dict[str, str], faith: str) -> tuple[str, str, list[str]]:
+    """返回 (文件名, 完整正文, 图片 URL 列表)。"""
+    title = (row.get("title") or "").strip() or "无标题"
+    show_derived = not extra.get("no_verifiable_body")
+    media = row.get("media_kind") or ""
+    status = ("待复核" if no.startswith("29-") else
+              "弃权待判断" if no.startswith("30-") else "已入库")
+
+    raw_tags = list(row.get("tags") or [])
+    tags = [f"收藏/抖音", f"领域/{tagify(domain)}", f"状态/{tagify(status)}"]
+    for t in raw_tags[:12]:
+        cleaned = tagify(t)
+        if cleaned and len(cleaned) <= 24 and cleaned not in tags:
+            tags.append(f"主题/{cleaned}")
+
+    fm = [
+        "---",
+        f"title: {yq(title)}",
+        f"aliases: {json.dumps([no], ensure_ascii=False)}",
+        "tags:",
+    ] + [f"  - {yq(t)}" for t in tags] + [
+        f"author: {yq(row.get('author') or '')}",
+        f"source: {yq(row.get('source_url') or '')}",
+        f"domain: {yq(domain)}",
+        f"no: {yq(no)}",
+        f"seq: {row.get('seq') or 0}",
+        f"media: {yq(media)}",
+        f"layer: {yq((row.get('decision_layer') or '') + '/' + (row.get('decision_status') or ''))}",
+        f"faith: {yq(faith or '')}",
+        f"status: {yq(status)}",
+        f"collected: {yq(row.get('collected') or row.get('first_seen') or '')}",
+        f"evidence: {yq(extra.get('evidence') or '')}",
+        "type: 收藏",
+        "content_hash: PLACEHOLDER",
+        "---",
+        "",
+    ]
+
+    body: list[str] = [f"# {title}", ""]
+    lead = (extra.get("summary") or "").strip()
+    if show_derived and lead:
+        body += ["> [!abstract] 一句话", *md_quote(lead).splitlines(), ""]
+
+    # 元信息 callout：比原来的两列表格更省空间，手机上也更窄
+    metas = []
+    if row.get("author"):
+        metas.append(f"作者 {row['author']}")
+    metas.append("视频" if media == "video" else "图文" if media == "image" else media or "条目")
+    chars = extra.get("chars") or 0
+    if chars:
+        metas.append(f"口播 {chars} 字")
+    ocr = (extra.get("ocr") or "").strip()
+    if ocr:
+        metas.append(f"画面文字 {len(ocr)} 字")
+    metas.append(f"编号 {no}")
+    body += ["> [!info] 速览", "> " + " · ".join(metas), ""]
+
+    hints = []
+    if extra.get("no_verifiable_body"):
+        hints.append("本条无可核验正文（无有效口播，画面文字也不足以还原内容），仅保留标题与画面文字，不宜当事实引用")
+    elif extra.get("weak_speech"):
+        hints.append("本条无有效口播，内容以画面文字为准，摘要仅供参考")
+    if show_derived and extra.get("summary_warn"):
+        hints.append(extra["summary_warn"])
+    if extra.get("number_warn"):
+        hints.append(extra["number_warn"])
+    if hints:
+        body += ["> [!warning] 核对提示", *md_quote("；".join(hints)).splitlines(), ""]
+
+    if show_derived:
+        qs = [q for q in (extra.get("questions") or [])
+              if q.strip()]
+        if qs:
+            body += ["## 可能问到", ""] + [f"- {q.strip()}" for q in qs] + [""]
+        if lead:
+            body += ["## 讲了什么", "", lead, ""]
+        # 与 build_kb.render_entry 同源：points 用 "|" 分隔（不是 "·"）
+        pts = [re.sub(r"^[-·]\s*", "", p.strip())
+               for p in (extra.get("points") or "").split("|") if p.strip()]
+        if pts:
+            body += ["## 要点", ""] + [f"- {p}" for p in pts] + [""]
+        concepts = extra.get("concepts") or []
+        concept_lines = [
+            f"- {c.get('term')}：{c.get('def')}"
+            for c in concepts
+            if isinstance(c, dict) and c.get("term") and c.get("def")
+        ]
+        if concept_lines:
+            body += ["## 概念", ""] + concept_lines + [""]
+        value = (extra.get("value") or "").strip()
+        if value:
+            body += ["## 适合谁", "", value, "", "> [!note] 模型归纳，原文未必直说", ""]
+        tools = extra.get("tools") or []
+        if tools:
+            body += ["## 提到的工具", "", "| 工具 | 在这条里用它做什么 |", "|---|---|"]
+            for t in tools:
+                if isinstance(t, dict):
+                    name = t.get("name") or t.get("tool") or ""
+                    use = t.get("use") or t.get("desc") or ""
+                else:
+                    name, use = str(t), ""
+                body.append(f"| {name} | {use} |")
+            body.append("")
+
+    # 口播原文：折叠 callout，默认不占版面，需要时点开
+    text = (extra.get("text") or "").strip()
+    if text:
+        body += [f"> [!quote]- 口播原文（{chars or len(text)} 字，点击展开）",
+                 *md_quote(text).splitlines(), ""]
+    if ocr:
+        body += [f"> [!note]- 画面文字（{len(ocr)} 字，点击展开）",
+                 *md_quote(ocr).splitlines(), ""]
+
+    # load_content 的 images 只放 image_urls；封面在 cover_url。ima 卷里
+    # 两者都会出现，vault 也要一起带上，否则弃权图文条目只剩一堆 OCR 文字。
+    images = list(extra.get("images") or [])
+    cover = (extra.get("cover_url") or "").strip()
+    if cover and cover not in images:
+        images.insert(0, cover)
+    if images:
+        # 本地化前先保留原 URL；download_obsidian_images.py 会替换为 ![[...]]
+        body += [f"> [!example]- 原图（{len(images)} 张，点击展开）"]
+        for i, url in enumerate(images, 1):
+            local = local_image_of(url)
+            # 已本地化就写 Obsidian 原生链接；否则保留 CDN URL，等下载脚本替换。
+            # 这样增量重跑不会把本地链接改回过期 CDN。
+            body.append(f"![[images/{local.name}]]" if local.exists()
+                        else f"![图 {i}]({url})")
+        body.append("")
+
+    # bk.plan() 已把相关条目按稳定编号注入 extra["related"]（每项带 no/title）
+    related = extra.get("related") or []
+    if related:
+        links = []
+        for rel in related[:6]:
+            ref = str(rel.get("no") or "")
+            target = link_index.get(ref)
+            if not target:
+                continue
+            label = re.sub(r"[\[\]|]", " ", str(rel.get("title") or ref)).strip()
+            links.append(f"- [[{target}|{label}]]")
+        if links:
+            body += ["## 相关条目", ""] + links + [""]
+
+    body += [f"标签：{' '.join('#' + t for t in tags)}", ""]
+
+    auto = "\n".join(body).strip() + "\n"
+    digest = content_fingerprint(auto)
+    head = "\n".join(fm).replace("content_hash: PLACEHOLDER",
+                                 f"content_hash: {digest}")
+    filename = safe_name(f"{no} {title}") + ".md"
+    full = f"{head}\n{AUTO_BEGIN}\n{auto}\n{AUTO_END}\n{USER_BEGIN}{USER_DEFAULT}{USER_END}\n"
+    return filename, full, images
+
+
+def write_user_preserved(path: Path, full: str) -> bool:
+    """保留用户手写区；返回 True=写入，False=内容未变跳过。"""
+    auto_new = full.split(AUTO_BEGIN, 1)[1].split(AUTO_END, 1)[0].strip()
+    hash_new = re.search(r"^content_hash:\s*(\S+)", full, re.M).group(1)
+    if path.exists():
+        old = path.read_text(encoding="utf-8", errors="ignore")
+        m_hash = re.search(r"^content_hash:\s*(\S+)", old, re.M)
+        if m_hash and m_hash.group(1) == hash_new and AUTO_BEGIN in old:
+            return False
+        m_user = re.search(
+            re.escape(USER_BEGIN) + r"(.*?)" + re.escape(USER_END), old, re.S)
+        if m_user:
+            user = m_user.group(1)
+            if user.strip() and user != USER_DEFAULT:
+                full = full.replace(USER_DEFAULT, user)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(full, encoding="utf-8")
+    return True
+
+
+def write_bases(folder_stats: Counter) -> None:
+    NAV.mkdir(parents=True, exist_ok=True)
+    filters = 'filters:\n  and:\n    - \'file.hasTag("收藏/抖音")\'\n'
+    common = (
+        "properties:\n"
+        "  domain:\n    displayName: 领域\n"
+        "  author:\n    displayName: 作者\n"
+        "  status:\n    displayName: 状态\n"
+        "  faith:\n    displayName: 忠实度\n"
+        "  collected:\n    displayName: 收藏于\n"
+        "  no:\n    displayName: 编号\n"
+    )
+    (NAV / "全部收藏.base").write_text(
+        filters + common + "views:\n"
+        "  - type: table\n    name: 全部收藏\n"
+        "    order: [file.name, domain, author, status, faith, collected, no]\n"
+        "    groupBy:\n      property: domain\n      direction: ASC\n",
+        encoding="utf-8")
+    (NAV / "待复核.base").write_text(
+        filters + common + "views:\n"
+        "  - type: table\n    name: 待复核\n"
+        "    filters:\n      and:\n        - 'status == \"待复核\"'\n"
+        "    order: [file.name, domain, author, faith, no]\n",
+        encoding="utf-8")
+    (NAV / "弃权待判断.base").write_text(
+        filters + common + "views:\n"
+        "  - type: table\n    name: 弃权待判断\n"
+        "    filters:\n      and:\n        - 'status == \"弃权待判断\"'\n"
+        "    order: [file.name, domain, author, faith, no]\n",
+        encoding="utf-8")
+
+    domains = "\n".join(
+        f"- {d}（{n} 条）" for d, n in sorted(folder_stats.items()))
+    (NAV / "首页.md").write_text(
+        "# 收藏知识库\n\n> [!tip] 从哪开始\n"
+        f"生成于 {datetime.now():%Y-%m-%d %H:%M}　共 {sum(folder_stats.values())} 条\n\n"
+        "- [[全部收藏.base|全部收藏]] · [[待复核.base|待复核]] · "
+        "[[弃权待判断.base|弃权待判断]]\n"
+        "- 每条笔记顶部的「我的笔记」区不会被程序覆盖，放心手写。\n\n"
+        "## 领域\n" + (domains or "- （暂无）") + "\n\n"
+        "## 使用约定\n"
+        "- 文件夹只做粗分类（领域）；主题靠标签，关联靠 [[双链]]。\n"
+        "- 摘要由模型生成，有出入以「口播原文」为准。\n"
+        "- 图片会下载到 `99-附件`，避免 CDN 到期后集体失效。\n",
+        encoding="utf-8")
+
+
+def write_obsidian_config() -> None:
+    cfg = VAULT / ".obsidian"
+    cfg.mkdir(parents=True, exist_ok=True)
+    (cfg / "app.json").write_text(json.dumps({
+        "attachmentFolderPath": "99-附件",
+        "newLinkFormat": "relative",
+        "useMarkdownLinks": False,
+        "alwaysUpdateLinks": True,
+        "showUnsupportedFiles": False,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    (cfg / "core-plugins.json").write_text(json.dumps({
+        "file-explorer": True, "global-search": True, "switcher": True,
+        "graph": True, "backlink": True, "outgoing-link": True,
+        "tag-pane": True, "properties": True, "page-preview": True,
+        "note-composer": True, "command-palette": True, "editor-status": True,
+        "bases": True, "bookmarks": True, "outline": True, "word-count": True,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    (cfg / "appearance.json").write_text(json.dumps({
+        "accentColor": "", "theme": "obsidian", "showInlineTitle": False,
+        "readableLineLength": True,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def copy_briefings() -> None:
+    BRIEF.mkdir(parents=True, exist_ok=True)
+    for name in ["01-每日简报.md", "02-每周简报.md",
+                 "03-知识库画像.md", "08-工具清单.md"]:
+        src = ROOT / "ima-export" / name
+        if src.exists():
+            shutil.copy2(src, BRIEF / name)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="导出 Obsidian vault")
+    ap.add_argument("--incremental", action="store_true", help="只写变化条目")
+    ap.add_argument("--limit", type=int, default=0, help="只处理前 N 条（验证用）")
+    args = ap.parse_args()
+
+    write_obsidian_config()
+    VAULT.mkdir(parents=True, exist_ok=True)
+    COLLECT.mkdir(parents=True, exist_ok=True)
+    PENDING.mkdir(parents=True, exist_ok=True)
+    ARCHIVE.mkdir(parents=True, exist_ok=True)
+    ATTACH.mkdir(parents=True, exist_ok=True)
+    copy_briefings()
+
+    rows = bk.load_rows()
+    content = bk.load_content()
+
+    # 与 build_kb.main 同口径的分类准备。注意：这里刻意不调
+    # _write_intent_source —— Obsidian 导出是只读动作，不写编目库。
+    if len({r["collected"] for r in rows}) <= 1:
+        for row in rows:
+            row["collected"] = ""
+    for row in rows:
+        bk.clean_row(row)
+        extra_tags = bk.model_tags(
+            (content.get(row.get("native_id") or "") or {}).get("tags") or "",
+            row.get("media_kind") or "",
+        )
+        row["_cls"] = bk.classify_item_with_fallback(
+            row["title"], desc=row["desc"], tags=row["tags"],
+            extra_tags=extra_tags, media_kind=row.get("media_kind") or "",
+            uid=row.get("uid") or "",
+        )
+    folders, _inbox, _junk = bk.plan(rows, content)
+
+    conn = sqlite3.connect(
+        f"file:{ROOT / 'config' / 'state' / 'catalog.sqlite3'}?mode=ro",
+        uri=True)
+    faith_map = {uid: (fs or "") for uid, fs in conn.execute(
+        "select uid, coalesce(faith_status,'') from summaries")}
+    conn.close()
+
+    # 先建 编号 → 文件名 映射，供 [[双链]] 使用
+    link_index: dict[str, str] = {}
+    for folder in folders:
+        for row, _extra in folder.entries:
+            no = f"{folder.slot:02d}-{row['seq']:04d}"
+            link_index[no] = safe_name(f"{no} {row.get('title') or ''}")
+
+    stats: Counter = Counter()
+    manifest: list[dict] = []
+    created = updated = skipped = 0
+    for folder in folders:
+        domain = folder.title
+        base = PENDING if folder.slot in STATUS_SLOTS else COLLECT
+        dest_dir = base / tagify(domain)
+        for row, extra in folder.entries:
+            if args.limit and sum(stats.values()) >= args.limit:
+                break
+            no = f"{folder.slot:02d}-{row['seq']:04d}"
+            fname, full, images = build_note(
+                row, extra, no, domain, link_index, faith_map.get(row["uid"], ""))
+            path = dest_dir / fname
+            if args.incremental and path.exists():
+                old = path.read_text(encoding="utf-8", errors="ignore")
+                h = re.search(r"^content_hash:\s*(\S+)", old, re.M)
+                new_h = re.search(r"^content_hash:\s*(\S+)", full, re.M)
+                if h and new_h and h.group(1) == new_h.group(1):
+                    skipped += 1
+                    stats[domain] += 1
+                    continue
+            was = path.exists()
+            changed = write_user_preserved(path, full)
+            if not changed:
+                skipped += 1
+            elif was:
+                updated += 1
+            else:
+                created += 1
+            stats[domain] += 1
+            if images:
+                manifest.append({
+                    "note": str(path.relative_to(VAULT)).replace("\\", "/"),
+                    "no": no,
+                    "urls": images,
+                })
+
+    # manifest 必须以「vault 实际引用的图」为准。扫 ima-export 会漏掉
+    # 被 MAX_EMBED 截掉的图、也会带进不在 vault 里的图；扫刚生成的笔记最准。
+    # 以进卷条目的 image_urls + cover_url 为准。图片本地化后 vault 里不再有
+    # CDN URL，扫笔记会把清单清空；扫库才是稳定的图片全集来源。
+    all_urls: set[str] = set()
+    img_db = sqlite3.connect(
+        f"file:{ROOT / 'config' / 'state' / 'catalog.sqlite3'}?mode=ro", uri=True)
+    INV_SQL = ("(decision_layer='core' and decision_status='keep') "
+               "or (decision_layer='review' and decision_status='hold')")
+    for (image_urls, cover_url) in img_db.execute(
+            f"select coalesce(image_urls,''), coalesce(cover_url,'') "
+            f"from items where {INV_SQL}"):
+        all_urls.update(bk.parse_images(image_urls))
+        if cover_url.strip():
+            all_urls.add(cover_url.strip())
+    img_db.close()
+    (ATTACH / "image-manifest.json").write_text(
+        json.dumps({"generated_at": datetime.now().isoformat(timespec="seconds"),
+                    "notes": manifest,
+                    "all_urls": sorted(all_urls)}, ensure_ascii=False, indent=2),
+        encoding="utf-8")
+    write_bases(stats)
+
+    print(f"vault={VAULT}")
+    print(f"条目 {sum(stats.values())}｜新建 {created}｜更新 {updated}｜未变 {skipped}")
+    print(f"待本地化图片 {sum(len(m['urls']) for m in manifest)} 张，见 99-附件/image-manifest.json")
+    for d, n in sorted(stats.items()):
+        print(f"  {d}: {n}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

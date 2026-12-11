@@ -21,6 +21,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
+from core import store  # noqa: E402  进卷口径唯一来源（A17）
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.stdout.reconfigure(encoding="utf-8")
@@ -112,14 +113,14 @@ def load_rows(limit: int = 0) -> list[dict]:
     uri = f"file:{DB.as_posix()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
-    sql = """
+    sql = f"""
         select i.uid, i.title, i.author, i.bucket, i.keep_status,
                s.summary, s.points, s.value, s.tags,
                coalesce(t.polished, t.text, '') as text
         from items i
         left join summaries s on s.uid = i.uid and s.status = 'ok'
         left join transcripts t on t.uid = i.uid
-        where coalesce(i.keep_status, '') != 'drop'
+        where {store.in_volume_where('i')}
         order by i.uid
     """
     rows = [dict(r) for r in conn.execute(sql)]

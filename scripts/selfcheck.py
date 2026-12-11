@@ -98,12 +98,18 @@ def check_pending_alignment(conn: sqlite3.Connection) -> None:
     # 注意：这里必须是「真调用 + 独立 SQL」，不能拿两段一样的 SQL 互相比——
     # 原来的写法两边一模一样，永远通过（R21 就是靠这条才发现 no_body 漏排除）。
     from core import store as _store
+    # 2026-12-08：真值必须跟着口径走，否则「独立算一遍」反而误报。
+    # 口径已放宽为「口播有效 **或** 画面文字 ≥20 字」，且 t 可为 NULL
+    # （纯图文无转录），所以 from items left join transcripts，uid 用 i.uid。
     truth = scalar(conn, f"""
-        select count(*) from transcripts t join items i on i.uid = t.uid
-        where t.status='ok' and t.chars>0 and coalesce(i.keep_status,'')!='drop'
-          and not exists (select 1 from summaries s where s.uid=t.uid and s.status='ok')
-          and not exists (select 1 from summaries s where s.uid=t.uid and s.status='no_body')
-          and not exists (select 1 from summaries s where s.uid=t.uid
+        select count(*) from items i
+        left join transcripts t on t.uid = i.uid and t.status = 'ok'
+        where ((t.status = 'ok' and t.chars > 0)
+               or length(coalesce(i.ocr_text, '')) >= 20)
+          and coalesce(i.decision_layer, '') != 'excluded'
+          and not exists (select 1 from summaries s where s.uid=i.uid and s.status='ok')
+          and not exists (select 1 from summaries s where s.uid=i.uid and s.status='no_body')
+          and not exists (select 1 from summaries s where s.uid=i.uid
                             and s.status in ('failed','gave_up')
                             and coalesce(s.attempts,0) >= {int(_store.SUMMARY_MAX_ATTEMPTS)})""")
     try:
@@ -115,32 +121,51 @@ def check_pending_alignment(conn: sqlite3.Connection) -> None:
           f"守护 {counted} / 真值 {truth}")
 
     # A3 待忠实度抽检：守护 count_pending_faith vs faithfulness_check.pending_count
-    daemon = scalar(conn, """
-        select count(*) from summaries s
-        join transcripts t on t.uid=s.uid and t.status='ok' and t.chars>0
-        join items i on i.uid=s.uid
-        where s.status='ok' and (s.faith_status='' or s.faith_status is null)
-          and coalesce(i.keep_status,'')!='drop'""")
-    script = scalar(conn, """
-        select count(*) from summaries s
-        join transcripts t on t.uid=s.uid and t.status='ok' and t.chars>0
-        join items i on i.uid=s.uid
-        where s.status='ok' and (s.faith_status='' or s.faith_status is null)
-          and coalesce(i.keep_status,'')!='drop'""")
-    check("A3 待忠实度抽检口径", daemon == script, f"守护 {daemon} / 脚本 {script}")
+    #
+    # 2026-12-08 修正（第三次）：**判法本身错了**，不是阈值问题。
+    # 两个函数现在都是 `select count(*) {FAITH_PENDING_FROM} where {FAITH_PENDING_WHERE}`
+    # ——口径唯一来源已经是 core.store 的常量，所以「数值相等」根本不是口径
+    # 一致的必要条件：faith 正在跑时，两次查询相隔几十毫秒就会差 1（实测
+    # 163/162 → 162/162），差值不稳定，于是每轮都误报。
+    # 真正要锁的是「没人再抄一份 SQL」：静态断言两处都引用同一常量，
+    # 动态数值只做并发容差（差值 ≤2）。
+    try:
+        faith_mod = import_mod("faithfulness_check")
+        d1 = int(daemon_mod.count_pending_faith()) if daemon_mod else -1
+        s1 = int(faith_mod.pending_count(conn))
+        daemon, script = d1, s1
+        # 静态：守护函数必须走常量，不许自写 where
+        _dm_src = (ROOT / "scripts" / "pipeline_daemon.py").read_text(encoding="utf-8")
+        _fm_src = (ROOT / "scripts" / "faithfulness_check.py").read_text(encoding="utf-8")
+        _i = _dm_src.find("def count_pending_faith")
+        _body = _dm_src[_i:_i + 2000] if _i >= 0 else ""
+        # 只认「用花括号插值这两个常量」的形式；自写 SQL 不会这么写。
+        single_source = ("{FAITH_PENDING_FROM}" in _body
+                         and "{FAITH_PENDING_WHERE}" in _body)
+        single_source = single_source and "FAITH_PENDING_WHERE" in _fm_src
+        same_a3 = single_source and abs(d1 - s1) <= 2
+        extra = "" if same_a3 else (
+            "" if single_source else "（有函数没走 core.store 常量，口径可能分叉）")
+    except Exception as exc:  # noqa: BLE001
+        same_a3 = False
+        daemon = script = -1
+        extra = ""
+        print(f"    （A3 计数调用失败：{type(exc).__name__}: {exc}）")
+    check("A3 待忠实度抽检口径（两处引用同一常量，数值带并发容差）", same_a3,
+          f"守护 {daemon} / 脚本 {script}{extra}")
 
-    # A4 待关键帧
-    daemon = scalar(conn, """
-        select count(*) from items i
-        where i.media_kind='video' and i.transcript_status='ok'
-          and coalesce(i.keep_status,'')!='drop'
-          and (i.keyframe_status='' or i.keyframe_status is null)""")
-    script = scalar(conn, """
-        select count(*) from items i
-        where i.media_kind='video' and i.transcript_status='ok'
-          and coalesce(i.keep_status,'')!='drop'
-          and (i.keyframe_status='' or i.keyframe_status is null)""")
-    check("A4 待关键帧口径", daemon == script, f"守护 {daemon} / 脚本 {script}")
+    # A4 待关键帧：守护 count_pending_keyframes vs generate_video_keyframes.pick_items
+    #
+    # 守护调用脚本时传的是 `--limit 200 --all`，所以脚本侧要按 process_all=True 取全量。
+    try:
+        daemon = int(daemon_mod.count_pending_keyframes()) if daemon_mod else -1
+        kf_mod = import_mod("generate_video_keyframes")
+        script = len(kf_mod.pick_items(conn, 0, True, False))
+    except Exception as exc:  # noqa: BLE001
+        daemon = script = -1
+        print(f"    （A4 计数调用失败：{type(exc).__name__}: {exc}）")
+    check("A4 待关键帧口径（守护函数 == 脚本函数）", daemon == script,
+          f"守护 {daemon} / 脚本 {script}")
 
     # A5 三方计数一致（R22）：看门狗曾经自己抄了一份口径——「summarize」取的
     # 是「faith_status 为空」的存量（那是忠实度未判），又漏 keep 过滤，
@@ -149,7 +174,7 @@ def check_pending_alignment(conn: sqlite3.Connection) -> None:
     try:
         sup_mod = import_mod("pipeline_supervisor")
         dog_mod = import_mod("pipeline_watchdog")
-        d = daemon_mod.count_pending() if daemon_mod else (None, None, None)
+        d = tuple(daemon_mod.count_pending()) if daemon_mod else (None, None, None)
         s = sup_mod.pending_counts()
         w = dog_mod.pending_counts()
         # R25：不仅要比数值，还要比**覆盖了哪些阶段**。此前看护只数
@@ -159,13 +184,32 @@ def check_pending_alignment(conn: sqlite3.Connection) -> None:
         need = {"transcribe", "polish", "summarize", "rewrite",
                 "images", "keyframes", "faith", "halluc", "rebuild"}
         missing = sorted(need - set(s) - set(w))
-        same = (not missing
-                and d[0] == s.get("transcribe") and d[1] == s.get("polish")
-                and d[2] == s.get("summarize")
-                and all(w.get(k) == s.get(k) for k in s))
-        detail = ("" if same else
-                  (f"缺阶段 {missing}" if missing
-                   else f"守护 {d} / 看护 {s} / 看门狗 {w}"))
+        # 2026-12-08：流水线在跑时待办数是**动态**的——关键帧一完成就多出 OCR
+        # 正文，立刻多一条待摘要；忠实度批处理随时落库。三处函数各自查库、
+        # 相隔几十毫秒，必然差 1~2。这与口径分叉是两件事（实测连查三次
+        # 91/91/91 → 92/92/92 完全同步）。所以采两轮，**只比对两轮都相同的
+        # 计数器**：变了的计数器说明该阶段正在推进，跳过；没变的要求严格相等。
+        # 这样空闲期仍是全量严格比对，忙碌期也不会误报。
+        s2 = sup_mod.pending_counts()
+        w2 = dog_mod.pending_counts()
+        d2 = tuple(daemon_mod.count_pending()) if daemon_mod else (None, None, None)
+        stable = {k for k in set(s) & set(w)
+                  if s.get(k) == s2.get(k) and w.get(k) == w2.get(k)}
+        moving = sorted((set(s) | set(w)) - stable)
+        mism = [f"{k}: 看护{s.get(k)}≠看门狗{w.get(k)}"
+                for k in sorted(stable) if w.get(k) != s.get(k)]
+        dmis = []
+        if d == d2 and d[0] is not None:
+            for k, idx in (("transcribe", 0), ("polish", 1), ("summarize", 2)):
+                if k in stable and d[idx] != s.get(k):
+                    dmis.append(f"守护.{k}={d[idx]}≠看护{s.get(k)}")
+        same = not missing and not mism and not dmis
+        if same and moving:
+            detail = f"流水线在途（{','.join(moving)} 在变），其余计数器一致，非分叉"
+        else:
+            detail = ("" if same else
+                      (f"缺阶段 {missing}" if missing
+                       else "；".join(mism + dmis)))
     except Exception as exc:  # noqa: BLE001
         same = False
         detail = f"调用失败：{type(exc).__name__}: {exc}"
@@ -174,10 +218,30 @@ def check_pending_alignment(conn: sqlite3.Connection) -> None:
     # A6 进度/统计口径（R25）：summary_stats 与 publish_progress 控制台
     # 曾各自写「没有 ok 摘要」的 SQL，比守护多算 8 条（no_body/gave_up 残留），
     # 于是日志说 0、控制台说 8，永远对不上。
-    stats = _store.summary_stats(conn)
+    #
+    # 2026-12-08：改成**同一读事务快照**内比两次。原来拿 A2 算的 truth 来比，
+    # 中间隔着一次守护计数调用（几百毫秒），守护正在跑摘要时必然差 1~N 条，
+    # 自检随机报红。这里另开连接 BEGIN，两次读落在同一个 WAL 快照上。
+    import inspect
+
+    single_src = "count_summary_pending(conn)" in inspect.getsource(_store.summary_stats)
+    try:
+        _c2 = sqlite3.connect(DB, timeout=30)
+        _c2.row_factory = sqlite3.Row
+        try:
+            _c2.execute("BEGIN")
+            _stats = _store.summary_stats(_c2).get("pending", -1)
+            _now = _store.count_summary_pending(_c2)
+            _c2.execute("COMMIT")
+        finally:
+            _c2.close()
+    except Exception as exc:  # noqa: BLE001
+        _stats, _now = -1, -2
+        print(f"    （A6 快照读取失败：{type(exc).__name__}: {exc}）")
     check("A6 统计待摘要 == 守护计数（summary_stats 单一口径）",
-          int(stats.get("pending", -1)) == truth,
-          f"统计 {stats.get('pending')} / 真值 {truth}")
+          single_src and int(_stats) == int(_now),
+          f"统计 {_stats} / 同时刻 {_now}"
+          + ("" if single_src else "；summary_stats 又内联了 SQL，必须调 count_summary_pending"))
 
 
 # ---------------------------------------------------------------- B. 状态机
@@ -196,12 +260,23 @@ def check_state_machine(conn: sqlite3.Connection) -> None:
     check("B2 filtered 终态独立于 not_requested", bad == 0, f"违规 {bad} 条")
 
     # B3 摘要存在但对应转录缺失（忠实度抽检永远选不到 → 计数卡死）
-    n = scalar(conn, """
+    #
+    # 2026-12-08 修正：原断言只看「无转录」，把三类不该检的条目也算成卡死：
+    #   ① 不进卷的（asset/excluded）——它们本来就不进知识库，检了没意义；
+    #   ② 有画面文字的图文——pending_count 与 pick 已改成「转录有效 **或**
+    #      画面文字 ≥20 字」就能选到，不会卡死。
+    # 剩下的才是真卡死：进卷 + 待检 + 既无转录也无画面文字。
+    from core.store import IN_VOLUME_WHERE as _IVW  # A17 进卷口径（唯一来源）
+
+    n = scalar(conn, f"""
         select count(*) from summaries s
-        where s.status='ok' and (s.faith_status='' or s.faith_status is null)
+        join items i on i.uid = s.uid
+        where s.status = 'ok' and (s.faith_status = '' or s.faith_status is null)
+          and {_IVW}
           and not exists (select 1 from transcripts t
-                          where t.uid=s.uid and t.status='ok' and t.chars>0)""")
-    check("B3 无转录的待检摘要（会卡住守护）", n == 0,
+                          where t.uid = s.uid and t.status = 'ok' and t.chars > 0)
+          and length(coalesce(i.ocr_text, '')) < 20""")
+    check("B3 无证据的待检摘要（会卡住守护）", n == 0,
           f"{n} 条（这些条目的待检计数永远降不下来）")
 
     # B4 drop 条目的摘要不应占用忠实度抽检额度
@@ -273,12 +348,36 @@ def check_state_machine(conn: sqlite3.Connection) -> None:
           probe is True, probe if isinstance(probe, str) else "探针通过")
 
     # B8 关键帧状态取值合法（防止拼错字段导致永远匹配不上待办口径）
-    bad = scalar(conn, """
+    #
+    # 【2026-12-08 R55】补 no_visual：抖音音乐/图文下载下来只有音频流，ffmpeg
+    # 抽帧必然失败，generate_video_keyframes 会标 'no_visual'（内容本来没画面，
+    # 终态不该重试）——与「有画面但抽帧失败」的 'failed' 必须分开，否则那 4 条
+    # 会被反复重试且永远算「没做完」。这里原来只认三个值，把合法取值判成非法。
+    #
+    # 教训：白名单是硬编码的，脚本新写一个状态值它就滞后。所以额外扫一遍
+    # 源码里 `keyframe_status='xxx'` 的字面量，两边不同步就报出来——白名单
+    # 与写入方必须同一个集合，不能靠人记得同时改两处。
+    kf_ok = ("done", "missing", "failed", "no_visual")
+    bad = scalar(conn, f"""
         select count(*) from items
         where keyframe_status is not null and trim(keyframe_status)!=''
-          and keyframe_status not in ('done','missing','failed')""")
+          and keyframe_status not in ({",".join("'" + v + "'" for v in kf_ok)})""")
     check("B8 keyframe_status 取值合法", bad == 0,
           f"非法 {bad} 条" + ("" if bad == 0 else "（会导致待办口径永远选不中/永远选中）"))
+
+    written = set()
+    for rel in ("scripts/generate_video_keyframes.py", "scripts/retry_no_visual.py",
+                "core/forms.py", "core/store.py"):
+        p = ROOT / rel
+        if not p.exists():
+            continue
+        for m in re.finditer(r"keyframe_status\s*=\s*'([a-z_]+)'",
+                             p.read_text(encoding="utf-8")):
+            written.add(m.group(1))
+    drift = sorted(written - set(kf_ok))
+    check("B8b 关键帧状态白名单与脚本写入值同源", not drift,
+          "写入值不在白名单：" + ", ".join(drift) if drift
+          else f"两边一致（{len(kf_ok)} 个取值）")
 
     # B9 items.transcript_status 与 transcripts.status 口径一致
     #
@@ -657,9 +756,12 @@ def check_delivery_state(conn: sqlite3.Connection) -> None:
             if "## 全部条目索引" not in text:
                 continue
             sec = text.split("## 全部条目索引", 1)[1]
-            for m in re.finditer(r"^- (\d{2})-\d{4}　", sec, re.M):
+            # R45：综述索引从 `- 编号　标题` 裸行改为表格 `| 编号 | 标题 |`
+            # （ima 剥掉 `- ` 列表符号）。两种格式都认，兼容重建前后的卷。
+            for m in re.finditer(r"^(?:- (\d{2})-\d{4}　|\| (\d{2})-\d{4} \|)", sec, re.M):
                 total += 1
-                if m.group(1) == "29":
+                prefix = m.group(1) or m.group(2)
+                if prefix == "29":
                     bad_prefix.add(p.name)
         check("G9 综述索引不含待复核编号（29 段不进 ima）",
               not bad_prefix, f"{len(bad_prefix)} 个综述卷含 29 段编号")
@@ -715,7 +817,10 @@ def check_q70_rewrite_loop() -> None:
             """
             select count(*) from summaries s
             join transcripts t on t.uid = s.uid and t.status = 'ok' and t.chars > 0
+            join items i on i.uid = s.uid
             where s.needs_rewrite = 1 and s.rewrite_attempts < ?
+              and ((i.decision_layer = 'core' and i.decision_status = 'keep')
+                   or (i.decision_layer = 'review' and i.decision_status = 'hold'))
             """, (store.MAX_REWRITE,)).fetchone()[0])
         n_flagged = int(conn.execute(
             "select count(*) from summaries where needs_rewrite = 1").fetchone()[0])
@@ -778,7 +883,7 @@ def check_q70_rewrite_loop() -> None:
         check("G25 faithfulness_check 可导入", False, f"{type(exc).__name__}: {exc}")
         return
     rs_src = _inspect.getsource(fc.rescore_suspect)
-    per_row = ('write_verdict(conn, row["uid"], status, note)' in rs_src
+    per_row = ('write_verdict(conn, row["uid"], status, note' in rs_src
                and "index % 10" not in rs_src
                and rs_src.count("conn.commit()") >= 2)
     check("G25 重判每条提交（长事务会把成本记账拖死 10 分钟）", per_row,
@@ -1320,11 +1425,30 @@ def check_r30(conn: sqlite3.Connection) -> None:
         len(re.findall(r"^###\s+21-\d{4}｜", f.read_text(encoding="utf-8"), re.M))
         for f in vol_files
     ) if vol_files else 0
-    db_n = scalar(conn, "select count(*) from items "
-                        "where bucket='未归类' and keep_status='keep'")
-    check(f"G38 入卷未归类 {db_n} 条 vs 待归类卷 {vol_n} 条（口径一致）",
-          vol_files == [] or db_n <= vol_n + 1,
-          "" if db_n <= vol_n + 1 else
+    # 【A17 切生产 2026-12-07】库侧口径同步到 decision_*：待归类卷只收
+    # core/keep；原来 23 条 bucket=未归类&keep 里 16 条已判 hold(进30卷)、
+    # 2 条判 asset(库内)，只有 5 条 core/keep 该进待归类卷。不同步就会误报。
+    # 【2026-12-10 盲区修补】原断言只数 bucket='未归类'，漏掉 bucket='' 空串。
+    # 空串不是 backfill_bucket 的回填目标（它只填「未归类」），33 条 core/keep
+    # 空串靠 classify_item_with_fallback 判出领域、正确进领域卷，直接并进 db_n
+    # 会误报。真正在卷上「判不出领域」的持久标记是 intent_source='unjudged'
+    # （build_kb._write_intent_source 每次构建落库）。所以双口径并存、不替换：
+    #   db_n      = 原口径 bucket='未归类'（保留漏回填检测能力）
+    #   db_blank  = 新口径 bucket 空串 AND unjudged（覆盖盲区；空串 33 条全是
+    #               default/matched，不计入，零误报）
+    # 实测 db_n=1（洗护原浆，bucket='未归类'且 unjudged）、db_blank=0，
+    # 待归类卷那 1 条精确闭合。若哪天有条目 bucket 空串且现码判不出却没进卷，
+    # db_blank 会亮红；若未归类漏回填，db_n 仍会亮红——两种回归都拦住。
+    db_n = scalar(conn, "select count(*) from items where bucket='未归类' "
+                        "and decision_layer='core' and decision_status='keep'")
+    db_blank = scalar(conn, "select count(*) from items "
+                            "where (bucket='' or bucket is null) "
+                            "and intent_source='unjudged' "
+                            "and decision_layer='core' and decision_status='keep'")
+    db_total = db_n + db_blank
+    check(f"G38 入卷未归类 {db_n} + 空串未判 {db_blank} 条 vs 待归类卷 {vol_n} 条（口径一致）",
+          vol_files == [] or db_total <= vol_n + 1,
+          "" if db_total <= vol_n + 1 else
           "backfill_bucket.decide() 又漏了 uid：模型兜底结果没回填")
 
     # G39 死信：已有正文的条目不该还挂着开放死信
@@ -1449,11 +1573,19 @@ def check_r31() -> None:
           body == plain,
           "" if body == plain else "原文被改写，等于篡改 OCR 证据")
 
+    # R35 口径订正：旧护栏用「UNSTOPPABLI RANGEDRIGONM 32330 …」这串
+    # 水印/装饰字代表「纯英文图文」，于是把乱码当成必须保留的导读。
+    # 真正的边界是 L1/L2 分层：L1 原文一个字不丢，L2 只放行可读句子。
     en = "UNSTOPPABLI\nRANGEDRIGONM\n32330\nMLLO\nUTOPIA"
-    en_lead = ocr_lead(en)
-    check("G52 纯英文图文不被中文门槛误删",
-          "UNSTOPPABLI" in en_lead,
-          "" if "UNSTOPPABLI" in en_lead else "纯英文条目导读被整段拿掉")
+    en_body, _ = render_ocr(en, 1)
+    en_readable = ("Beads for fun. High quality. Love life. "
+                   "Design from ENO studio.")
+    check("G52 纯英文图文不被中文门槛误删（L1 照录 + 可读英文进 L2）",
+          "UNSTOPPABLI" in en_body and ocr_lead(en_readable) != "",
+          "纯英文原文的 L1 照录或可读英文句子的 L2 导读被误删")
+    check("G52b 纯 ASCII 碎片不进 L2「讲了什么」",
+          ocr_lead(en) == "",
+          "水印/装饰字/识别碎片仍被当成摘要（实测 9 条）")
 
     # ---- R31 追加：折叠块与关键帧碎片（用户连举 5 例）--------------------
     from core.md_design import collapsible
@@ -1504,9 +1636,12 @@ def check_r31() -> None:
 
     from core.md_design import bullet_list
     bl = bullet_list(["短项甲", "短项乙", "短项丙"])
-    check("G56 并列短项压成一行（不再每项占两行把条目拉长）",
-          len(bl) == 2 and "　" in bl[0] and bl[0].count("·") == 3,
-          "" if len(bl) == 2 else "要点又变回逐条空行，版面重新变成长条")
+    # R45：旧版把短项压成一行（实测「一堵墙」），改为逐行编号——
+    # 数字 + 全角空格是纯文字，ima 保留（`- 列表` 会被剥）。
+    check("G56 并列短项逐行编号（ima 保留纯文字序号）",
+          len(bl) == 6 and bl[0] == "1　短项甲" and bl[2] == "2　短项乙"
+          and bl[4] == "3　短项丙",
+          "" if len(bl) == 6 else "要点排版偏离逐行编号，又变回压行或空行墙")
 
     from core.ocr_shape import frame_explanation
     expl, kind = frame_explanation(cases["节奏谱"])
@@ -1560,6 +1695,1155 @@ def check_r31() -> None:
           else "又出现自写分类，库与卷会长期打架")
 
 
+def check_a17_shadow(conn: sqlite3.Connection) -> None:
+    """[Q] A17 Shadow 口径（v12）：只记录不处置，状态机自洽。
+
+    用户 2026-12-06 21:54 拍板「按 A17 来」。这组检查守五件事：
+    schema 规范（新列不写进 create table）、分层/状态/原因码/策略版本自洽、
+    **Shadow 绝不能把 hold 写进生产 keep_status**、复核选样必须含被排除样本、
+    人工 verdict 只能取合法值。全部只读。
+    """
+    import json
+
+    from core import decision_policy as dp
+
+    cols = {r[1] for r in conn.execute("pragma table_info(items)")}
+    needed = {"decision_layer", "decision_status", "reason_codes",
+              "policy_version", "decided_at"}
+    missing = sorted(needed - cols)
+    check("Q1 v12 五个新增列齐备", not missing, f"缺 {missing}" if missing else "")
+
+    # 铁律：新增列不要写进 create table，存量库执行 SCHEMA 会报 no such column。
+    src = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+    block = src.split("create table if not exists items (", 1)[-1].split(");", 1)[0]
+    leaked = [c for c in sorted(needed) if c in block]
+    check("Q2 新增列未写进 items create table", not leaked, f"泄漏 {leaked}")
+
+    bad_status = scalar(conn, """
+        select count(*) from items where decision_status != ''
+          and decision_status not in ('keep','hold','drop')""")
+    check("Q3 decision_status 取值合法（含 hold）", bad_status == 0,
+          f"违规 {bad_status} 条")
+
+    bad_layer = scalar(conn, """
+        select count(*) from items where decision_status != ''
+          and decision_layer not in ('core','asset','review','excluded')""")
+    check("Q4 decision_layer 取值合法", bad_layer == 0, f"违规 {bad_layer} 条")
+
+    versions = [r[0] for r in conn.execute(
+        "select distinct policy_version from items where decision_status != ''")]
+    check("Q5 policy_version 唯一且与代码一致",
+          not versions or versions == [dp.POLICY_VERSION], f"{versions}")
+
+    bad_codes = 0
+    for row in conn.execute(
+        "select reason_codes from items where decision_status != ''"
+    ):
+        try:
+            codes = json.loads(row["reason_codes"])
+            if (not isinstance(codes, list) or not codes
+                    or any(c not in dp.REASON_CODES for c in codes)):
+                bad_codes += 1
+        except (ValueError, TypeError):
+            bad_codes += 1
+    check("Q6 reason_codes 为已知码的非空 JSON 数组", bad_codes == 0,
+          f"异常 {bad_codes} 条")
+
+    bad_pair = scalar(conn, """
+        select count(*) from items where decision_status != '' and (
+          (decision_layer='excluded' and decision_status!='drop') or
+          (decision_layer='review'   and decision_status!='hold') or
+          (decision_layer in ('core','asset') and decision_status!='keep'))""")
+    check("Q7 分层与状态组合自洽", bad_pair == 0, f"违规 {bad_pair} 条")
+
+    # A17 的硬边界：Shadow 只记录，不能偷偷把生产两态改成三态。
+    bad_keep = scalar(conn, """
+        select count(*) from items
+        where keep_status not in ('','keep','drop')""")
+    check("Q8 Shadow 未把 hold 写进生产 keep_status", bad_keep == 0,
+          f"违规 {bad_keep} 条")
+
+    tables = {r[0] for r in conn.execute(
+        "select name from sqlite_master where type='table'")}
+    if "decision_reviews" not in tables:
+        check("Q9 复核选样含被排除样本", False, "缺 decision_reviews 表")
+        check("Q10 verdict 取值合法", False, "缺 decision_reviews 表")
+        return
+    n = scalar(conn, "select count(*) from decision_reviews")
+    drop_n = scalar(conn, "select count(*) from decision_reviews "
+                          "where legacy_keep_status='drop'")
+    check("Q9 复核选样含被排除样本", n == 0 or drop_n > 0,
+          f"样本 {n} 条，其中历史 drop {drop_n} 条")
+    bad_v = scalar(conn, """
+        select count(*) from decision_reviews
+        where verdict != '' and verdict not in
+          ('confirm','overturn_keep','overturn_drop','need_evidence')""")
+    check("Q10 verdict 取值合法", bad_v == 0, f"违规 {bad_v} 条")
+
+    # 【A17 切生产 2026-12-07】Q17–Q19：严格 A17 落地的三项不变量。
+    # Q17：进卷口径必须走 core.store 的唯一来源。
+    # 【R50 2026-12-08】断言形式换了：原来查的是字面 SQL 字符串，而 build_kb
+    # 现在改成调用 `store.in_volume_where('', include_asset=True)` —— 字面串
+    # 消失不等于口径丢了。改查「确实走唯一来源」+「显式声明纳入 asset」：
+    # asset 进 31 素材与图集卷，不再是「只留库内」；但质检/重写池/待办计数
+    # 仍用默认口径（不含 asset），否则会给读不出正文的条目排永远做不完的假待办。
+    kb_src = (Path(__file__).resolve().parent / "build_kb.py").read_text(encoding="utf-8")
+    load_rows_ok = (kb_src.count("in_volume_where('', include_asset=True)") >= 2)
+    check("Q17 build_kb 进卷走 store 唯一来源，且显式纳入 asset（图集卷）",
+          load_rows_ok, "load_rows 与 load_content 必须都传 include_asset=True")
+    # Q18：弃权卷(30)进 ima、待复核卷(29)跳过——两批分开不可混。
+    hold_folder_ok = "SLOT_HOLD = 30" in kb_src and "folders[SLOT_HOLD]" in kb_src
+    skip_only_review = kb_src.count("if folder.slot == SLOT_REVIEW:") >= 1 \
+        and "if folder.slot in (SLOT_REVIEW, SLOT_HOLD):" not in kb_src.split("sync_volumes")[1][:3000]
+    check("Q18 弃权卷进 ima / 待复核卷跳过（两批分开）",
+          hold_folder_ok and skip_only_review,
+          "29 不投、30 投，综述排除两批")
+    # Q19：严格 A17 后无条目落进「未分流」黑洞——四层合计 = 全库。
+    four = scalar(conn, """select count(*) from items where
+        (decision_layer='core' and decision_status='keep') or
+        (decision_layer='review' and decision_status='hold') or
+        (decision_layer='asset' and decision_status='keep') or
+        (decision_layer='excluded' and decision_status='drop')""")
+    total = scalar(conn, "select count(*) from items")
+    check("Q19 全库条目都落在 A17 四个合法组合（无未分流）",
+          four == total, f"四层 {four} / 全库 {total}")
+
+    # 【A17 增量断点 2026-12-07】Q20–Q22：新收藏必须能自动拿到 A17 判定。
+    # 背景：build_kb 进卷硬门槛是 core/keep + review/hold，decision 为空的
+    # 新条目会被静默过滤。存量靠手动打标，但守护 16 步里没有打标脚本——
+    # 新收藏会永远卡在空 decision、进不了卷、到不了 ima。这组检查守三件事：
+    # 守护两个重建分支都接了增量打标、打标脚本有 only-unmarked 隔离、
+    # 打标必须早于 build_kb（否则本轮重建仍漏新条目）。
+    daemon_src = (Path(__file__).resolve().parent / "pipeline_daemon.py").read_text(encoding="utf-8")
+    shadow_src = (Path(__file__).resolve().parent / "shadow_decision.py").read_text(encoding="utf-8")
+    incremental_call = 'call("shadow_decision.py", "--apply", "--only-unmarked")'
+    check("Q20 守护两个重建分支都接了 A17 增量打标",
+          daemon_src.count(incremental_call) >= 2,
+          f"调用点 {daemon_src.count(incremental_call)} 处（应 ≥2：收工 + 裁决重建）")
+    has_only_unmarked = ('--only-unmarked' in shadow_src
+                         and "coalesce(i.policy_version, '') = ''" in shadow_src
+                         and "if args.only_unmarked and not rows" in shadow_src)
+    check("Q21 shadow_decision 有 only-unmarked 隔离（不覆盖存量）",
+          has_only_unmarked, "增量模式须只打未打标条目、空转静默跳过")
+    # 每个调用点都必须排在对应 build_kb --export 之前
+    positions = [p for p in
+                 [daemon_src.find(incremental_call), daemon_src.find(incremental_call, daemon_src.find(incremental_call) + 1)]
+                 if p >= 0]
+    kb_after = all(daemon_src.find('call("build_kb.py", "--export")', p) > p for p in positions)
+    check("Q22 A17 打标排在 build_kb 重建之前（新条目当轮能进卷）",
+          len(positions) >= 2 and kb_after,
+          f"打标点 {len(positions)} 处，全部早于 build_kb={kb_after}")
+
+    # 【术语纠正误标修复 2026-12-07】Q23：numeric_drift 无漂移时返回空串，
+    # 但 note 会拼上「术语纠正 N 处」。suspect 判定必须只认真漂移段，
+    # 否则纯术语纠正条目被误标 halluc suspect、卷里挂误导提示。
+    # 2026-12-07 G9：同性质的「数量词纠回」也必须剥离，故改为前缀元组常量。
+    polish_src = (Path(__file__).resolve().parent / "polish_transcript.py").read_text(encoding="utf-8")
+    drift_guard = ('not seg.startswith(_NOTE_NOT_DRIFT)' in polish_src
+                   and '_NOTE_NOT_DRIFT = ("术语纠正", "数量词纠回")' in polish_src
+                   and 'f"数字漂移：{drift_part}"' in polish_src
+                   and 'if drift_flag not in old_flags' in polish_src)
+    check("Q23 纠错 suspect 只认真漂移、术语纠正不误标（flag 去重）",
+          drift_guard, "suspect 判定须剥离「术语纠正/数量词纠回」段且 flag 去重")
+
+    # Q24：编排器断点续跑只认 rc==0 为完成；失败步骤重启后必须重试。
+    orch_src = (Path(__file__).resolve().parent / "full_refresh_force.py").read_text(encoding="utf-8")
+    check("Q24 编排器失败步骤会被重试（断点只认 rc==0）",
+          's.get("rc") == 0' in orch_src,
+          "done 集合须只含 rc==0 的步骤，失败步骤重启不 SKIP")
+
+
+def check_review_tiers_alignment() -> None:
+    """[Q25-Q28] 2026-12-07 复核队列分档对齐（用户连举 ASR 专名/措辞案例）。
+
+    守四件事：Python 与 SQL 分档共用同一判据（历史踩过 981 vs 1000）；
+    纯软信号不占 C 档；措辞/专名近义差异降 A 档；faith_note 不再重复拼接。
+    全部只读，不启服务、不写库。
+    """
+    import sqlite3 as _sqlite3
+    from pathlib import Path as _Path
+
+    from core import review_tiers as rt
+    from core.hallucination import drift_only_note
+
+    root = _Path(__file__).resolve().parents[1]
+    urq_src = (root / "scripts" / "upload_review_queue.py").read_text(encoding="utf-8")
+    fc_src = (root / "scripts" / "faithfulness_check.py").read_text(encoding="utf-8")
+
+    check("Q25 分档 SQL 与 Python 共用 drift_only_note/wording_only_note 判据",
+          '"drift_only_note", 1' in urq_src
+          and '"wording_only_note", 1' in urq_src
+          and 'from core.hallucination import drift_only_note' in urq_src
+          and 'from core.review_tiers import wording_only_note' in urq_src,
+          "两个自定义函数都要注册且来自权威模块")
+
+    # C 档判据：纯软信号不再无条件升 C；数字类不再直通 C
+    check("Q26 C 档不收纯软信号、不因含数字直通 C",
+          "coalesce(drift_only_note(t.halluc_note),0)=0" in urq_src
+          and "%数字%" not in urq_src.split("_TIER_C")[1].split("_TIER_B")[0]
+          and "if not drift_only_note(halluc_note" in (root / "core" / "review_tiers.py").read_text(encoding="utf-8"),
+          "硬证据才进 C；4060Ti/6倍等正常数字笔记不被误升")
+
+    # 措辞差异降 A 档：Python 版与 SQL 版都要有
+    check("Q27 措辞/专名近义差异降 A 档（不再占用人工复核）",
+          "wording_only_note(faith_note" in (root / "core" / "review_tiers.py").read_text(encoding="utf-8")
+          and "coalesce(wording_only_note(s.faith_note),0)=0" in urq_src
+          and callable(rt.wording_only_note),
+          "判定文字自认 ASR 错字/换名/概括粒度的，降到可批量放行")
+
+    # 硬编造特征不能被误降档
+    check("Q28 措辞降档对真编造保守（主题不符/凭空杜撰不降）",
+          rt.wording_only_note("摘要与原文主题完全不符，凭空杜撰") is False
+          and rt.wording_only_note("原文提到的是剪映 Adult Skill 技能，而非通用的剪映插件") is True
+          and rt.wording_only_note("'释迦'极可能是语音识别错误") is True,
+          "硬特征优先于软特征")
+
+    # faith_note 重复拼接修复（p4：改成 parts 列表各拼一次，天然不重复）
+    check("Q29 faith_note 不再把同一段问题拼两遍",
+          ('"｜".join(parts)' in fc_src or "'｜'.join(parts)" in fc_src)
+          and 'f"{note}｜{adj}"' not in fc_src,
+          "p4 的 note 由 _merge_verdict 的 parts 顺序拼接，不再有「problems + adj」双写路径")
+
+    # 标题锚点防错误扩散（Q30-Q32）
+    from core import title_anchor as ta
+    polish_src = (root / "scripts" / "polish_transcript.py").read_text(encoding="utf-8")
+    check("Q30 纠错 prompt 注入标题锚点（数字/专名禁止改）",
+          "from core.title_anchor import title_anchor_line" in polish_src
+          and "title_anchor" in polish_src.split("def build_prompt")[1][:1200],
+          "20→2 / 十佳→释迦 必须在源头被约束")
+    check("Q31 标题锚点能检出 20→2 与十佳缺失",
+          "20→2" in ta.title_conflicts(
+              "GitHub 上这 20 个开源工具", "GitHub 上这 2 个回应工具")
+          and any("十佳" in x for x in ta.title_conflicts(
+              "世界电影十佳", "世界电影释迦个人的观点")),
+          "最小口径必须命中已实测的两个真实案例")
+    check("Q32 标题锚点不误报集数/期数/正常数字",
+          ta.title_conflicts("【342期】高性价比人生指南", "高性价比人生指南是啥") == []
+          and ta.title_conflicts("75家的大模型免费额度", "整合 75 家厂商免费额度") == []
+          and ta.title_conflicts("AI做PPT四大场景", "AI 做 PPT 的方法") == [],
+          "集数/设备型号/标题写作手法不算错误扩散")
+    check("Q33 中文数量词不跨词切分（九三大阅兵 ≠ 三大）",
+          ta.title_quantity_words("九三大阅兵，让我们共同见证中国力量 #93阅兵") == []
+          and ta.title_anchor_line("九三大阅兵") == ""
+          and "标题里的数量词：" not in ta.title_anchor_line(
+              "九三大阅兵，让我们共同见证中国力量 #93阅兵")
+          and ta.title_quantity_words("第八十中学") == []
+          and ta.title_quantity_words("Edge浏览器三大神仙用法") == ["三大"]
+          and ta.title_quantity_words("北京电影学院老师：本世纪的世界电影十佳") == ["十佳"],
+          "中文无词边界，须挡「九三|大阅兵」误切；真「三大」与十佳须保留")
+
+    # 语义锚点：替代字符级数字比对（Q34-Q36，2026-12-07 用户三例）
+    from core import semantic_anchor as sa
+    check("Q34 语义锚点抓语义主体，不做字符级数字比对",
+          any(a.text == "最后一页" and a.kind == "quoted"
+              for a in sa.extract_anchors(
+                  "73集：下集《最后一页》电吉他间奏教学视频 #最后一页"))
+          and not any(a.text == "三大"
+                      for a in sa.extract_anchors("九三大阅兵 #93阅兵"))
+          and sa.semantic_coverage(
+              "73集：下集《最后一页》", "今天我们练的是《最后一页》")["covered"]
+          and sa.find_asr_name_errors("九三大阅兵 #93阅兵", "9月3号阅兵") == [],
+          "《最后一页》须被识别；九三不得切出三大；不得报数字形态冲突")
+    check("Q35 疑似错字只收真错字，不收写法差异",
+          sa.find_asr_name_errors("Windows11 #Windows11", "Wen11洋老板终于来了") != []
+          and sa.find_asr_name_errors("workbuddy #workbuddy", "用 workbody 剪视频") != []
+          and sa.find_asr_name_errors("指板逻辑 #指板逻辑", "今天讲纸板逻辑") != []
+          and sa.find_asr_name_errors("skills #skills", "创建专属 Skill") == []
+          and sa.find_asr_name_errors("sora2 #sora2", "sora免费方法") == []
+          and sa.find_asr_name_errors("Voice-Pro #Voice-Pro", "voicepro 识别") == []
+          and sa.find_asr_name_errors("LIVE #LIVE", "OFFICIAL LIKE VIDEO") == [],
+          "单复数/连字符/数字后缀/短词 ED=1 不得推给人复核")
+    import scripts.transcribe_batch as tb
+    tb_src = (root / "scripts" / "transcribe_batch.py").read_text(encoding="utf-8")
+    check("Q36 转录链路接入逐条偏置且可一键回退",
+          "build_prompt_for" in tb_src
+          and "initial_prompt=prompt" in tb_src
+          and "--no-item-prompt" in tb_src
+          and "core.semantic_anchor import build_item_prompt" in tb_src
+          and tb.build_prompt_for("《最后一页》 #最后一页",
+                                  use_item_prompt=False) == tb.PROMPT
+          and len(tb.build_prompt_for("《最后一页》 #最后一页")) <= 180
+          and "Wen11" not in tb.build_prompt_for("Windows11 #Windows11"),
+          "不回灌 STT 结果、长度受控、开关可退回全局热词")
+
+    # 2026-12-07 A/B 实测教训：initial_prompt 在 Whisper 里是「上文」，模型会顺着
+    # 续写。指令式写法（「不要输出」「请保留」）实测把字数从 701 崩到 39、
+    # avg_logprob 从 -0.08 掉到 -0.92。这里守住「不得再写回指令式」。
+    _ip = tb.build_prompt_for("OpenClaw+Agency Agents系统提示词模版！")
+    _hot = tb.build_hotwords_for("OpenClaw+Agency Agents系统提示词模版！")
+    check("Q37 逐条偏置走 hotwords 且 prompt 不得指令式",
+          "hotwords" in tb_src
+          and 'prompt_mode: str = "hotwords"' in tb_src
+          and "不要输出" not in _ip and "请保留" not in _ip
+          and "【" not in _ip
+          and _hot and "  " not in _hot
+          and len(_hot.split()) == len(set(_hot.split()))
+          # 子串去重：「Agency」不得与「Agency Agents」重复注入
+          and not any(a != b and a in b
+                      for a in _hot.split() for b in _hot.split())
+          # 无锚点必须返回空串 → 不传 hotwords，行为与旧版完全一致
+          and tb.build_hotwords_for("随便一条没有专名的日常分享") == ""
+          and tb.build_hotwords_for("") == "",
+          "指令式 prompt 会让转录崩坏；hotwords 独立预算、不进上文")
+
+    # 2026-12-07 G8 三轮 A/B：把全局热词从 initial_prompt 挪进 hotwords，
+    # 实测 68→65（变差 3）——热词在 initial_prompt 里是「上文」，能建立
+    # 领域语境；挪过去只剩弱提示。但 initial_prompt 超 224 token 会被截断
+    # （previous_tokens 保留尾部 → 截掉开头的中文引导），所以词表必须压进预算。
+    check("Q38 全局 PROMPT 压在 token 预算内，热词不得并进 hotwords",
+          len(tb.PROMPT) <= 260
+          and tb.PROMPT_WORDS <= 28
+          and len(tb._read_hotword_file()) >= tb.PROMPT_WORDS
+          and tb.PROMPT.count("、") >= tb.PROMPT_WORDS - 1
+          # 全局热词必须留在 initial_prompt：hotwords 只放本条专名
+          and "Gemini" not in tb.build_hotwords_for("《最后一页》 #最后一页"),
+          "超 224 token 会截掉开头引导；热词挪 hotwords 实测 68→65 变差")
+
+    # 2026-12-07 G9：hotwords 偏置会把紧邻量词抖成同韵字
+    # （16 万星 → 16 万新 → LLM 又补成 16 万个新）。按标题确定性纠回。
+    from core.quantity_fix import fix_quantity_near_homophone as _qfix
+    _q1, _qx1 = _qfix("GitHub 狂揽 16 万星的开源项目",
+                      "吉他正狂揽 16 万个新的开源项目")
+    _q2, _qx2 = _qfix("10 万粉的博主", "这个 10 万份的资料")
+    check("Q39 数量词邻近抖动按标题纠回，且不误伤正确量词",
+          _q1 == "吉他正狂揽 16 万星的开源项目" and bool(_qx1)
+          and _q2 == "这个 10 万份的资料" and _qx2 == [],
+          "16万新/16万个新→16万星；10万份本是正确量词，不得纠成 10万粉")
+
+
+def check_a18_console(conn: sqlite3.Connection) -> None:
+    """[Q] A18 人工裁定控制台（v13）：方案 A「先裁定后应用」的不变量。
+
+    用户 2026-12-06 22:32 拍板方案 A。这组检查守六件事：v13 表与版本、
+    服务只写人工层且只听本地、应用脚本双开关且不触发守护自动重建、
+    人工分类覆盖空文件零影响、分类值域单一来源、裁定状态机自洽。
+    全部只读（不启动服务、不写库）。
+    """
+    import re as _re
+
+    from core import human_classify as hc
+
+    tables = {r[0] for r in conn.execute(
+        "select name from sqlite_master where type='table'")}
+    store_src = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+    m = _re.search(r"^SCHEMA_VERSION\s*=\s*(\d+)", store_src, _re.M)
+    code_v = int(m.group(1)) if m else -1
+    db_v = conn.execute("pragma user_version").fetchone()[0]
+    check("Q11 v13 human_decisions 表与版本一致",
+          "human_decisions" in tables and code_v == db_v and code_v >= 13,
+          f"表存在={'human_decisions' in tables} 代码 v{code_v} 库 v{db_v}")
+
+    svc = (ROOT / "scripts" / "review_console.py").read_text(encoding="utf-8")
+    app = (ROOT / "scripts" / "apply_decisions.py").read_text(encoding="utf-8")
+    page = (ROOT / "docs" / "kb-preview" / "console.html").read_text(encoding="utf-8")
+    ps = (ROOT / "scripts" / "plan_structure.py").read_text(encoding="utf-8")
+
+    svc_bad: list[str] = []
+    # 只认引号包裹的 SQL 字符串；docstring 里「绝不 update items …」这类
+    # 说明文字不算（首版正则把说明文字误判成写语句，已收紧）。
+    if _re.search(r"(?i)['\"]\s*(update|insert\s+into|delete\s+from)\s+items\b", svc):
+        svc_bad.append("服务源码出现写 items 的 SQL 语句")
+    if '"127.0.0.1"' not in svc:
+        svc_bad.append("未绑定 127.0.0.1")
+    # 端口必须避开守护链互斥端口：daemon 18735 / supervisor 18736。
+    # 撞上的后果是双向的：看护在跑→控制台 bind 失败；控制台先起→看护
+    # 误判「已有实例」退出，守护链被掐断（2026-12-06 23:09 实测）。
+    pm = _re.search(r"DEFAULT_PORT\s*=\s*(\d+)", svc)
+    port = int(pm.group(1)) if pm else -1
+    busy = set()
+    for name in ("pipeline_daemon.py", "pipeline_supervisor.py",
+                 "pipeline_watchdog.py"):
+        src = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+        for m in _re.finditer(r"(?:LOCK_PORT|SUP_LOCK_PORT)\s*=\s*(\d+)", src):
+            busy.add(int(m.group(1)))
+    if not (1024 < port < 65536):
+        svc_bad.append("默认端口非法或未定义")
+    if port in busy:
+        svc_bad.append("默认端口 %d 与守护链互斥端口 %s 冲突" % (port, sorted(busy)))
+    if _re.search(r"\(\s*['\"]0\.0\.0\.0['\"]", svc):
+        svc_bad.append("出现 0.0.0.0 绑定")
+    check("Q12 控制台服务边界（零 items 写 / 本地 / 端口避开守护链）",
+          not svc_bad, "；".join(svc_bad))
+
+    app_bad: list[str] = []
+    if "--confirm-apply" not in app or "args.apply and args.confirm_apply" not in app:
+        app_bad.append("缺 --apply --confirm-apply 双开关")
+    if "set_app_state" in app:
+        app_bad.append("写了 app_state（会触发守护自动重建卷，绕过用户确认）")
+    if "undo_batch" not in app:
+        app_bad.append("缺整批回滚")
+    check("Q13 应用脚本双开关且不触发守护自动重建",
+          not app_bad, "；".join(app_bad))
+
+    i_human = ps.find("override = human_domain(uid)")
+    i_rule = ps.find("cls = classify_item(title, desc=desc, tags=tags)",
+                     max(0, i_human))
+    priority_ok = 0 <= i_human < i_rule
+    if hc.HUMAN_CLASSIFY_PATH.exists():
+        zero_ok = isinstance(hc.load_human_classify(), dict)
+        zero_detail = "覆盖文件已存在（应用过），读函数正常"
+    else:
+        zero_ok = hc.load_human_classify() == {} and hc.human_domain("x") == ""
+        zero_detail = "空文件下零影响"
+    check("Q14 人工分类覆盖空文件零影响且优先级最高",
+          zero_ok and priority_ok,
+          zero_detail if priority_ok else "人工分支未排在规则之前")
+
+    src_bad: list[str] = []
+    if "new_value not in DOMAIN_KEYS" not in svc:
+        src_bad.append("服务未用 DOMAIN_KEYS 校验分类")
+    if "DOMAIN_CN, DOMAIN_GROUP, DOMAIN_KEYS" not in svc:
+        src_bad.append("服务未从单一来源导入分类")
+    if "/api/domains" not in page:
+        src_bad.append("页面未从 API 取分类下拉")
+    check("Q15 分类值域来自 DOMAIN_KEYS 单一来源",
+          not src_bad, "；".join(src_bad))
+
+    # 12-08 新增 `set_layer`：判定层的人工裁定（A 类放行 / OCR 三桶 / 面板丢弃）。
+    # 它不是面板动作，是 scripts/register_human_decisions.py 写的历史拍板登记，
+    # 所以 field 也扩了 decision_layer——但必须成对出现，不许乱配。
+    bad = scalar(conn, """
+        select count(*) from human_decisions
+        where action not in ('restore','exclude','recategorize','seen','note',
+                             'set_layer')
+           or field not in ('keep_status','domain','decision_layer','')
+           or applied not in (0,1) or undone not in (0,1)
+           or (applied=1 and applied_at='')
+           or (undone=1 and applied=1)
+           or (field='' and new_value!='')
+           or (action='set_layer' and field!='decision_layer')""")
+    check("Q16 human_decisions 状态机自洽", bad == 0, f"违规 {bad} 条")
+
+
+def check_faith_evidence(conn: sqlite3.Connection) -> None:
+    """[S] 忠实度判定的证据包与分级（p4，2026-12-07）。
+
+    用户指出「ASR 听错 → 摘要照抄 → 质检拿错原文判错摘要」。这一组守五件事：
+    证据同源（判定与生成看到同一份原文，含画面文字）、遗漏不判、
+    原文逐字有即放行、标题数字冲突要拦、软硬违规分级。
+    全部只读（不调模型、不写库）。
+    """
+    from core import evidence as ev
+    from core.evidence import EvidencePack
+    from core.near_match import adjudicate as _adj
+    from core.title_anchor import title_conflicts as _tc
+
+    # 1) 证据包：分块渲染 + 标签齐全 + 指纹随证据变化
+    pack = EvidencePack(
+        uid="t1", title="世界电影十佳 #电影", asr_polished="释迦个人的观点",
+        asr_raw="是家个人的观点", ocr_text="北京电影学院教授苏牧在红色座椅上",
+    )
+    rendered = ev.render_for_judge(pack)
+    check("Q104 判决证据分块且标明来源（标题/口播/原始ASR/画面文字）",
+          all(tag in rendered for tag in ("证据 1", "证据 2", "证据 3", "证据 4"))
+          and "标题" in rendered and "画面文字" in rendered,
+          "判定必须看到生成时的那份原文，含画面文字；否则必然拿错原文")
+
+    fp_same = ev.fingerprint(pack)
+    pack2 = EvidencePack(
+        uid="t1", title="世界电影十佳 #电影", asr_polished="释迦个人的观点（改过）",
+        asr_raw="释迦个人的观点", ocr_text="北京电影学院教授苏牧在红色座椅上",
+    )
+    check("Q105 证据指纹随证据内容变化（可判断「原文被改过」）",
+          fp_same != ev.fingerprint(pack2) and len(fp_same) == 12,
+          "生成时与判定时指纹不同 → 结论应是「需重生成」而不是「摘要编造」")
+
+    # 2) 遗漏不算不忠实（RAGAS：faithfulness 不含 coverage）
+    ok_omit, basis_omit = _adj("原文内容", "摘要未提及原文中的第三点",
+                               ignore_omission=True)
+    bad_omit, _ = _adj("原文内容", "摘要未提及原文中的第三点", ignore_omission=False)
+    check("Q106 遗漏不计入忠实度（旧口径仍保留为默认）",
+          ok_omit is True and "遗漏" in basis_omit and bad_omit is False,
+          "摘要本来就该省略；实测 41.5% 的编造点是这类")
+
+    # 3) 标题数字冲突要拦，中文数量词不误伤
+    check("Q107 标题数字被改写要报、十佳不误报",
+          "20→2" in _tc("GitHub 上这 20 个开源工具", "介绍 2 个回应工具")
+          and not [h for h in _tc("本世纪的世界电影十佳",
+                                  "列举了十部推荐作品") if "→" in h],
+          "纠错把 20 改成 2 后扩散进摘要，唯一独立证据就是标题")
+
+    # 4) 分级与词面回溯（直接读源码口径，避免调用模型）
+    fc_src = (ROOT / "scripts" / "faithfulness_check.py").read_text(encoding="utf-8")
+    store_src = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+    from core import schema_llm
+    schema_keys = set(schema_llm.FAITHFULNESS_SCHEMA.get("properties", {}))
+    check("Q108 判定输出只要结构化违规（不要 problems/claims 长文）",
+          schema_keys == {"violations", "omissions"}
+          and "num_predict=400" in fc_src
+          and "HARD_VIOLATION_TYPES" in fc_src
+          and '"distortion", "title_conflict"' in fc_src,
+          "实测 problems 会膨胀到 1300 字、JSON 截断成 unknown；"
+          "distortion 不能被「词在原文」放行")
+
+    # 5) 摘要里没有的词不参与回溯（模型会在 claim 里夹带自己的猜测）
+    check("Q109 规则回溯只核验摘要里确实出现的词",
+          "_squash(t) in summary_norm" in fc_src,
+          "「应为《心灵奇旅》」这类猜测不在摘要里，拿它检索必然找不到")
+
+    # 6) 重判池必须与「进卷」同口径（A17 切生产后 keep_status 不再决定进卷）
+    # 实测事故（2026-12-07）：A17 把 1427 条 drop 条目放进弃权卷，判定池仍按
+    # keep_status!='drop' 过滤 → 52 条 suspect 摘要跟着进卷，2 条直接进主卷，
+    # 主卷挂着「摘要忠实度待核」却永远不会被重判。
+    check("Q110 忠实度重判池与进卷口径一致（不按 keep_status 过滤）",
+          "IN_VOLUME_WHERE" in fc_src
+          and "coalesce(i.keep_status, '') != 'drop'" not in fc_src
+          # 口径本身在 store 里，必须两端都在（只查调用方等于没查内容）
+          and 'def in_volume_where(' in store_src
+          and "decision_layer = 'core'" in store_src
+          and "decision_status = 'hold'" in store_src,
+          "旧口径漏判 52 条：A17 把 drop 条目放进弃权卷，"
+          "按 keep_status 过滤会让这些摘要进卷却永不重判")
+
+    bk_src = (ROOT / "scripts" / "build_kb.py").read_text(encoding="utf-8")
+    # R50：判据从「字面 SQL 在不在」改成「有没有走唯一来源」——build_kb 现在
+    # 调 store.in_volume_where(include_asset=True)，字面串自然消失，但同源更强。
+    check("Q111 卷构建与重判池共用同一进卷口径",
+          "store.in_volume_where(" in bk_src
+          and "IN_VOLUME_WHERE" in fc_src
+          and 'def in_volume_where(' in store_src,
+          "两处口径漂移会让判定与呈现看到不同的条目集合")
+    # 【2026-12-07】状态与提示必须正交渲染。原来 hold/suspect/number/summary 是
+    # 一条 if-elif 链，既弃权又摘要待核的条目只显示「弃权待判断」——实测 46 条
+    # 的忠实度提示被吞，读者完全看不到「这段摘要可能不忠实」。
+    check("Q112 弃权与摘要待核标记可同时显示（状态/提示不共用 elif 链）",
+          'elif extra.get("number_warn")' not in bk_src
+          and 'elif extra.get("summary_warn")' not in bk_src
+          and 'hints: list[str] = []' in bk_src
+          and 'meta_rows.append(("提示", "⚑ " + "；".join(hints)))' in bk_src,
+          "两种标记说的是两件事：状态=在哪个卷、提示=哪块要核对，必须都显示")
+
+    # 【2026-12-07】旧口径残留登记表。A17 切生产后，仍用 keep_status 判断
+    # 「要不要处理」的地方只剩这些，**每一处都是故意保留的**：
+    #   - 处理链（转录/纠错/关键帧/幻觉/摘要候选）：一改就给 966 条弃权条目
+    #     补跑 GPU，whisper + qwen 串行要占满几小时，必须单独评估；
+    #   - 守护计数 + 进度页的三项待办：必须与处理链保持同一口径，否则面板
+    #     显示待办而守护不跑，人以为卡住；
+    #   - 投递脚本：改了会改变投递内容，ima 不可删。
+    # 数量一变就红——新增分叉、或有人悄悄切了某一处都会被发现。
+    LEGACY_KEEP_STATUS = {
+        # core/store.py 已移出登记表（2026-12-08）：SUMMARY_PENDING_WHERE 原来用
+        # 「keep_status 不等于 drop」，A17 切换前判死的条目全库都是 drop，导致
+        # 221 条 review/hold 明明关键帧已抽完、画面文字 25~686 字，永远排不进
+        # 摘要队列（待摘要恒为 7 条）。现改为排除 decision_layer='excluded'，
+        # 与 generate_video_keyframes / pipeline_daemon 同口径。
+        "scripts/detect_hallucination.py": 1,
+        "scripts/ima_upload_images.py": 1,
+        "scripts/pipeline_daemon.py": 3,           # 转录/纠错/其它待办三处计数
+        # pipeline_watchdog.py 已移出登记表（2026-12-08）：它原来自己抄了一份
+        # 关键帧 SQL（transcript_status='ok' + keep_status!='drop'），A17 后恒为 0，
+        # 看门狗以为「关键帧无活」。现改为直接复用 pipeline_daemon 的计数函数，
+        # 本文件不再出现旧口径。
+        "scripts/polish_transcript.py": 1,
+        "scripts/publish_progress.py": 3,          # 与守护同步的三项待办
+        "scripts/rebuild_when_idle.py": 1,
+        "scripts/transcribe_batch.py": 1,
+        "scripts/upload_review_queue.py": 1,
+    }
+    _legacy_pat = re.compile(r"keep_status.{0,30}?!=\s*'drop'")
+    found: dict[str, int] = {}
+    for _d in ("core", "scripts"):
+        for _f in sorted((ROOT / _d).rglob("*.py")):
+            if _f.name == "selfcheck.py":
+                continue
+            _n = sum(
+                len(_legacy_pat.findall(_ln))
+                for _ln in _f.read_text(encoding="utf-8").splitlines()
+                if not _ln.strip().startswith("#")
+            )
+            if _n:
+                found[_f.relative_to(ROOT).as_posix()] = _n
+    check(f"Q113 旧口径只留在登记的 {sum(LEGACY_KEEP_STATUS.values())} 处（处理链/守护/投递）",
+          found == LEGACY_KEEP_STATUS,
+          f"实际 {sum(found.values())} 处 / {len(found)} 文件；"
+          f"多出：{ {k: v for k, v in found.items() if LEGACY_KEEP_STATUS.get(k) != v} }")
+
+
+def check_boilerplate(conn) -> None:
+    """Q114-Q117：ASR 固定幻觉句的识别、剔除与判定链。
+
+    背景（2026-12-07 实测）：whisper 在纯音乐/静音段编出「请不吝点赞 订阅
+    转发 打赏支持明镜与点点栏目」。黑名单存的是**无空格整句**，而 ASR 输出
+    **带空格**，`phrase in text` 恒为假 —— 58 条命中里 18 条停在 clean 混进
+    卷，其中 17 条正文只有这一句、摘要全靠标题编。这组检查锁住四处：
+      ① 匹配前必须归一化（否则空格一变就漏）；
+      ② 证据包/卷正文/摘要输入三处都要剔除（少一处就有一处脏）；
+      ③ 库里不能再有「整条幻觉却 clean」；
+      ④ 正文为空时 faith 不能判 ok（否则标题能自证一切）。
+    """
+    from core.hallucination import is_boilerplate_only
+
+    src = (ROOT / "core" / "hallucination.py").read_text(encoding="utf-8")
+    check(
+        "Q114 黑名单匹配先归一化（ASR 带空格，原样子串必漏）",
+        "compact(text)" in src and "if phrase in low" not in src,
+        "core/hallucination.py 应先去空白标点再比对（compact）",
+    )
+
+    for path, label in (
+        ("core/evidence.py", "证据包"),
+        ("scripts/build_kb.py", "卷正文"),
+        ("scripts/summarize_batch.py", "摘要输入"),
+    ):
+        text = (ROOT / path).read_text(encoding="utf-8")
+        check(
+            f"Q115 {label}剔除 ASR 幻觉句",
+            "strip_boilerplate" in text,
+            f"{path} 未接 strip_boilerplate",
+        )
+
+    rows = conn.execute(
+        "select uid, text, halluc_status from transcripts"
+        " where status='ok' and text != ''"
+    ).fetchall()
+    bad = [
+        r["uid"] for r in rows
+        if (r["halluc_status"] or "") == "clean" and is_boilerplate_only(r["text"])
+    ]
+    check(
+        "Q116 整条只有 ASR 幻觉句的条目不得停在 clean",
+        not bad,
+        f"{len(bad)} 条仍是 clean：{bad[:5]}（跑 scripts/rescan_hallucination.py）",
+    )
+
+    fc = (ROOT / "scripts" / "faithfulness_check.py").read_text(encoding="utf-8")
+    check(
+        "Q117 正文无有效口播时 faith 不判 ok",
+        "NO_SPEECH_MIN_CHARS" in fc and "effective_speech_chars" in fc,
+        "check_pack 缺前言判断：正文为空时摘要只能靠标题推测",
+    )
+
+    from core.hallucination import mentions_boilerplate, strip_boilerplate
+
+    # 幻觉句常被 ASR 加上中文引号/顿号：实测「打赏支持“明镜与点点”栏目」
+    # 因为引号不在间隔字符集里而漏网，整句留在 29 卷正文中。
+    quoted = "你只要用“爆炸盐”泡过一次，请不吝点赞、订阅、转发、打赏支持“明镜与点点”栏目。"
+    cleaned, n = strip_boilerplate(quoted)
+    check(
+        "Q121 幻觉句带引号/顿号变体也能剔除",
+        n >= 1 and "明镜与点点" not in cleaned and "爆炸盐" in cleaned,
+        "宽松匹配的间隔字符集与 _PUNCT_SPACE 不一致时，带引号的变体会漏网",
+    )
+    check(
+        "Q122 基于幻觉句衍生的问题不驱动检索",
+        mentions_boilerplate("哪里可以找到明镜与点点栏目的其他内容？")
+        and not mentions_boilerplate("怎么学唱老男孩？"),
+        "派生问句（明镜与点点栏目的其他内容）看起来像人话，却是编的",
+    )
+
+
+def check_title_conflict_precision(conn) -> None:
+    """Q118-Q120：title_conflict 精度、无口播条目的处置、GPU 静默降级。
+
+    背景（2026-12-07 实测）：数字冲突规则曾允许「首位数字相同」就算改写，
+    于是 15/16、23/24、26/27 这些**同一条视频里并存的不同的数**被互配，
+    8 条 title_conflict **全是误报**（#eafc24 的 24 去配 FIFA 23、标题
+    「帧数暴涨60+」的 60 去配游戏名「战地6」）。假嫌疑会反复触发重写、
+    烧 GPU，还让「待核」标记失去可信度。这组锁住三件事：
+      ① 真「截断」仍要抓（20→2），伪冲突要放（60 vs 战地6）；
+      ② 无有效口播的条目不能再挂 needs_rewrite（重写只能从标题编）；
+      ③ 显存不足时不许静默降级 CPU（1 条/9 分钟会让流水线无声废掉）。
+    """
+    from core.title_anchor import title_conflicts as _tc
+
+    def hits(t: str, b: str) -> list[str]:
+        return [h for h in _tc(t, b) if "→" in h]
+
+    check(
+        "Q118 数字冲突只认「截断」，同片并存的异量纲数字不误报",
+        hits("这 20 个开源工具", "介绍 2 个回应工具") == ["20→2"]
+        and hits("测了 75 家厂商", "测了 7 家厂商") == ["75→7"]
+        and hits("1990 年的电影", "199 年上映") == ["1990→199"]
+        and not hits("#FIFA23 战术板 #eafc24", "分享 FIFA 23 战术板")
+        and not hits("帧数暴涨60+！战地6画面设置", "战地 6 画面设置")
+        and not hits("战争避难所16v16 叫上15个朋友", "主打 16v16 对战")
+        and not hits("EAFC27 自动防守 #EAFC26", "介绍 EAFC27 自动防守")
+        # 复合数字串（阵型 4-2-3-1、16v16）拆出的单个数字不参与比较
+        and not hits("#FIFA23 大神4231战术板推荐 #eafc24",
+                     "分享《FIFA23》实用的 4-2-3-1 战术板设置"),
+        "「首位数字相同」判据会把 15/16、23/24、26/27 全配成冲突"
+        "（实测 8 条 title_conflict 全是这类误报）",
+    )
+
+    row = conn.execute(
+        "select count(*) from summaries s join transcripts t on t.uid = s.uid "
+        "where s.needs_rewrite = 1 "
+        "  and coalesce(s.faith_note, '') like '%正文无有效口播%'"
+    ).fetchone()
+    check(
+        "Q119 无有效口播的条目不再挂 needs_rewrite（重写无素材，只会重复烧 GPU）",
+        row[0] == 0,
+        f"仍有 {row[0]} 条「正文无有效口播」在重写队列；"
+        "应由 scripts/resolve_rewrites.py 清标记并标注「摘要仅据标题推测」",
+    )
+
+    tb = (ROOT / "scripts" / "transcribe_batch.py").read_text(encoding="utf-8")
+    check(
+        "Q120 GPU 不可用时不静默降级 CPU（可用 WHISPER_REQUIRE_GPU=1 直接失败）",
+        "WHISPER_REQUIRE_GPU" in tb and "require_gpu" in tb,
+        "缺开关时显存被占会静默回退 CPU：实测 1 条/9 分钟，批次看似在跑实则爬行",
+    )
+
+
+def check_r35_render(conn) -> None:
+    """Q123-Q127：R35「无可核验正文 / 窄屏预览 / 弃权自检」护栏。
+
+    本轮四个改动都是静默型的：卷里少渲染几段、CSS 加几行、自检多一个脚本，
+    跑完不报错也不显眼，但下一次重建很容易被覆盖回去。用源码断言锁住。
+    """
+    kb = (ROOT / "scripts" / "build_kb.py").read_text(encoding="utf-8")
+    fc = (ROOT / "scripts" / "faithfulness_check.py").read_text(encoding="utf-8")
+    from core.hallucination import effective_chars
+    from core.textutil import ocr_lead
+    import re as _re
+    ev_src = (ROOT / "core" / "evidence.py").read_text(encoding="utf-8")
+    ev_min = int(_re.search(r"MIN_SPEECH_CHARS\s*=\s*(\d+)", ev_src).group(1))
+    fc_min = int(_re.search(r"NO_SPEECH_MIN_CHARS\s*=\s*(\d+)", fc).group(1))
+    ab_src = (ROOT / "scripts" / "selfcheck_abstain.py").read_text(encoding="utf-8")
+    check(
+        "Q123 卷层「有可核验正文」阈值单源（evidence 一处定义）",
+        ev_min == fc_min
+        and "NO_VERIFIABLE_MIN_CHARS = MIN_SPEECH_CHARS" in kb
+        and "SPEECH_MIN = MIN_SPEECH_CHARS" in ab_src
+        and "MIN_SPEECH_CHARS" in kb and "MIN_OCR_EVIDENCE" in kb
+        and "effective_chars" in kb and "no_verifiable_body" in kb,
+        f"evidence={ev_min} / faithfulness_check={fc_min}；"
+        "三端若各写数字就会静默漂移（老问题：判据用错层 + 阈值分叉）",
+    )
+    # R36：判证据用 L1 原文，不能用 ocr_lead（L2 有损展示层）。实测 8 条
+    # 有教程的条目因「怎么办？？？」提前收尾被判无正文，3 条已在主卷。
+    from core.evidence import ocr_evidence_chars, has_verifiable_body
+    # 复现库里 09427248910074 的截断形态：标题问号在前，后面是 >160 字的
+    # 无标点教程步骤，ocr_lead 在「最后一个句末标点」(问号) 处提前收尾。
+    _steps = ("1.找到系统桌面右下角喇叭 打开声音设置 打开音量合成器 "
+              "点击声音设置 空间音效关闭 选择输出设备 声音控制面板 声音问题疑难解答")
+    tutorial_ocr = "[图 01.jpg]\n感觉声音突然变小 怎么办？？？\n" + _steps * 4
+    check(
+        "Q128 判证据用 L1 原文而非有损导读（防问号提前截断）",
+        ocr_evidence_chars(tutorial_ocr) >= 20
+        and effective_chars(ocr_lead(tutorial_ocr)) < 20
+        and has_verifiable_body(0, tutorial_ocr),
+        "实测 8 条 OCR 教程被导读规则误判无正文（3 条在 core/keep），"
+        "自检此前只查阈值相等，查不出判据用错层",
+    )
+    check(
+        "Q129 三端共用证据判据（build_kb / abstain / shadow 断言）",
+        "has_verifiable_body" in kb
+        and "ocr_evidence_chars" in kb
+        and "has_verifiable_body" in (ROOT / "scripts" / "selfcheck_abstain.py").read_text(encoding="utf-8"),
+        "三处各写一套判据 = 同一条内容三个结论；老记忆里口径分叉已踩四次",
+    )
+    # R42 方案 C（用户已拍板）→ 12-08 修正（a17-form-2 候选）：
+    # 原口径「决策层 200/100 原始字宽筛、卷层 40/20 有效字严判、故意不等」
+    # 被实测否掉——同一批条目两个相反结论（夹缝 314 条），且「证据到没到」
+    # 是客观事实，不该有两个标准。现在要求：**判证据只有一个来源**。
+    dp_src = (ROOT / "core" / "decision_policy.py").read_text(encoding="utf-8")
+    ev_src = (ROOT / "core" / "evidence.py").read_text(encoding="utf-8")
+    check(
+        "Q130 判证据只有一个来源：决策层不自带阈值，走 core.forms / core.evidence",
+        "MIN_SPEECH_CHARS = 40" in ev_src and "MIN_OCR_EVIDENCE = 20" in ev_src
+        and "from .forms import" in dp_src
+        and "form_from_row" in dp_src
+        and "\nMIN_BODY_CHARS =" not in dp_src
+        and "\nMIN_OCR_CHARS =" not in dp_src,
+        "两套阈值 = 决策层判无证据、卷层判有正文，实测夹缝 314 条；"
+        "数值只许在 core/evidence.py 定义一次",
+    )
+    # 行为断言比文本匹配可靠：随机样本上 decide_form 与卷层判据必须同结论。
+    from core.evidence import has_verifiable_body as _hvb
+    from core.forms import from_row as _form_row
+    _same = True
+    for _mk, _kf, _sp, _ocr in (
+        ("video", "done", 0, ""),
+        ("video", "done", 39, ""),
+        ("video", "done", 40, ""),
+        ("video", "done", 0, "字" * 19),
+        ("video", "done", 0, "字" * 20),
+        ("video", "", 0, ""),
+        ("image", "", 0, "字" * 20),
+        ("image", "", 0, ""),
+        ("", "", 0, "字" * 20),
+        # R70：标签清单样本——forms 与卷层必须同样判「有正文」
+        ("video", "done", 0,
+         "[关键帧] 1)「画面」：演示\n2)「文字」：勾弦、揉弦、切音扫弦"),
+        ("video", "done", 0, "[关键帧] 1)「画面」：弹奏\n2)「文字」：无"),
+    ):
+        _f = _form_row({"media_kind": _mk, "keyframe_status": _kf,
+                        "transcript_text": "字" * _sp,
+                        "polished": "", "ocr_text": _ocr})
+        if _f.has_text != _hvb(_f.speech_chars, _ocr):
+            _same = False
+    check("Q130b 形态判据与卷层 has_verifiable_body 逐样本同结论",
+          _same, "11 组边界样本上两者必须一致，否则又是两套口径")
+    # R70（2026-12-11）：标签清单是第三类证据源——弹奏教学字幕（「勾弦、揉弦、
+    # 切音扫弦」这类词表）散文有效字不足 20，按条数判证据。R56 关掉的
+    # 「画面」段模型叙述仍然不算。通道只许在 core/evidence.py 单源定义。
+    from core.evidence import MIN_LABEL_ITEMS, ocr_label_items
+    _guitar = ("[关键帧] 1)「画面」：男声讲解并演示左手技巧\n"
+               "2)「文字」：勾弦、揉弦、切音扫弦")
+    _narr = ("[关键帧] 1)「画面」：一个男人弹奏昂贵的电吉他并讲解各种技巧\n"
+             "2)「文字」：无")
+    check(
+        "Q131 标签清单第三类证据源且三端同源（R70）",
+        MIN_LABEL_ITEMS == 3
+        and len(ocr_label_items(_guitar)) >= 3
+        and has_verifiable_body(0, _guitar)
+        and not has_verifiable_body(0, _narr)
+        and "ocr_label_items" in ev_src
+        and "ocr_label_items"
+        in (ROOT / "core" / "forms.py").read_text(encoding="utf-8")
+        and "has_verifiable_body" in kb,
+        "标签通道只许在 core/evidence.py 单源定义、core/forms 消费；"
+        "卷层经 has_verifiable_body 间接生效；R56 的模型叙述不得借道回潮",
+    )
+    # a17-form-7（2026-12-11）：弹奏演示类归卷拍板——词面单源
+    # core/performance_demo，判定接在 decision_policy ⓪；游戏门与硬推销门
+    # 照旧生效，伴奏/歌单不在词表。用户原话「直接判进主卷」。
+    from core.performance_demo import is_performance_demo
+    from core.decision_policy import R_PERFORMANCE_DEMO, decide as _decide
+    _perf = _decide({
+        "title": "《跳楼机》- LBI #电吉他 #跳楼机电吉他",
+        "ocr_text": "", "transcript_text": "", "summary": "",
+        "media_kind": "video", "image_urls": "", "cover_url": "",
+        "keep_status": "keep", "keep_reason": "", "keep_score": 3,
+    })
+    check(
+        "Q132 弹奏演示类归卷拍板进主卷（a17-form-7）",
+        is_performance_demo("#吉他🎸 #吉他教学")
+        and not is_performance_demo("#贝贝李京泽 #说唱 #伴奏")
+        and (_perf.layer, _perf.status) == ("core", "keep")
+        and R_PERFORMANCE_DEMO in _perf.reason_codes,
+        "弹奏演示视频必须进主卷（词面单源 core/performance_demo）；"
+        "伴奏歌单不在词表；游戏门与硬推销门不得被绕过",
+    )
+    # a17-form-7 同日：ASR 参数收紧（2026-12-11 A/B，37 条样本，
+    # 明细 output/asr-ab-20261211.json）。min_speech_duration_ms 250→500
+    # 在源头杀幻觉句、empty 样本救回真口播、正常口播零回归；threshold=0.6
+    # （长口播 -9%）与段级静音门（误杀真口播）已被否决，不得回潮。
+    tb_src = (ROOT / "scripts" / "transcribe_batch.py").read_text(encoding="utf-8")
+    check(
+        "Q133 批量转录 VAD 收紧 + 解码语义显式钉住（ASR 2026-12-11）",
+        '"min_speech_duration_ms": 500' in tb_src
+        and "temperature=0.0" in tb_src
+        and "condition_on_previous_text=False" in tb_src
+        and "output/asr-ab-20261211.json" in tb_src,
+        "批量模式官方不过滤静音段（1.2.1 Unused），防线只在 VAD 收紧与"
+        "幻觉检测层；threshold=0.6 与段级静音门两个否决方案不得回潮",
+    )
+    # a17-form-8 同日：R71 英文幻觉流 + R72 伪词撞游戏锚点（2026-12-11）。
+    # Sprinter 吉他教学被转录伪词「Cod」撞 COD 作品名排除出卷（同批共 4 条
+    # 误伤）；「请保留原名」meta 模板生产 21 处命中 0 误报；外文伪词流 run
+    # 阈值 3 来自生产校准（幻觉 7~10、真名单 1~2）。两处收紧不得回潮。
+    from core.hallucination import detect_text as _detect_text
+    from core.game_filter import matched_works as _mw
+    _salad = ("Drum、Drop、Drag、Draw、Dropping、Dram。中文隔断。" * 4)
+    gf_src = (ROOT / "core" / "game_filter.py").read_text(encoding="utf-8")
+    dp_src = (ROOT / "core" / "decision_policy.py").read_text(encoding="utf-8")
+    rs_src = (ROOT / "scripts" / "rescan_hallucination.py").read_text(encoding="utf-8")
+    check(
+        "Q144 英文幻觉流探测 + 伪词撞游戏锚点双收紧（a17-form-8）",
+        "请保留原名" in (ROOT / "core" / "hallucination.py").read_text(encoding="utf-8")
+        and "SALAD_RUN_MIN = 3" in (ROOT / "core" / "hallucination.py").read_text(encoding="utf-8")
+        and any("外文伪词流" in f for f in _detect_text(_salad).flags)
+        and _mw("Cast、Cod、Kick") == [] and _mw("清蒸鳕鱼 cod") == []
+        and _mw("cod19") == ["cod19"] and _mw("CODM 配枪") == ["CODM"]
+        and "cod(?:m|\\d+)" in gf_src
+        and "if matched_works(title):" in dp_src
+        and "用户复核通过" in rs_src,
+        "裸 cod 不是作品名（鳕鱼/幻觉伪词会撞 COD）；作品名仅正文命中须"
+        "玩法词佐证才兜底；「请保留原名」与外文伪词流规则不得删除；"
+        "复扫不得冲销「用户复核通过」的人工终审结论",
+    )
+    # Q145（2026-12-11）：失败重试出口 + no_body 证据到货重摘。
+    # 实测缺口：35 条 failed 转录里 32 条 attempts=0、34 条写明「可重试」
+    # 却无人捡起；30 条 no_body 里 28 条证据已到货却永久排除重摘。
+    # 工具（failure_class / invalidate_stale_no_body_summary）都有，缺的是
+    # 接线——这条守卫确保线不断（ Celery/DLQ 三态 + dbt freshness 借鉴）。
+    tb2_src = (ROOT / "scripts" / "transcribe_batch.py").read_text(encoding="utf-8")
+    dae_src = (ROOT / "scripts" / "pipeline_daemon.py").read_text(encoding="utf-8")
+    st_src = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+    check(
+        "Q145 失败转录退避重试 + no_body 证据到货重摘",
+        "def pick_failed_retries" in tb2_src
+        and "--retry-failed" in tb2_src
+        and '"--retry-failed"' in dae_src
+        and "def invalidate_stale_no_body_summary" in st_src
+        and (ROOT / "scripts" / "backfill_stale_no_body.py").exists(),
+        "failed 是终态会让可重试失败永久卡死（32 条 attempts=0）；"
+        "no_body 前提（无证据）在转录/OCR 后到时必须失效，否则可恢复的"
+        "内容损失（实测 28 条）。终态失败永不重捡，ok/failed/gave_up 摘要不动",
+    )
+    check(
+        "Q124 无可核验正文时摘要派生字段一律不渲染",
+        "show_derived = not extra.get(\"no_verifiable_body\")" in kb
+        and "if lead and not extra.get(\"no_verifiable_body\")" in kb
+        and "if extra.get(\"summary\") and show_derived" in kb,
+        "问句/摘要/要点/结论都是拿标题编的，留着比删掉更糟",
+    )
+
+    frag = ("[图 01.jpg]\nGAOHES\nf.d.scran\nDrug's\n0:001\n"
+            "Yun-Sen\ntd.scrah")
+    en_sentence = ("?Eno Since 2013 Original design from ENO studio "
+                   "Beads for fun. High quality. Love life.")
+    check(
+        "Q125 纯 ASCII 碎片不进「讲了什么」，可读英文句子不误伤",
+        ocr_lead(frag) == "" and ocr_lead(en_sentence) != ""
+        and ocr_lead("[图 01.jpg]\n选对壁纸\n三步设置\n清晰度优先") != "",
+        "旧门槛只看总字符数 ≥10，卷里出现「讲了什么：GAOHES f.d.scran…」",
+    )
+
+    bp = (ROOT / "scripts" / "build_preview.py").read_text(encoding="utf-8")
+    check(
+        "Q126 预览页窄屏适配与表格横滚来自生成脚本（不是手改产物）",
+        "100dvh" in bp and "@media (max-width:760px)" in bp
+        and "min-height:40px" in bp and "class=\"tw\"" in bp
+        and "aside.collapsed" in bp and "78vh" in bp,
+        "直接改 docs/kb-preview/index.html 会在下次 build_preview 时被覆盖",
+    )
+
+    aj = ROOT / "output" / "abstain-selfcheck.json"
+    try:
+        import json as _json
+        d = _json.loads(aj.read_text(encoding="utf-8"))["summary"]
+        consistent = (d["A_history_recheck"] + d["B_index_only"]
+                      + d["C_needs_human"] == d["total"])
+    except Exception:
+        d, consistent = {}, False
+    check(
+        "Q127 弃权自检结论存在且分层自洽（只读、不写库）",
+        consistent and d.get("C_needs_human", 0) < d.get("total", 1),
+        "缺报告或分层加总不对时，预览页的「只需人工 N 条」就是假数字；"
+        "重跑 scripts/selfcheck_abstain.py",
+    )
+    # R45 排版改造（用户 2026-12-08 拍板全做）：静默型改动，源码断言锁住，
+    # 下次重建/清理若改回旧排版会立刻变红。
+    md = (ROOT / "core" / "md_design.py").read_text(encoding="utf-8")
+    check(
+        "Q131 元信息表有字段名 + 摘要去重已接上（R45 排版）",
+        '"| 字段 | 内容 |"' in md
+        and "summary_after_lead(extra[\"summary\"])" in kb
+        and "lead_truncated" in kb,
+        "空表头两列要猜字段含义；summary_after_lead 曾写好从未调用导致首句读两遍",
+    )
+    check(
+        "Q132 口播分段 + 要点逐行编号 + 上限8条（R45 排版）",
+        '"\\n".join("> " + ln if ln.strip() else ""' in md
+        and "max_items=8" in kb
+        and '"{seq}　{text}"' in md,
+        "口播连续引用块被 ima 合并成一大段灰；要点压成一行是「一堵墙」",
+    )
+    check(
+        "Q133 综述卷索引用表格、卷头规模表后置（R45 排版）",
+        'head.append("| 编号 | 标题 |")' in kb
+        and "- {no}　{short}" not in kb
+        and kb.index("stat_rows.append((\"更新于\"") > kb.index("head.append(\"## 分节速览\")"),
+        "ima 剥掉 `- ` 列表符号 → 索引裸行墙；第一屏该讲内容不是讲规模",
+    )
+    check(
+        "Q134 尾部噪音入元信息表、相关条目不再被 evidence 吞（R45 排版）",
+        'meta_rows.append(("依据"' in kb
+        and "if extra.get(\"related\") and show_derived" in kb
+        and "摘要有出入以口播原文为准）\"]" not in kb,
+        "每条独立写「以口播为准」稀释信息密度；相关条目曾嵌在 evidence 分支里被吞",
+    )
+    # 人工裁定生效校验：登记过 applied=1 的条目，items 里的层必须还是人工那层。
+    # 守的是「人工结论不许被重跑冲掉」——2026-12-08 实测 16 条人工丢弃一直被
+    # 算法层覆盖，正因为缺了这道对齐检查（表建好了但没人校验也没人用）。
+    misaligned = []
+    import json as _json_hd
+    _tbls = {r[0] for r in conn.execute(
+        "select name from sqlite_master where type='table'")}
+    hd_rows = conn.execute(
+        "select uid, new_value from human_decisions"
+        " where action='set_layer' and applied=1 and undone=0"
+    ).fetchall() if "human_decisions" in _tbls else []
+    for row in hd_rows:
+        try:
+            want = _json_hd.loads(row[1] or "{}").get("layer") or ""
+        except (ValueError, TypeError):
+            continue
+        got = conn.execute(
+            "select coalesce(decision_layer,'') from items where uid=?",
+            (row[0],)).fetchone()
+        if got is not None and got[0] != want:
+            misaligned.append(f"{row[0]}:{got[0] or '空'}≠{want}")
+    check(
+        "Q135 人工裁定与 items 分层逐条对齐（重跑不许覆盖人工结论）",
+        not misaligned,
+        (f"{len(misaligned)} 条不一致，例：{misaligned[:3]}" if misaligned
+         else f"{len(hd_rows)} 条已生效"),
+    )
+    # 证据指纹：判定之后证据还会长（转录/OCR/关键帧都是后补的），没有指纹就
+    # 永远不会重判——实测 78% 的 decided_at 停在 12-06 及更早，用今天的证据
+    # 重算旧口径 806 条对不上。这里只守两件：列在、脚本在用、指纹真对变化敏感。
+    from core.forms import decision_fingerprint as _dfp
+    _base = {"title": "t", "transcript_text": "正文", "ocr_text": "",
+             "keyframe_status": ""}
+    _fp_src = (ROOT / "scripts" / "redecide_stale.py").read_text(encoding="utf-8")
+    check(
+        "Q136 证据指纹对 OCR/关键帧变化敏感，且已接进守护重判链路",
+        "evidence_fp" in {r[1] for r in conn.execute("pragma table_info(items)")}
+        and "decision_fingerprint" in _fp_src
+        and _dfp(_base) != _dfp({**_base, "ocr_text": "字" * 20})
+        and _dfp(_base) != _dfp({**_base, "keyframe_status": "done"})
+        and _dfp(_base) == _dfp(dict(_base)),
+        "指纹不变就重判 = 白烧机时；指纹对变化不敏感 = 证据到货也不重判（漏判主因）",
+    )
+    # 素材层**不进卷**（core/store.in_volume_where），所以「谁进素材层」等价于
+    # 「谁静默消失」。判据不能只看关键词命中：KNOWLEDGE_WORDS 只有 30 个词，
+    # 实测 179 条有实质文字的内容（壶铃动作、PPT 模板、和弦走向、潮汐表）
+    # 被 `not knowledge` 扫进素材层。这条锁住「有文字就不算纯展示」。
+    from core import decision_policy as _dp  # noqa: E402
+    _dt = getattr(_dp, "_has_displayable_text", None)
+    _mk_row = lambda **kw: {  # noqa: E731
+        "title": "今日穿搭", "ocr_text": "", "image_urls": "x", "cover_url": "",
+        "media_kind": "video", "keep_status": "keep", "keep_score": 60,
+        "keep_reason": "", "transcript_text": "", "summary": "",
+        "keyframe_status": "done", **kw,
+    }
+    _sp72 = _mk_row(transcript_text="这是一段没有任何知识关键词但确实在讲动作要领的口播内容" * 3)
+    _img_big = _mk_row(media_kind="image", image_urls="x",
+                       ocr_text="\n".join(["述职报告模板第%d页 完成情况 下一步计划" % i
+                                          for i in range(12)]))
+    _img_small = _mk_row(media_kind="image", image_urls="x", ocr_text="今日壁纸推荐")
+    _vid_thin = _mk_row(ocr_text="[关键帧] 1)「画面」：一个人穿着红色外套。\n2)「文字」：LOGO")
+    check(
+        "Q137 素材层只收「读不出文字」的：实质口播/成块图文一律不进（素材层不进卷＝静默消失）",
+        callable(_dt)
+        and _dt(True, 72, 0, False) and _dt(True, 0, 320, True)
+        and not _dt(True, 0, 8, True) and not _dt(True, 0, 0, False)
+        and _dt(False, 72, 0, False) is False          # 历史分支（仅回滚用）不跟着变
+        and _dp.decide_form(_sp72).layer != _dp.LAYER_ASSET
+        and _dp.decide_form(_img_big).layer != _dp.LAYER_ASSET
+        and _dp.decide_form(_img_small).layer == _dp.LAYER_ASSET
+        and _dp.decide_form(_vid_thin).layer == _dp.LAYER_ASSET,
+        "关键词表只有 30 词，靠它判「纯展示」会把干货扫进不进卷的素材层（实测 179 条）",
+    )
+
+    # Q139（2026-12-08）：守「库内判定 == 现码重算」这条不变式。
+    # 起因：切 a17-form-3 时踩过一次**半切**——版本号改完 3 分钟，守护被计划任务
+    # 触发，redecide_stale 跑到 600 条就退出，库里 600 条新口径 + 2806 条旧口径，
+    # 而 policy_version 已被全写成新版本号，Q5「版本唯一」照样通过。事后只能靠
+    # 逐条重算才发现，中途留下的时间戳与指纹格式全都正常。
+    # 两段：
+    #   (a) 指纹段数与现码一致——旧格式指纹 = 还没按新逻辑重判过；
+    #   (b) 指纹**未变**的条目，库内层/态必须等于现码重算。指纹变了的说明证据
+    #       刚更新、redecide 随后会处理，不算不一致（避免守护在跑时误报）。
+    _fp_bars = _dfp({"title": "t"}).count("|")
+    _stale_fp = scalar(conn, f"""
+        select count(*) from items
+        where coalesce(evidence_fp,'') != ''
+          and (length(evidence_fp) - length(replace(evidence_fp,'|',''))) != {_fp_bars}""")
+    import core.human_decide as _hd  # noqa: E402
+    _ov = _hd.load_overrides(conn)
+    _drift: list[str] = []
+    _checked = 0
+    for _r in conn.execute("""
+            select i.*, coalesce(t.text,'') transcript_text,
+                   coalesce(t.polished,'') polished, coalesce(s.summary,'') summary
+            from items i
+            left join transcripts t on t.uid=i.uid and t.status='ok'
+            left join summaries s on s.uid=i.uid and s.status='ok'"""):
+        _d = dict(_r)
+        if str(_d.get("evidence_fp") or "") != _dfp(_d):
+            continue                      # 证据刚变，等 redecide_stale 处理
+        _checked += 1
+        _want = _hd.override_decision(_dp.decide(_d), _ov.get(str(_d["uid"])))
+        if (f"{_d.get('decision_layer')}/{_d.get('decision_status')}"
+                != f"{_want.layer}/{_want.status}"):
+            _drift.append(f"{str(_d.get('title') or '')[:20]}"
+                          f"({_d.get('decision_layer')}/{_d.get('decision_status')}"
+                          f"≠{_want.layer}/{_want.status})")
+    check(
+        "Q139 库内判定等于现码重算（防「半切」：部分重判后中断，版本号却已全改）",
+        _stale_fp == 0 and not _drift,
+        (f"旧格式指纹 {_stale_fp} 条待重判；判定漂移 {len(_drift)} 条，例：{_drift[:3]}"
+         if (_stale_fp or _drift) else f"指纹未变的 {_checked} 条逐条一致"),
+    )
+
+    # Q140（a17-form-4）：摘要不许当证据。功能断言——只改 summary，判定必须不变。
+    # 摘要同样是模型生成的二手内容，算进 body 就是自证循环（模型写「讲了插件
+    # 参数」→ 判定读到「插件/参数」→ 成立）。实测 115 条仅摘要含知识词。
+    _sr = {"title": "日常记录", "ocr_text": "", "transcript_text": "",
+           "media_kind": "video", "keyframe_status": "done", "keep_status": "keep",
+           "keep_score": 5, "keep_reason": "a", "cover_url": "http://x",
+           "image_urls": "", "bucket": ""}
+    _d0 = _dp.decide({**_sr, "summary": ""})
+    _d1 = _dp.decide({**_sr, "summary": "这是一篇教程，讲解设置与参数调整的方法与步骤"})
+    check(
+        "Q140 摘要不能当证据（只改 summary，判定与原因码必须完全不变）",
+        (_d0.layer, _d0.status, _d0.reason_codes) == (_d1.layer, _d1.status, _d1.reason_codes),
+        f"改摘要后 {_d0.layer}/{_d0.status} → {_d1.layer}/{_d1.status}",
+    )
+
+    # Q141（a17-form-4）：needs_rewrite 只能挂在「有可重写正文」的条目上。
+    # 重写链路用的是纠错后的口播正文；口播不足 40 有效字的条目没有来源，
+    # 排队只会反复失败直到配额用尽（实测 10 条挂死：rw=0 却 needs_rewrite=1）。
+    from core.forms import speech_evidence_chars as _spc  # noqa: E402
+    _fake_rw = 0
+    for _r in conn.execute("""
+            select s.uid, coalesce(t.text,'') tx, coalesce(t.polished,'') po
+            from summaries s
+            left join transcripts t on t.uid = s.uid and t.status='ok'
+            where coalesce(s.needs_rewrite,0) = 1"""):
+        if _spc(_r["tx"], _r["po"]) < 40:
+            _fake_rw += 1
+    check(
+        "Q141 needs_rewrite 只挂有口播的条目（否则是永远做不完的假待办）",
+        _fake_rw == 0,
+        (f"{_fake_rw} 条无口播却在重写队列，跑 scripts/rejudge_faith_flags.py --apply"
+         if _fake_rw else "0 条"),
+    )
+
+    # Q138（R50 2026-12-08）：素材层有归宿了，但**只对建卷生效**。
+    # 两个方向都要锁死：
+    #   1) 默认口径（质检/重写池/待办计数）**不含** asset —— 素材读不出可核验
+    #      正文，纳入质检就是给守护排一堆永远做不完的假待办；
+    #   2) build_kb 显式 include_asset=True —— 否则全部素材条目再次静默消失
+    #      （这正是本轮要修的病：吉他谱/图表/操作演示被判素材层后从知识库消失）。
+    from core import store as _st_module  # noqa: E402
+    _iw = getattr(_st_module, "in_volume_where", None)
+    try:
+        _default = _iw("") if _iw else ""
+        _with_asset = _iw("", include_asset=True) if _iw else ""
+        _kw = (Path(__file__).resolve().parent / "build_kb.py").read_text(encoding="utf-8")
+        check(
+            "Q138 素材层进图集卷：建卷纳入 asset，质检/待办不含 asset",
+            callable(_iw)
+            and "asset" not in _default
+            and "asset" in _with_asset
+            and "SLOT_GALLERY = 31" in _kw
+            and "folders[SLOT_GALLERY]" in _kw
+            and "in_volume_where('', include_asset=True)" in _kw
+            # 图集卷必须进 ima：sync_volumes 只跳过 29 待复核
+            and "folder.slot == SLOT_REVIEW:" in _kw,
+            "把 asset 加进默认口径 = 给读不出正文的条目排假待办；"
+            "build_kb 不传 include_asset = 素材条目继续从知识库消失",
+        )
+    except Exception as exc:  # noqa: BLE001
+        check("Q138 素材层进图集卷：建卷纳入 asset，质检/待办不含 asset",
+              False, f"{type(exc).__name__}: {exc}")
+
+    # Q74（2026-12-11）：版本号/产品名精确化编造的机械回溯规则必须存在且已
+    # 接入判定链。三个真实事故（WorkBuddy 8.0 / GLM5→GLM-4.5 / FILMSTUDIO）
+    # 都是 LLM 漏报、人工抽查才抓到的——这条规则是唯一自动兜底，被删掉
+    # 就回到「靠运气」。守源码断言 + 行为断言（合成 WorkBuddy 8.0 用例）。
+    try:
+        _fc74 = import_mod("faithfulness_check")
+        _ev74 = import_mod("core.evidence")
+        _pack74 = _ev74.EvidencePack(uid="q74", title="工具评测",
+                                     asr_polished="今天介绍 WorkBuddy 这款工具的用法")
+        _claims74 = _fc74.fabricated_tokens(_pack74, "WorkBuddy 8.0 带来了全新界面与功能")
+        check("Q74 版本号/产品名机械回溯规则存在且接入判定链",
+              hasattr(_fc74, "fabricated_tokens")
+              and "fabricated_tokens(pack, summary)" in (ROOT / "scripts" / "faithfulness_check.py").read_text(encoding="utf-8")
+              and any("8.0" in c["claim"] for c in _claims74),
+              "fabricated_tokens 必须存在并在 _merge_verdict 中调用；WorkBuddy 8.0 合成用例必须命中")
+    except Exception as exc:  # noqa: BLE001
+        check("Q74 版本号/产品名机械回溯规则存在且接入判定链",
+              False, f"{type(exc).__name__}: {exc}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="项目口径与状态机自检")
     ap.add_argument("--verbose", action="store_true", help="打印全部明细")
@@ -1610,6 +2894,20 @@ def main() -> int:
         check_r30(conn)
         print("\n[P] OCR 三层规矩（R31）")
         check_r31()
+        print("\n[Q] A17 Shadow 口径（v12，只记录不处置）")
+        check_a17_shadow(conn)
+        print("\n[Q] A18 人工裁定控制台（v13，先裁定后应用）")
+        check_a18_console(conn)
+        print("\n[R] 复核队列分档对齐（2026-12-07）")
+        check_review_tiers_alignment()
+        print("\n[S] 忠实度证据包与分级（p4，2026-12-07）")
+        check_faith_evidence(conn)
+        print("\n[T] ASR 固定幻觉句（2026-12-07）")
+        check_boilerplate(conn)
+        print("\n[U] 数字冲突精度 / 无口播处置 / GPU 降级（2026-12-07）")
+        check_title_conflict_precision(conn)
+        print("\n[V] R35 无可核验正文 / 窄屏预览 / 弃权自检（2026-12-08）")
+        check_r35_render(conn)
     finally:
         conn.close()
 

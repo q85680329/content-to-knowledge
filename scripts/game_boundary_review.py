@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from core.game_filter import matched_works, score  # noqa: E402
 from core.textutil import extract_tags  # noqa: E402
+from core import store  # noqa: E402  进卷口径唯一来源（A17）
 
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 OUT = ROOT / "docs" / "game-boundary-review.md"
@@ -59,7 +60,7 @@ def main() -> int:
         "from items i "
         "left join transcripts t on t.uid = i.uid "
         "left join summaries s on s.uid = i.uid "
-        "where i.keep_status is null or i.keep_status != 'drop'"
+        "where " + store.in_volume_where('i')
     ).fetchall()
     conn.close()
 

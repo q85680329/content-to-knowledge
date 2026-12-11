@@ -37,11 +37,27 @@ def ensure_columns(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def pending_ids(conn: sqlite3.Connection) -> set[str]:
-    rows = conn.execute(
-        "select native_id from items where transcript_status = 'not_requested'"
-    ).fetchall()
-    return {r[0] for r in rows}
+def pending_ids(conn: sqlite3.Connection, only: set[str] | None = None,
+                scope: str = "pending") -> set[str]:
+    """按 scope 决定扫哪些条目。
+
+    pending（原默认）：只扫待转录的。
+    keyframe：视频帧 OCR 待处理的视频——本地媒体已随 _trash 清理，且旧地址
+              会过期（12-04 签发的实测 403），不刷新就下不到帧。
+    all：全部条目。
+    --ids 给定时优先，用于精确修复。
+    """
+    if only:
+        return only
+    if scope == "keyframe":
+        sql = ("select native_id from items where media_kind = 'video'"
+               " and decision_layer != 'excluded'"
+               " and (keyframe_status = '' or keyframe_status is null)")
+    elif scope == "all":
+        sql = "select native_id from items"
+    else:
+        sql = "select native_id from items where transcript_status = 'not_requested'"
+    return {r[0] for r in conn.execute(sql).fetchall()}
 
 
 def save_urls(conn: sqlite3.Connection, hits: dict[str, list[str]]) -> int:
@@ -58,12 +74,13 @@ def save_urls(conn: sqlite3.Connection, hits: dict[str, list[str]]) -> int:
     return n
 
 
-async def sweep(max_pages: int, page_size: int) -> None:
+async def sweep(max_pages: int, page_size: int, only: set[str] | None = None,
+                scope: str = "pending") -> None:
     from douyin_favorites_knowledge.browser_collector import BrowserCollector
 
     conn = sqlite3.connect(DB, timeout=30)
     ensure_columns(conn)
-    wanted = pending_ids(conn)
+    wanted = pending_ids(conn, only, scope)
     print(f"待覆盖条目：{len(wanted)} 条", flush=True)
 
     found: dict[str, list[str]] = {}
@@ -109,8 +126,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="扫收藏列表回填播放地址")
     parser.add_argument("--max-pages", type=int, default=300)
     parser.add_argument("--page-size", type=int, default=20)
+    parser.add_argument(
+        "--ids", default="",
+        help="只回填这些 native_id（逗号分隔），用于修复已转写条目",
+    )
+    parser.add_argument(
+        "--scope", default="pending", choices=("pending", "keyframe", "all"),
+        help="pending=待转录（原默认）｜keyframe=视频帧待处理｜all=全部",
+    )
     args = parser.parse_args()
-    asyncio.run(sweep(args.max_pages, args.page_size))
+    only = {x.strip() for x in args.ids.split(",") if x.strip()} or None
+    asyncio.run(sweep(args.max_pages, args.page_size, only, args.scope))
 
 
 if __name__ == "__main__":

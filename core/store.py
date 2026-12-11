@@ -202,7 +202,7 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
 # 注意：改表走 VERSIONED（SQLite 无 add column if not exists，同一条
 # alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 15
 
 # Q79（2026-12-05）：跨进程联动标记。复核裁决（keep/drop/redo）后置位
 # needs_rebuild，守护轮末读到即重建知识库卷，裁决结果 1 小时内进交付卷。
@@ -306,6 +306,90 @@ VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
         "status text not null default 'ok', "
         "at text not null default '', "
         "primary key (uid, version))"),
+    # —— v12（2026-12-06）：A17 价值过滤口径机制改造（Shadow 层）——
+    # 用户 21:54 拍板「按 A17 来」。四步方案的第 4 步明确要求「新口径先
+    # Shadow 只记录不处置」，因此本版**只新增记录字段**，不改 items 现有
+    # keep_status / keep_score / keep_reason / transcript_status / bucket，
+    # 也不动 quality_filter.py 的默认处置行为（守护在跑，改了即时生效）。
+    #
+    # 字段语义（口径唯一来源 core/decision_policy.py）：
+    #   decision_layer   进哪一层（core/asset/review/excluded），回答「分层入库」
+    #   decision_status  新口径三态 keep/hold/drop（hold = 弃权，A17 新增）
+    #   reason_codes     细化原因码，JSON 数组字符串（可多码，取代粗粒度文案）
+    #   policy_version   产生该判定的策略版本，阈值/规则改动必须升版
+    #   decided_at       判定时间
+    # 分类与过滤解耦：bucket/主题仍由 plan_structure 唯一入口维护，本组字段
+    # 只回答「进不进正式卷、进哪一层」，不再把两件事压成一个开关。
+    (12, "alter table items add column decision_layer text not null default ''"),
+    (12, "alter table items add column decision_status text not null default ''"),
+    (12, "alter table items add column reason_codes text not null default ''"),
+    (12, "alter table items add column policy_version text not null default ''"),
+    (12, "alter table items add column decided_at text not null default ''"),
+    # 分层复核台账：选样必须含「被排除样本」（现 keep_status='drop'），
+    # 否则永远看不见误杀。人工结论写回 verdict/note，不直接改生产字段。
+    (12, "create table if not exists decision_reviews ("
+        "uid text primary key, "
+        "stratum text not null default '', "
+        "decision_layer text not null default '', "
+        "decision_status text not null default '', "
+        "reason_codes text not null default '', "
+        "policy_version text not null default '', "
+        "legacy_keep_status text not null default '', "
+        "bucket text not null default '', "
+        "title text not null default '', "
+        "sampled_at text not null default '', "
+        "verdict text not null default '', "
+        "note text not null default '', "
+        "reviewed_at text not null default '', "
+        "reviewer text not null default '')"),
+    (12, "create index if not exists idx_decision_reviews_stratum "
+        "on decision_reviews(stratum, verdict)"),
+    # —— v13（2026-12-06）：A18 人工裁定层 ——
+    # 用户拍板「方案 A：先裁定后应用」。控制台的误杀找回 / 分类纠正**只写这里**，
+    # 绝不直接改 items.keep_status / bucket —— 那会破坏 A17「生产字段零改动」的
+    # 对照基线，也会让 policy_version 版本比较失真。攒够一批后由
+    # scripts/apply_decisions.py 双开关确认才一次性应用。
+    #   action   restore(找回) / recategorize(改分类) / exclude(排除) /
+    #            seen(标记看过) / note(仅备注)
+    #   field    目标生产字段名，seen/note 为空串（不参与应用）
+    #   applied  0 待应用 / 1 已应用；undone 1 表示已撤销（未应用的可撤）
+    # 同一 uid 可多次裁定，应用时按 id 顺序执行，后裁定覆盖先裁定。
+    (13, "create table if not exists human_decisions ("
+        "id integer primary key autoincrement, "
+        "uid text not null, "
+        "action text not null, "
+        "field text not null default '', "
+        "old_value text not null default '', "
+        "new_value text not null default '', "
+        "reason_codes text not null default '', "
+        "note text not null default '', "
+        "reviewer text not null default 'local', "
+        "decided_at text not null default '', "
+        "applied integer not null default 0, "
+        "applied_at text not null default '', "
+        "undone integer not null default 0)"),
+    (13, "create index if not exists idx_human_decisions_uid "
+        "on human_decisions(uid, applied, undone)"),
+    (13, "create index if not exists idx_human_decisions_pending "
+        "on human_decisions(applied, undone, id)"),
+    # —— v14（2026-12-07）：忠实度判定的证据溯源 ——
+    # 用户指出「拿错原文判错摘要」。根因之一是判定时看到的证据构成
+    # 无法追溯：同一份 faith_note 既可能是「标题+口播」判的，也可能是
+    # 旧版「仅正文」判的，事后无法分辨；生成时用的原文与判定时的原文
+    # 是否同一版（纠错稿被 force 重跑改过）也无从比较。
+    #   source_hash   摘要生成时证据包的指纹（core.evidence.fingerprint）
+    #   faith_evidence 判定时证据构成 + 指纹 + 口径版本，形如
+    #                 "p4-2026-12-07|标题+话题+口播纠错稿|fp=abc123"
+    # 两者不一致说明证据源已变，结论应是「需重新生成」而非「摘要编造」。
+    (14, "alter table summaries add column source_hash text not null default ''"),
+    (14, "alter table summaries add column faith_evidence text not null default ''"),
+    # —— v15（2026-12-08）：判定层的证据指纹 ——
+    # 病根：`decided_at` 有 78% 停在 12-06 及更早，而转录/OCR/关键帧一直在补。
+    # 用同一份「现场证据」重算旧口径，806 条结论对不上库里那份（682 条从
+    # core/keep 掉到 review）——不是口径改了，是**判定之后证据又变了，却没人
+    # 重判**。这一列存判定时的证据指纹；守护每轮比对，变了才重判（毫秒级、
+    # 不调 LLM），证据不变就绝不动 `decided_at`。
+    (15, "alter table items add column evidence_fp text not null default ''"),
 )
 
 
@@ -530,6 +614,13 @@ def connect(db_path: Path) -> Iterator[sqlite3.Connection]:
 
 def upsert_item(conn: sqlite3.Connection, item: dict[str, Any]) -> None:
     now = utc_now()
+    # 标题的平台垃圾尾巴（「……版本过低，升级后可展示全部信息」）在写入处就剥掉。
+    # 归属单源在 core.textutil（卷面展示、摘要输入、库内存储共用同一份规则）。
+    # 放在 upsert 这一层是因为：采集、sync、rebuild 三条写入路径都经过这里，
+    # 而 rebuild 的数据源（rows.json / notes）本身是脏的——只在输出层剥，
+    # 每天 12:30/21:30 的 refresh→sync→rebuild 就会把脏标题写回库。
+    from core.textutil import strip_junk_tail
+    item = {**item, "title": strip_junk_tail(item.get("title") or "")}
     conn.execute(
         """
         insert into items (uid, platform, native_id, title, author, observed_at, source_url,
@@ -543,7 +634,13 @@ def upsert_item(conn: sqlite3.Connection, item: dict[str, Any]) -> None:
             author=excluded.author,
             observed_at=excluded.observed_at,
             source_url=excluded.source_url,
-            bucket=excluded.bucket,
+            -- P0 2026-12-10：catalog.rebuild() 的 bucket 数据源 scripts/rows.json
+            -- 是 12-06 冻结的老快照（只有大类组名/未归类）。bucket 的权威来源是
+            -- 采集写入 + backfill_bucket 的现码分类器回填（细分领域名）。若在此
+            -- 覆盖，每天 12:30/21:30 的 refresh→sync→rebuild 每轮都会把回填结果
+            -- 冲回老快照（实测 413 条被打回「未归类」）。此处冲突时保留库内原值；
+            -- 新条目 insert 时仍照常写 excluded.bucket，采集语义不变。
+            bucket=items.bucket,
             -- 收藏夹重新采集时不回退转录状态，防止已转录的条目被重复处理
             transcript_status=case when excluded.transcript_status in ('', 'not_requested')
                                    then items.transcript_status else excluded.transcript_status end,
@@ -970,15 +1067,31 @@ SUMMARY_MAX_ATTEMPTS = 3
 # count_summary_pending（计数）与 summarize_batch.pick_rows（挑选）共用它，
 # 两者不可能再分叉：过去计数和挑选各写一份，出现过「计数说没活、挑选
 # 还在挑」和反过来的两种空转。占位符是 attempts 上限（SUMMARY_MAX_ATTEMPTS）。
+#
+# 2026-12-08：证据来源从「仅口播」放宽到「口播**或**画面文字」。
+# 原来要求 `t.status='ok' and t.chars>0`，纯图文（无口播、原文在
+# items.ocr_text）与「视频帧 OCR 补出画面文字」的条目永远进不了摘要队列
+# → 无摘要 → 判定层判 NO_EVIDENCE → 永久弃权。实测 264 条有 OCR 无转录
+# 无摘要，85 条卡在 review/hold（混音「什么是压缩」OCR 994 字、柯芝 k75
+# OCR 262 字都被卡）。调用方须用 left join transcripts（无转录时 t 为 NULL）。
+# 注意 not exists 里的 s.uid 必须用 i.uid —— t 可能为空，用 t.uid 会漏判。
 SUMMARY_PENDING_WHERE = """
-    t.status = 'ok' and t.chars > 0
-    and coalesce(i.keep_status, '') != 'drop'
+    (
+        (t.status = 'ok' and t.chars > 0)
+        or length(coalesce(i.ocr_text, '')) >= 20
+    )
+    -- 2026-12-08：这里是「keep_status 不等于 drop」，A17 切换前判死的条目
+    -- 全库 keep_status='drop'，导致 221 条 review/hold 明明关键帧已抽完、
+    -- 画面文字有 25~686 字，却永远排不进摘要队列（待摘要恒为 7 条）。
+    -- 改为按判定层排除，与 generate_video_keyframes / pipeline_daemon 同口径：
+    -- 只排明确 excluded，其余都该被摘要一次再判。
+    and coalesce(i.decision_layer, '') != 'excluded'
     and not exists (select 1 from summaries s
-                    where s.uid = t.uid and s.status = 'ok')
+                    where s.uid = i.uid and s.status = 'ok')
     and not exists (select 1 from summaries s
-                    where s.uid = t.uid and s.status = 'no_body')
+                    where s.uid = i.uid and s.status = 'no_body')
     and not exists (select 1 from summaries s
-                    where s.uid = t.uid
+                    where s.uid = i.uid
                       and s.status in ('failed', 'gave_up')
                       and coalesce(s.attempts, 0) >= ?)
 """
@@ -1002,11 +1115,84 @@ def clear_needs_rewrite(conn: sqlite3.Connection, uid: str) -> None:
 # 重写候选的**唯一口径**：认领（claim_rewrites）、计数（count_rewrites）、
 # 守护触发器（pipeline_daemon.count_pending_rewrite）必须共用这一句。
 # 历史上这三处各写各的，导致「标记了但没人取」和「取到了但触发器不看」两种断链。
+def in_volume_where(alias: str = "i", *, include_asset: bool = False) -> str:
+    """「这条会进 ima 卷吗」的**唯一** SQL 片段（R25 口径唯一来源）。
+
+    A17 切生产（2026-12-07）后，进卷不再是「keep_status 非 drop」：
+
+    ==================  ==========================
+    decision_layer      decision_status  → 去处
+    ==================  ==========================
+    core                keep             → 主分类卷
+    review              hold             → 30 弃权卷（也投递，用户自己判断）
+    asset               keep             → 31 素材与图集卷（**仅 build_kb**）
+    excluded            *                → 不进卷
+    ==================  ==========================
+
+    两套口径实测差得很远（2026-12-07）：
+    - 旧口径（keep_status 非 drop）2210 条
+    - 本口径 2924 条
+    - 旧多算 252 条（asset 不投递），旧**漏算 966 条**（drop→弃权卷）
+
+    Args:
+        include_asset: 是否把 ``asset/keep`` 也算作「进卷」。**默认 False**，
+            因为 asset 的正文读不出可核验文字，把它纳入质检/重写池/待办计数
+            只会产生永远做不完的假待办。只有 ``build_kb`` 建卷时传 True——
+            素材要有归宿（见 SLOT_GALLERY 的注释），但不能被质检盯上。
+
+    参数是表别名：``items`` 无别名时传空串，有别名（``items i``）时传 ``"i"``。
+    写死 ``i.`` 在无别名的查询里会报 no such column——这是最容易踩的坑。
+
+    【Q68 2026-12-10】失效条目（取消收藏/视频被删，``gone_at`` 非空）在
+    任何口径下都不进卷——用户口径「取消收藏＝不要了」。此前只有 build_kb
+    两处自带 gone_at 条件，综述采样/忠实度待检/重写池等走本函数的地方
+    仍会引用失效条目（重蹈「综述残留游戏」覆辙）。现把排除收进唯一来源，
+    所有调用方自动一致；build_kb 自带的冗余条件保留（双保险，语义相同）。
+    """
+    p = f"{alias}." if alias else ""
+    out = ("("
+           f"({p}decision_layer = 'core' and {p}decision_status = 'keep') "
+           f"or ({p}decision_layer = 'review' and {p}decision_status = 'hold')")
+    if include_asset:
+        out += f" or ({p}decision_layer = 'asset' and {p}decision_status = 'keep')"
+    out += f") and ({p}gone_at is null or {p}gone_at = '')"
+    return out
+
+
+# 默认别名 i（大多数查询写 items i）。
+IN_VOLUME_WHERE = in_volume_where("i")
+
+# 待忠实度抽检的**唯一** FROM + WHERE（三处共用）。
+#
+# 2026-12-08：此前 scripts/faithfulness_check.py 的 pending_count/pick 用
+# `join transcripts t ... t.chars > 0`，只有画面文字的纯图文摘要永远选不到；
+# 守护 pipeline_daemon.count_pending_faith 又自己抄了一份旧口径，两边分叉
+# （实测脚本 109 条 / 守护 0 条）。同一条判据抄三份，必然第三次漂移。
+#
+# 条件是「口播有效 **或** 画面文字 ≥20 字」——与卷层 core.evidence
+# .has_verifiable_body 同一套门槛；asset/excluded 不进卷，抽检无意义。
+FAITH_PENDING_FROM = """
+    from summaries s
+    join items i on i.uid = s.uid
+    left join transcripts t
+           on t.uid = s.uid and t.status = 'ok' and t.chars > 0
+"""
+FAITH_PENDING_WHERE = f"""
+    s.status = 'ok' and (s.faith_status = '' or s.faith_status is null)
+    and {IN_VOLUME_WHERE}
+    and (coalesce(t.chars, 0) > 0
+         or length(coalesce(i.ocr_text, '')) >= 20)
+"""
+
 _REWRITE_WHERE = (
     "s.needs_rewrite = 1 "
     "and coalesce(s.rewrite_attempts, 0) < ? "
     "and t.status = 'ok' and t.chars > 0 "
-    "and coalesce(i.keep_status, '') != 'drop'"
+    # 【A17 切生产，2026-12-07】改成「进不进卷」口径，与 build_kb / 忠实度重判池
+    # 统一。原来用「keep_status 非 drop」：A17 之后 drop 条目会进 30 弃权卷，
+    # 用户看得到、摘要错了就该重写，旧口径却把它们全排除（自检 G14 实测
+    # 可认领 1 条、实际认领 0 条，重写池恒空）。
+    "and " + in_volume_where("i")
 )
 
 
@@ -1014,7 +1200,8 @@ def claim_rewrites(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, 
     """取出待重写的条目（needs_rewrite=1 且没超次数）。
 
     返回的条目会被 summarize_batch 用**纠错后正文**重写。
-    keep_status='drop' 的条目不再重写——它们不进 kb，重写只是白烧 GPU。
+    不进卷的条目（asset/excluded）不重写——用户看不到，重写只是白烧 GPU；
+    进卷的（含 30 弃权卷）都要重写，因为用户会在 ima 里读到错摘要。
     """
     rows = conn.execute(
         "select s.uid, s.native_id, s.summary, s.rewrite_attempts "
@@ -1068,10 +1255,29 @@ def count_summary_pending(conn: sqlite3.Connection) -> int:
     - ``keep_status='drop'``：不进知识库，摘要没有意义。
     """
     return int(conn.execute(
-        "select count(*) from transcripts t join items i on i.uid = t.uid "
-        f"where {SUMMARY_PENDING_WHERE}",
+        "select count(*) from items i"
+        " left join transcripts t on t.uid = i.uid and t.status = 'ok'"
+        f" where {SUMMARY_PENDING_WHERE}",
         (SUMMARY_MAX_ATTEMPTS,),
     ).fetchone()[0])
+
+
+def invalidate_stale_no_body_summary(conn: sqlite3.Connection, uid: str) -> bool:
+    """证据到货后，清掉旧 no_body 摘要行让条目重回摘要队列（Q146，2026-12-11）。
+
+    与 `count_summary_pending` 的注释不矛盾：那里排除 no_body 是因为
+    「当时没证据，重摘只会产出垃圾」——**前提是证据没变**。当 OCR/转录
+    后到使其重新满足 SUMMARY_PENDING_WHERE 的证据门槛时，no_body 前提是
+    假的，留着终态就是可恢复的内容损失（实测 13 条：有转录 ok + OCR
+    113~1247 字，却因 no_body 永久排除重摘）。
+
+    只删 no_body 行（空壳或基于标题的陈旧文本，无人工结论价值）；
+    ok / failed / gave_up 一律不动——那些是人工或模型的真实产物。
+    返回是否删了行，供调用方记事件。
+    """
+    cur = conn.execute(
+        "delete from summaries where uid=? and status='no_body'", (uid,))
+    return cur.rowcount > 0
 
 
 def summary_stats(conn: sqlite3.Connection) -> dict[str, Any]:

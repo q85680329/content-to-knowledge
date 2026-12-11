@@ -34,6 +34,7 @@ sys.path.insert(0, "D:/douyin-knowledge/scripts")
 
 from core.game_filter import score
 from core.textutil import extract_tags
+from core import store  # noqa: E402  进卷口径唯一来源（A17）
 
 # 高特异性：非游戏内容里几乎不出现
 HOT = (
@@ -55,7 +56,7 @@ conn.row_factory = sqlite3.Row
 rows = conn.execute(
     "select i.seq, i.title, i.media_kind, t.text as body, t.polished "
     "from items i left join transcripts t on t.uid = i.uid "
-    "where i.keep_status is null or i.keep_status != 'drop'"
+    "where " + store.in_volume_where('i')
 ).fetchall()
 
 found = []

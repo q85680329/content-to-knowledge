@@ -63,15 +63,16 @@ def embed_image(url: str, alt: str) -> str:
 
 
 def meta_table(rows: list[tuple[str, str]]) -> list[str]:
-    """元信息表。实测 ima 渲染 markdown 表格（含空表头）。
+    """元信息表。实测 ima 渲染 markdown 表格（含表头）。
 
-    用「空表头 + 两列」而不是「字段值表头」——因为表头会出现在每行上方，
-    反而啰嗦；空表头渲染出来是干净的两列。
+    R45（2026-12-08）：旧版用空表头 `| | |`，理由是「表头出现在每行上方
+    反而啰嗦」——但实测读者看到的是两列没有名字的格子，要猜哪个是字段、
+    哪个是值。改为显式表头 `| 字段 | 内容 |`，每条多 1 行，换字段名自解释。
     """
     rows = [(k, v) for k, v in rows if k and v]
     if not rows:
         return []
-    lines = ["| | |", "|---|---|"]
+    lines = ["| 字段 | 内容 |", "|---|---|"]
     for key, value in rows:
         # 单元格里的竖线会破坏表格结构
         value = value.replace("|", "｜").replace("\n", "<br>")
@@ -80,39 +81,35 @@ def meta_table(rows: list[tuple[str, str]]) -> list[str]:
     return lines
 
 
-def bullet_list(items: list[str]) -> list[str]:
-    """并列内容：短项压成一行，长项才独立成段。
+def bullet_list(items: list[str], max_items: int | None = None) -> list[str]:
+    """并列内容：短项逐行编号，长项独立成段。
 
-    实测 `- ` 列表符号会被 ima 剥掉，所以一直用中点前缀 + 独立段落。
-    但 3~6 条要点各占「内容 + 空行」两行，一条收藏动辄 40+ 行
-    （实测全库平均 40.4 行、最长 713 行），用户反馈「排版都是竖着来，
-    把一条拉得很长」。改成短项用全角空格连成一行——项目里「可能问到」
-    早已验证这种写法在 ima 里紧凑且不散；超过 80 字的长项仍独立成段，
-    免得一行几百字反而读不动。
+    R45（2026-12-08）：旧版把短项用「· 」压成一行（上限 240 字），
+    用户反馈「一堵墙」——从「竖着太长」矫枉过正成「横着读不动」。
+    实测 ima 会剥掉 `- `/`1. ` 列表符号，但**纯文字的「数字 + 全角空格」**
+    会保留。改成每条一行 `1　内容` / `2　内容`，既能扫读又不依赖列表语法。
+    超过 80 字的长项仍用 `· ` 独立成段，避免超长编号行。
+
+    max_items 用于要点（建议 8）：超出的收成一行提示，防止教程类十条八条
+    把一条撑爆；概念/相关条目数量本就少，传默认值 None 不截断。
     """
-    short: list[str] = []
-    longs: list[str] = []
-    for text in items:
-        text = (text or "").strip()
-        if not text:
-            continue
-        (short if len(text) <= 80 else longs).append(text)
+    shown = [(t or "").strip() for t in items]
+    shown = [t for t in shown if t]
+    truncated = 0
+    if max_items is not None and len(shown) > max_items:
+        truncated = len(shown) - max_items
+        shown = shown[:max_items]
     out: list[str] = []
-    if short:
-        # 分批：单行不超过 240 字。全压一行会造出 400~700 字的超长行，
-        # 自检 H6 会拦（实测 11-AI 卷出现 787 字一行），ima 里也是一堵墙。
-        row = ""
-        for t in short:
-            piece = f"· {t}"
-            if row and len(row) + len(piece) + 1 > 240:
-                out.extend([row, ""])
-                row = piece
-            else:
-                row = f"{row}　{piece}" if row else piece
-        if row:
-            out.extend([row, ""])
-    for text in longs:
-        out.append(f"· {text}")
+    seq = 0
+    for text in shown:
+        if len(text) > 80:
+            out.append(f"· {text}")
+        else:
+            seq += 1
+            out.append(f"{seq}　{text}")
+        out.append("")
+    if truncated:
+        out.append(f"……另有 {truncated} 条，详见口播原文")
         out.append("")
     return out
 
@@ -132,12 +129,15 @@ def collapsible(summary: str, body: str) -> str:
     第一行是可见的引导语，正文整段进引用块。折叠能力不再承诺；
     本地预览页也按同一份 markdown 渲染，与 ima 保持一致。
 
-    注意：引用块里的空行分段会被合并，所以整段用一个块最稳。
+    R45（2026-12-08）修正：旧版把段落间的空行写成 `>`（空引用行），
+    整篇口播就变成一个**连续**引用块，ima 实测「多行合并成一段」——
+    878 字糊成一块灰，没法跳读。现在段落间写**真正的空行 `""`**，
+    形成多个**独立引用块**（实测独立块之间会分行保留），本地预览一致。
     """
     body = (body or "").strip()
     if not body:
         return ""
     summary = (summary or "展开").replace(">", "＞")
-    quoted = "\n".join("> " + ln if ln.strip() else ">"
+    quoted = "\n".join("> " + ln if ln.strip() else ""
                        for ln in body.splitlines())
     return f"{summary}\n\n{quoted}"

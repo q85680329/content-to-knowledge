@@ -16,6 +16,7 @@ import random
 import sqlite3
 import sys
 from pathlib import Path
+from core import store  # noqa: E402  进卷口径唯一来源（A17）
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.stdout.reconfigure(encoding="utf-8")
@@ -33,11 +34,11 @@ CATEGORIES = [
 def load_rows() -> list[dict]:
     conn = sqlite3.connect(f"file:{DB.as_posix()}?mode=ro", uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
-    rows = [dict(r) for r in conn.execute("""
+    rows = [dict(r) for r in conn.execute(f"""
         select i.uid, i.title, i.bucket, coalesce(s.summary, '') as summary
         from items i
         left join summaries s on s.uid = i.uid and s.status = 'ok'
-        where coalesce(i.keep_status, '') != 'drop'
+        where {store.in_volume_where('i')}
           and coalesce(s.summary, '') != ''
         order by i.uid
     """)]

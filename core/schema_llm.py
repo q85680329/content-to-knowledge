@@ -18,6 +18,7 @@ Ollama 0.40 的 ``/api/chat`` 支持把 JSON Schema 直接传给 ``format``，
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
 import urllib.request
@@ -43,23 +44,31 @@ QUALITY_SCHEMA: dict[str, Any] = {
 # 分数 = 被蕴含的断言数 / 断言总数（faithfulness 口径）。
 FAITHFULNESS_SCHEMA: dict[str, Any] = {
     "type": "object",
+    # p4（2026-12-07）：**不再要 problems 自由文本与 claims 分解**。
+    #
+    # 实测原因：加了 violations/omissions 之后，模型开始在 problems 里
+    # 长篇大论（一条 541 字的证据写成 1300 字），900 token 全被吃掉、
+    # JSON 被截断 → 解析失败 → 整批 unknown。一条 76~176 秒还白跑。
+    #
+    # 设计取舍：判定只需要回答「有没有硬违规、是哪个类型」。
+    # 分数（RAGAS）只是模型的主观汇总，与 violations 冲突时本来就以
+    # violations 为准，去掉它不损失判别力，却把输出从 1300 字压到几十字
+    # （多数条目 violations=[] ⇒ 十几 token 就结束）。
     "properties": {
-        "faithful": {"type": "boolean"},
-        "problems": {"type": "string"},
-        "claims": {
+        "violations": {
             "type": "array",
             "items": {
                 "type": "object",
                 "properties": {
                     "claim": {"type": "string"},
-                    "entailed": {"type": "boolean"},
-                    "evidence": {"type": "string"},
+                    "type": {"type": "string"},
                 },
-                "required": ["claim", "entailed"],
+                "required": ["claim", "type"],
             },
         },
+        "omissions": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["faithful", "problems"],
+    "required": ["violations"],
 }
 
 
@@ -125,16 +134,23 @@ def chat_json(
     temperature: float = 0.1,
     system: str = "",
     task: str = "",
+    images: list[bytes] | None = None,
 ) -> dict[str, Any] | None:
     """带 schema 约束地调用 ollama，返回解析后的 dict。失败返回 None。
 
     失败一律返回 None 而不是抛异常——调用方的既有约定是「LLM 异常时
     默认保留」，改抛异常会让一批条目因为模型抖动被误处理。
+
+    ``images`` 可选：给 vision 调用传 JPEG/PNG 原始字节（base64 由本函数做）。
+    默认 None，三处既有文本调用的行为完全不变。
     """
-    messages: list[dict[str, str]] = []
+    messages: list[dict[str, Any]] = []
     if system:
         messages.append({"role": "system", "content": system})
-    messages.append({"role": "user", "content": prompt})
+    user_message: dict[str, Any] = {"role": "user", "content": prompt}
+    if images:
+        user_message["images"] = [base64.b64encode(b).decode() for b in images]
+    messages.append(user_message)
     payload = {
         "model": model,
         "messages": messages,

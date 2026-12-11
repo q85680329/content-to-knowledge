@@ -116,17 +116,12 @@ def pending_counts() -> dict:
         log(f"待办统计失败: {type(exc).__name__}")
         return {}
 
-    db = ROOT / "config" / "state" / "catalog.sqlite3"
+    # 2026-12-08：原来这里硬编码了「transcript_status='ok' + keep_status!='drop'」，
+    # 与守护/脚本口径分叉（A17 后恒为 0，看门狗以为「关键帧无活」）。
+    # 直接复用守护的计数函数——单源，改口径只改一处。
     try:
-        conn = sqlite3.connect(db, timeout=10)
-        try:
-            counts["keyframes"] = conn.execute(
-                "select count(*) from items where media_kind='video' "
-                "and transcript_status='ok' and coalesce(keep_status,'')!='drop' "
-                "and (keyframe_status='' or keyframe_status is null)"
-            ).fetchone()[0]
-        finally:
-            conn.close()
+        import pipeline_daemon as dm
+        counts["keyframes"] = int(dm.count_pending_keyframes())
     except Exception as exc:  # noqa: BLE001
         log(f"关键帧待办统计失败: {type(exc).__name__}")
         counts["keyframes"] = 0

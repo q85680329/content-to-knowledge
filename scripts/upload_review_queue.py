@@ -22,6 +22,8 @@ sys.stdout.reconfigure(encoding="utf-8")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from core import review_tiers  # noqa: E402  Q69 疑点分级
+from core.hallucination import drift_only_note  # noqa: E402  2026-12-07 分档对齐
+from core.review_tiers import wording_only_note  # noqa: E402  措辞差异降 A 档
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 STATE = ROOT / "config" / "state" / "review_upload_state.json"
 ENDPOINT = "https://douyin-kb-admin.app.workbuddy.host"
@@ -66,21 +68,53 @@ _SOURCE_COND = {
 #   C 必须人看：转录疑似幻觉 / 纠错被拒 / 数字类疑点 / 摘要与原文主题不符
 #   B 建议人看：摘要 suspect（其余情况）
 #   A 高置信度误判：其余
+# 【2026-12-07 分档对齐 R23】与 core/review_tiers.classify_tier() 保持同一判据：
+# 纯软信号（数字漂移 / 采样投票）的 halluc suspect 不再无条件升 C；
+# 只有带硬证据的才占「必须人看」。drift_only_note() 由 _conn() 注册成
+# SQLite 自定义函数，SQL 版与 Python 版共用同一个函数，杜绝口径漂移。
+# 同时删掉「faith_note 含'数字'+'漂移'直通 C」——Python 版已移除该判据。
 _TIER_C = (
-    "(t.halluc_status = 'suspect'"
-    " or t.polish_status = 'rejected'"
-    " or (s.faith_note like '%数字%' and s.faith_note like '%漂移%')"
+    "(t.halluc_status = 'suspect' and coalesce(drift_only_note(t.halluc_note),0)=0"
+    # 【2026-12-09 体检修复】与 core/review_tiers.classify_tier 同步：
+    # rejected 是「闸门不通过、保留原文」终态，原文未被改；纯 rejected
+    # 不再直通 C，只有叠加 faith suspect 才升「必须人看」。
+    " or (t.polish_status = 'rejected' and s.faith_status = 'suspect')"
     " or s.faith_note like '%完全未出现%'"
     " or s.faith_note like '%毫无关联%'"
     " or (s.faith_note like '%主题%' and s.faith_note like '%不符%'))"
 )
-_TIER_B = "(s.faith_status = 'suspect')"
+# 措辞/专名近义差异（判定文字自认 ASR 错字 / 换名 / 概括粒度）降 A 档，
+# 与 Python 版 wording_only_note() 共用同一函数，避免两边口径漂移。
+_TIER_B = ("(s.faith_status = 'suspect'"
+           " and coalesce(wording_only_note(s.faith_note),0)=0)")
 
 _TIER_COND = {
     "A": f"not {_TIER_C} and not {_TIER_B}",
     "B": f"{_TIER_B} and not {_TIER_C}",
     "C": _TIER_C,
 }
+
+
+def _conn() -> sqlite3.Connection:
+    """统一连接：注册 drift_only_note 供 SQL 分档调用。
+
+    历史教训（注释在本文件头部）：云端上报与本机控制台曾各写一套取数
+    口径，导致待复核数对不上。这里把分档判据也注册进连接，保证
+    SQL 版 _TIER_C 与 Python 版 review_tiers.classify_tier 用的是同一个函数。
+    """
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.create_function(
+        "drift_only_note", 1,
+        lambda n: 1 if drift_only_note(n or "") else 0,
+        deterministic=True,
+    )
+    conn.create_function(
+        "wording_only_note", 1,
+        lambda n: 1 if wording_only_note(n or "") else 0,
+        deterministic=True,
+    )
+    return conn
 
 
 def _reasons(row) -> tuple[str, str]:
@@ -95,7 +129,10 @@ def _reasons(row) -> tuple[str, str]:
             h = json.loads(halluc_note)
             flags = h.get("flags") or []
             if flags:
-                reasons.append("；".join(str(f)[:120] for f in flags[:4]))
+                # 【2026-12-07 修】此前每条 flag 硬截 120 字，导致
+                # 「原文仅提到改 S3…」这类证据断在半句，人工无法判断。
+                # 总长仍由 _reasons 末尾的 2000 字上限兜底。
+                reasons.append("；".join(str(f) for f in flags[:4]))
             else:
                 reasons.append("转录疑似幻觉/数字漂移")
         except (json.JSONDecodeError, TypeError):
@@ -139,8 +176,7 @@ def _shape(row, *, with_text: bool) -> dict:
 
 def fetch_suspects() -> list[dict]:
     """全量 + 全文，只给云端上报用（一次性 push，不是每次面板轮询）。"""
-    conn = sqlite3.connect(DB, timeout=30)
-    conn.row_factory = sqlite3.Row
+    conn = _conn()
     try:
         rows = conn.execute(
             f"select {_SUSPECT_COLS} {_SUSPECT_FROM} order by i.uid"
@@ -170,8 +206,7 @@ def suspect_page(limit: int = 20, offset: int = 0, source: str = "all",
         tier = ""
     limit = max(1, min(int(limit), 100))
     offset = max(0, int(offset))
-    conn = sqlite3.connect(DB, timeout=30)
-    conn.row_factory = sqlite3.Row
+    conn = _conn()
     try:
         cond = _SOURCE_COND[source]
         if tier:
@@ -217,8 +252,7 @@ def suspect_page(limit: int = 20, offset: int = 0, source: str = "all",
 
 def suspect_detail(uid: str) -> dict | None:
     """单条全文：摘要、原文、纠错后文本，用于左右对照。"""
-    conn = sqlite3.connect(DB, timeout=30)
-    conn.row_factory = sqlite3.Row
+    conn = _conn()
     try:
         row = conn.execute(
             f"select {_SUSPECT_COLS} {_SUSPECT_FROM} and i.uid=? limit 1", (uid,)

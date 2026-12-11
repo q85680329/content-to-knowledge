@@ -13,6 +13,17 @@ import re
 TAG_RE = re.compile(r"#([^\s#@]+)")
 # CJK 统一表意文字：判断一行「有没有中文」，用于 L2 导读的纯 ASCII 行过滤。
 _CJK = re.compile(r"[\u4e00-\u9fff]")
+# R35：纯 ASCII 的 OCR 若一个常见英文功能词都没有，基本不是句子，而是
+# 水印 / 装饰字 / 识别碎片（实测「GAOHES f.d.scran Drug's 0:001 Yun-Sen
+# td.scrah」「8 DunZI UJ」「DJT NEWYORK」）。用功能词而不是字数来判：
+# 真正的英文句子几乎必带其中之一，纯英文海报标题本来也不该当「讲了什么」。
+_EN_FUNCTION_WORD = re.compile(
+    r"\b(the|and|for|with|you|this|that|from|are|is|in|on|to|of|it|be|not|"
+    r"how|what|why|when|new|best|tips|guide|love|life|high|quality|design|"
+    r"photo|use|using|make|made|step|steps|only|all|more|most|free|original|"
+    r"since|fun|enjoy|share|follow|click|learn|check|review|vs|version)\b",
+    re.I,
+)
 
 # OCR 导读的最小信息量：少于这个字数就当「没有导读」。
 # 4 个装饰字（「改 珠 搭 配」）不构成一句摘要，占着标题下的第一位只会让版面变空。
@@ -98,9 +109,15 @@ def ocr_lead(ocr: str, limit: int = 160, lines: int = 5) -> str:
         seen_parts.add(part)
         sents.append(part)
     text = " ".join(sents).strip()
-    # 7. 信息量门槛沿用 R26 的「总字符数」，不改用中文字符数：
-    #    纯英文/游戏截图条目本来就没有中文，若按中文数判会把 60+ 条导读
-    #    整段拿掉（修过头）；它们的原文行在第 2 步已原样保留。
+    # 7a. R35：纯 ASCII 且不含常见英文功能词 → 水印/装饰字/识别碎片，
+    #     不是可读句子。旧口径只按总字符数 ≥MIN_LEAD 放行，于是卷里出现
+    #     「讲了什么：GAOHES f.d.scran Drug's 0:001 …」这种谁也读不懂的
+    #     「摘要」。中文条目（cjk_total>0）与真正的英文句子不受影响。
+    if cjk_total == 0 and not _EN_FUNCTION_WORD.search(text):
+        return ""
+    # 7b. 信息量门槛沿用 R26 的「总字符数」，不改用中文字符数：
+    #     纯英文/游戏截图条目本来就没有中文，若按中文数判会把 60+ 条导读
+    #     整段拿掉（修过头）；它们的原文行在第 2 步已原样保留。
     if len(text) < MIN_LEAD:
         return ""
     # 8. 超长在完整句末收尾
@@ -109,3 +126,26 @@ def ocr_lead(ocr: str, limit: int = 160, lines: int = 5) -> str:
         ends = list(re.finditer(r"[。！？；]", cut))
         text = cut[:ends[-1].end()] if ends and ends[-1].end() >= MIN_LEAD else cut + "…"
     return text
+
+
+# ---------------------------------------------------------------- 平台垃圾尾巴
+# 采集残留：抖音在标题超长时把后半截换成提示语，
+# 于是标题尾部挂上「……版本过低，升级后可展示全部信息」。
+# 前半截是真实内容（显卡散热、混音插件、吉他教学），所以只剥后缀不丢条目。
+#
+# 【2026-12-10 提到 core】此前这段规则只活在 scripts/build_kb.py，且只作用于
+# **输出层**（卷面标题）。摘要生成读的是 items.title 原始值，垃圾尾巴跟着进了
+# prompt——实测 4 条摘要把「版本过低，升级后可展示全部信息」当成视频观点写进
+# 摘要。展示层与生成层必须共用同一份规则，否则就是同一条内容两个结论。
+JUNK_TAIL = re.compile(r"[.…·\s]*版本过低[，,、]?\s*升级后可展示全部信息.*$")
+JUNK_MARKS = ("版本过低", "升级后可展示", "请升级", "当前版本不支持")
+
+
+def strip_junk_tail(text: str) -> str:
+    """剥掉标题/标签尾部的平台提示语；本来干净就原样返回。"""
+    if not text:
+        return text
+    if JUNK_TAIL.search(text):
+        return JUNK_TAIL.sub("", text).strip()
+    return text
+

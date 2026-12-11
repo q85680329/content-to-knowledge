@@ -53,16 +53,129 @@ KNOWN_PHRASES = tuple(
     )
 )
 
+# 归一化指纹：去掉空白与标点后再比对。
+# 为什么必须这样做（2026-12-07 实测）：ASR 输出的是「请不吝点赞 订阅 转发
+# 打赏支持明镜与点点栏目」——带空格；而黑名单存的是无空格整句，`phrase in
+# text` 必然失败。同一批 58 条命中里 18 条因此停在 clean 混进卷里，其中 14
+# 条正文只有这一句、摘要全靠标题编。句式正则 `.{0,15}` 也被空格撑爆。
+_PUNCT_CHARS = r"\s，。、,\.!！?？~～…\-—_·:：;；\"'“”‘’()（）\[\]【】"
+_PUNCT_SPACE = re.compile(f"[{_PUNCT_CHARS}]")
+
+
+def compact(text: str) -> str:
+    """去掉空白标点并转小写，用于比对「连续口语串」形态的黑名单。"""
+    return _PUNCT_SPACE.sub("", text or "").lower()
+
+
+KNOWN_COMPACT = tuple(compact(p) for p in KNOWN_PHRASES)
+
+# 剔除幻觉句后，剩余有效字占原文的比例低于此值 → 整条没有真内容。
+# 0.10 的依据：实测 17 条"正文只有一句幻觉"的比例都在 0 附近，
+# 而长文夹一句的（如国产单机盘点）在 0.96 以上，中间没有样本，阈值不敏感。
+BOILERPLATE_ONLY_RATIO = 0.10
+
+
+def _loose_pattern(phrase: str) -> re.Pattern:
+    """把黑名单串编译成"字符之间允许夹空白标点"的正则（用于剔除）。
+
+    【2026-12-07 补】间隔类必须与 `_PUNCT_SPACE` **同一份字符集**。原来
+    手写的那份漏了引号，实测 `29-待复核` 里留着
+    「请不吝点赞、订阅、转发、打赏支持“明镜与点点”栏目」——
+    「明镜与点点」被中文引号裹住，正则匹配不到，整句就这么漏进卷里。
+    """
+    body = f"[{_PUNCT_CHARS}]*".join(map(re.escape, phrase))
+    return re.compile(body, re.I)
+
+
+_LOOSE_PATTERNS = tuple(_loose_pattern(p) for p in KNOWN_PHRASES)
+
+
+def effective_chars(text: str) -> int:
+    """有效字数：不算空白与标点。用于判断"这句到底有没有内容"。"""
+    return len(_PUNCT_SPACE.sub("", text or ""))
+
+
+def strip_boilerplate(text: str) -> tuple[str, int]:
+    """剔除已知幻觉句（含带空格/标点的变体），返回 (清理后文本, 剔除处数)。
+
+    只删黑名单精确命中的串，不做任何"疑似"删改——正文是证据，宁可留一句
+    明显幻觉，也不能猜着删掉真内容。整条是否需要隔离由调用方按比例判断。
+    """
+    if not text:
+        return text, 0
+    out = text
+    hits = 0
+    for pat in _LOOSE_PATTERNS:
+        out, n = pat.subn("", out)
+        hits += n
+    if not hits:
+        return text, 0
+    # 剔除后收拾残留：连续标点/空白、行首孤零零的逗号
+    out = re.sub(r"[，、]{2,}", "，", out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    out = re.sub(r"(?m)^[ \t]*[，、。;；]+", "", out)
+    return out.strip(), hits
+
+
+def is_boilerplate_only(text: str) -> bool:
+    """整条几乎只有幻觉句（剔除后有效字 < 10%）→ 没有可用的口播内容。"""
+    cleaned, hits = strip_boilerplate(text)
+    if not hits:
+        return False
+    before, after = effective_chars(text), effective_chars(cleaned)
+    return after / max(1, before) < BOILERPLATE_ONLY_RATIO
+
+
+def mentions_boilerplate(text: str, min_chars: int = 4) -> bool:
+    """文本里是否夹带了已知幻觉句的片段（用于清理摘要的附属字段）。
+
+    与 `is_boilerplate_only` 的分工：那个判断「整条是不是只有幻觉」，
+    这个判断「有没有沾到」。因为基于幻觉句编出来的 FAQ 会非常像人话——
+    实测 `29-待复核` 卷里挂着「哪里可以找到明镜与点点栏目的其他内容？」，
+    它既不是幻觉句本体，也不该进检索。召回只认「幻觉句被削掉了几个字」，
+    削掉 ≥ min_chars（默认 4）才认定沾到，避免误伤只碰巧含「栏目」的句子。
+    """
+    cleaned, hits = strip_boilerplate(text or "")
+    if not hits:
+        return False
+    return effective_chars(text) - effective_chars(cleaned) >= min_chars
+
 # 句式级规则：黑名单挡不住变体，但这些模板的「字幕组尾巴/求三连」结构
 # 在纯音乐/静音段出现时几乎必是幻觉。命中同样只标不删，进人工清单。
 SUSPICIOUS_PATTERNS = (
     # 字幕由 XXX 提供/制作（X 为短 token）——正常口播极少念字幕组名单
     (re.compile(r"字幕由[\w\s\.]{2,20}(?:提供|制作)"), "疑似字幕组幻觉句式「字幕由…提供/制作」"),
-    # 请(不吝/记得)…支持 XX 栏目 —— 明镜与点点的变体模板
-    (re.compile(r"请(?:不吝|记得|别忘).{0,12}(?:点赞|订阅|打赏).{0,15}栏目"), "疑似「求三连」幻觉句式"),
+    # 请(不吝/记得)…支持 XX 栏目 —— 明镜与点点的变体模板。
+    # 跨度 15→30（2026-12-07）：实测「请不吝点赞 订阅 转发 打赏支持明镜与
+    # 点点栏目」中间三个分隔符加空格就 17 字，15 拦不住，短变体反而能中。
+    (re.compile(r"请(?:不吝|记得|别忘).{0,12}(?:点赞|订阅|打赏).{0,30}栏目"), "疑似「求三连」幻觉句式"),
     # 英文 Amara 社区尾巴
     (re.compile(r"subtitles? (?:by|and translation by).{0,40}amara", re.I), "疑似 Amara 幻觉句式"),
+    # R71（2026-12-11）：「请保留原名」meta 模板。Whisper 在纯音乐/带英文
+    # BGM 的视频上会编出「请保留原名：内容可能涉及人工智能、编程、音乐
+    # 演奏…其中英文产品名是．」这类描述自己输出的元话语——没有任何真人
+    # 会在口播里说「请保留原名」。生产库校准：21 处命中 0 误报，且大多
+    # 插在**正常正文中间**（吉他教学/洗车液/穿搭条目里都有），与黑名单
+    # 同性质：只说明「这条转录沾了幻觉」，正文其余部分可能是真的。
+    (re.compile(r"请保留原名"), "疑似「请保留原名」幻觉模板"),
 )
+
+# —— R71（2026-12-11）：外文伪词流 ——
+# Whisper 在纯音乐/BGM 上还会编出大段「外文词表」：3~6 字母的英文伪词
+# 用中文顿号/逗号串接（「CodeX、CubeX、Solo、CabinX、Global、Cardio…」、
+# 「Drock、Ddrop、Cod、Drand、Dry…」）。真人不会用顿号连英文词表，但
+# **真名单会**：AI 工具盘点「Chat、GPT、DeepSeek、Gemini、Grok」、说唱
+# 歌手名单「Miss Fizz、Michael Jackson、Leo Wang…」都是真内容。生产库
+# 校准（只读扫描 status='ok' 全量转录）：
+#   幻觉条目 run 数 7~10（Sprinter 吉他 7 处、吉他指板教学 10 处）
+#   真名单条目 run 数 1~2（两处校准样本）
+# 中间有清晰间隔 → run 数 ≥3 才标；单 run 不标。外文音译词流
+# （「Migusta Smucho、Tipoedo Besar…」）同形态一并覆盖。
+FOREIGN_SEG = r"[A-Za-z][A-Za-z\s']{1,15}[A-Za-z]|[A-Za-z]{3,}"
+FOREIGN_RUN_RE = re.compile(
+    rf"(?:{FOREIGN_SEG})(?:[、，,](?:{FOREIGN_SEG})){{5,}}")
+SALAD_RUN_MIN = 3   # 独立串接 run 数阈值（生产校准：幻觉 7~10，真名单 1~2）
 
 # 阈值（都可调，存 note 时带上，人工复核时知道为什么被标）
 CHAR_REPEAT_N = 20        # 单字连续重复次数
@@ -254,18 +367,29 @@ def detect_text(text: str) -> HallucResult:
         else:
             run = 1
 
-    # 3. 黑名单（转录统一小写匹配，防大小写变体漏网）
-    low = text.lower()
-    for phrase in KNOWN_PHRASES:
-        if phrase in low:
-            result.flags.append(f"命中已知幻觉句「{phrase[:20]}…」")
-            result.review.append(phrase)
+    # 3. 黑名单（去空白标点后再比对：ASR 输出带空格，原句是不带的）
+    compacted = compact(text)
+    if compacted:
+        for phrase, cph in zip(KNOWN_PHRASES, KNOWN_COMPACT):
+            if cph in compacted:
+                result.flags.append(f"命中已知幻觉句「{phrase[:20]}…」")
+                result.review.append(phrase)
 
     # 3b. 句式级规则（黑名单挡不住的变体模板）
     for pattern, label in SUSPICIOUS_PATTERNS:
         for match in pattern.finditer(text):
             result.flags.append(label)
             result.review.append(match.group(0)[:60])
+
+    # 3c. 外文伪词流（R71）：外文 token 用中文顿号/逗号串接的独立 run 数。
+    #     校准依据见 FOREIGN_RUN_RE 注释——真名单 1~2 run、幻觉 7~10 run，
+    #     阈值 SALAD_RUN_MIN 挡在中间；单 run 的真名单不标。
+    runs = list(FOREIGN_RUN_RE.finditer(text))
+    if len(runs) >= SALAD_RUN_MIN:
+        result.flags.append(
+            f"外文伪词流：{len(runs)} 处串接词表（阈值 {SALAD_RUN_MIN}）"
+        )
+        result.review.extend(m.group(0)[:60] for m in runs[:3])
 
     result.status = "suspect" if result.flags else "clean"
     return result

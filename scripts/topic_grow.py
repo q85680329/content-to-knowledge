@@ -216,8 +216,8 @@ def load_items(conn: sqlite3.Connection) -> list[dict]:
         "select i.uid, i.native_id, i.title, i.author, i.media_kind, i.ocr_text,"
         " (select s.tags from summaries s where s.uid = i.uid and s.status='ok') as tags,"
         " (select s.summary from summaries s where s.uid = i.uid and s.status='ok') as summary"
-        " from items i where i.keep_status is null or i.keep_status != 'drop'"
-        " order by i.uid"
+        " from items i where " + store.in_volume_where('i')
+        + " order by i.uid"
     ).fetchall()
     out = []
     for r in rows:
@@ -380,7 +380,9 @@ def call_overview_llm(topic: dict, count: int, tag_dist: str, samples: str) -> s
         }],
         "stream": False,
         "think": False,
-        "options": {"temperature": 0.2, "num_predict": 700, "num_ctx": 8192},
+        # 2026-12-06 R33：与同脚本 call_llm 统一为 0.1（体检 F1）。
+        # 综述要求「只用给定材料、不编造」，更低的采样温度更贴合，也便于复现排查。
+        "options": {"temperature": 0.1, "num_predict": 700, "num_ctx": 8192},
     }
     request = urllib.request.Request(
         f"{HOST}/api/chat",
@@ -407,13 +409,20 @@ def rule_overview(topic: dict, count: int, tag_dist: str, authors: list[tuple[st
 
 
 def topic_samples(conn: sqlite3.Connection, topic_id: int, limit: int = 24) -> tuple[str, str, list[tuple[str, int]]]:
-    """取主题下的标签分布、作者分布与条目样例，供综述生成用。"""
+    """取主题下的标签分布、作者分布与条目样例，供综述生成用。
+
+    【2026-12-10 体检修复】只采样进卷条目：excluded/drop 的旧归属还在
+    topic_entries（purge 只看 keep_status 快照，漏掉 keep_status=keep 的
+    excluded 游戏），会把已排除的游戏攻略写进综述。用 in_volume_where 唯一
+    判据（与 load_items 同口径），层态才是权威，不看采集期 keep_status。
+    """
     rows = conn.execute(
         "select i.title, i.author, i.ocr_text,"
         " (select s.tags from summaries s where s.uid = i.uid and s.status='ok') as tags,"
         " (select s.summary from summaries s where s.uid = i.uid and s.status='ok') as summary"
         " from topic_entries e join items i on i.uid = e.uid"
-        " where e.topic_id = ? order by e.assigned_at desc, i.uid",
+        " where e.topic_id = ? and " + store.in_volume_where("i")
+        + " order by e.assigned_at desc, i.uid",
         (topic_id,),
     ).fetchall()
 
@@ -448,8 +457,12 @@ def generate_overviews(conn: sqlite3.Connection, *, force: bool = False) -> dict
     """
     stats = {"llm": 0, "rule": 0, "skipped": 0}
     for t in load_topics(conn):
+        # 与 topic_samples 同口径：只数进卷条目（见该函数 2026-12-10 注）。
+        # 否则综述开头「收录 N 条」含已排除条目，而下采样已排除，数字自相矛盾。
         n = conn.execute(
-            "select count(*) from topic_entries where topic_id=?", (t["id"],)
+            "select count(*) from topic_entries e join items i on i.uid = e.uid"
+            " where e.topic_id = ? and " + store.in_volume_where("i"),
+            (t["id"],),
         ).fetchone()[0]
         if n == 0:
             continue
@@ -485,10 +498,17 @@ def purge_dropped(conn) -> int:
     条目不会被重新处理，但它的旧归属还在——于是被丢弃的游戏攻略照样出现在
     「综述与简报」的全量索引里。ima 不可删，索引里挂着一条已判废的条目，
     就是永久污染。
+
+    【2026-12-10 拉锯修复】判废口径必须用 decision_*（现码四态），不能用
+    keep_status（采集期快照）。两者会分叉：实测 keep=drop 的 1295 条里 1027 条
+    现码判 core/keep(634)/asset/keep(323)/hold(70) 仍在卷，旧口径每轮 purge 掉
+    其中 624 条归属、assign 又原样写回——白烧 LLM 且循环不收敛。反过来真 drop
+    (decision=drop) 有 7 条 keep_status=keep 被漏清，综述残留根因。
+    与 assign/baseline 的 in_volume_where 口径同源，避免互相打架。
     """
     cur = conn.execute(
         "delete from topic_entries where uid in "
-        " (select uid from items where keep_status='drop')"
+        " (select uid from items where decision_status='drop')"
     )
     removed = cur.rowcount or 0
     topic_ids = [r[0] for r in conn.execute("select id from topics").fetchall()]
@@ -516,12 +536,12 @@ def status(conn: sqlite3.Connection) -> None:
               f"   最近 {r['last_seen'][:16] or '—'}")
     total = conn.execute("select count(*) from topic_entries").fetchone()[0]
     items = conn.execute(
-        "select count(*) from items where keep_status is null or keep_status != 'drop'"
+        "select count(*) from items where " + store.in_volume_where('')
     ).fetchone()[0]
     print(f"\n已归属 {total} / 保留条目 {items}")
     un = conn.execute(
-        "select count(*) from items i where (i.keep_status is null or i.keep_status != 'drop')"
-        " and not exists (select 1 from topic_entries e where e.uid = i.uid)"
+        "select count(*) from items i where " + store.in_volume_where('i')
+        + " and not exists (select 1 from topic_entries e where e.uid = i.uid)"
     ).fetchone()[0]
     print(f"未归属 {un}")
 

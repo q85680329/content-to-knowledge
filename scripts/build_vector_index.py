@@ -7,7 +7,7 @@
   变了重建即可），不碰主库 schema，也不和守护的写锁竞争。
 - 文本优先用纠错版（polished），没有才用原始转录——检索和去重都该对干净文本。
 - 增量：已入库的 uid 跳过；--refresh 全量重建。
-- 只索引 keep_status != 'drop' 且幻觉检测非 suspect 的条目——与 build_kb
+- 只索引「进卷」且幻觉检测非 suspect 的条目——与 build_kb
   隔离卷口径一致。whisper 幻觉句（如"请不吝点赞订阅…"）会在几十条纯音乐
   视频里重复出现，进索引会同时污染语义检索和去重报告（实测 33 条组）。
 
@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT))
 sys.stdout.reconfigure(encoding="utf-8")
 
 from core.embeddings import DIM, MODEL, check_model, embed_texts  # noqa: E402
+from core import store  # noqa: E402  进卷口径唯一来源（A17）
 
 MAIN_DB = ROOT / "config" / "state" / "catalog.sqlite3"
 VEC_DB = ROOT / "config" / "state" / "vector_index.sqlite3"
@@ -80,12 +81,12 @@ def main() -> int:
     done = {r[0] for r in vconn.execute("select uid from vector_index")}
 
     rows = mconn.execute(
-        """
+        f"""
         select t.uid, t.native_id,
                coalesce(nullif(t.polished, ''), t.text) as body
         from transcripts t join items i on i.uid = t.uid
         where t.status = 'ok' and t.chars > 0
-          and coalesce(i.keep_status, '') != 'drop'
+          and {store.in_volume_where('i')}
           and coalesce(t.halluc_status, '') != 'suspect'
         order by t.uid
         """

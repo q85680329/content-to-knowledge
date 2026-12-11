@@ -28,6 +28,7 @@ ROWS = ROOT / "scripts" / "rows.json"
 sys.path.insert(0, str(ROOT))
 
 from core.textutil import extract_tags  # noqa: E402  单一来源，别再各写一份正则
+from core.human_classify import human_domain  # noqa: E402  A18 人工分类覆盖
 
 # ---------------------------------------------------------------- 分类词表
 # 领域词：只放能定位领域的词。教程/技巧/设置/电脑 这类泛词一律不进，
@@ -124,6 +125,15 @@ DOMAIN_KEYS: dict[str, tuple[str, ...]] = {
     "writing": ("公文", "申论", "述职", "竞聘", "演讲稿", "写材料", "笔杆子",
                 "作文素材", "作文", "金句", "观后感", "写作", "文笔", "口才",
                 "主持词", "发言稿"),
+    # 【2026-12-09】四类「用户明确想留下、但旧 22 域无处安放」的内容。
+    # 词表故意留空：它们不靠关键词命中（关键词判这批的实测置信度 0.4-0.5，
+    # 全是错配），只由 bge-m3 零样本分类写入 model_classify.json 缓存来决定。
+    # 词表空 = 规则层永远判不到它们，对存量条目零回归；删缓存即回退。
+    # 领域名来自本地 bge-m3（描述句相似度 0.53-0.75）与开源 zero-shot 方法。
+    "emotion": (),    # 情感语录、古风文案、人生感悟、婚恋随想
+    "info": (),       # 时事资讯、阅兵、爱国、社会人物纪实
+    "fun": (),        # 搞笑段子、情侣日常、趣味萌物、娱乐互动
+    "taste": (),      # 审美趣味、艺术鉴赏、颓废美学、小众收藏
 }
 
 DOMAIN_CN = {
@@ -133,6 +143,7 @@ DOMAIN_CN = {
     "game": "游戏", "sports": "体育竞技", "movie": "影视", "reading": "读书文化",
     "craft": "手工制作", "health": "健康与育儿", "fixit": "家居维修",
     "pet": "宠物", "estate": "房产", "writing": "写作与表达",
+    "emotion": "情感与表达", "info": "时事资讯", "fun": "趣味日常", "taste": "审美趣味",
 }
 
 # 性质词：回答「我要它干什么」。命中即累加，最高分胜出。
@@ -189,7 +200,7 @@ INTENT_ORDER = ("learn", "tool", "make", "buy", "inspire", "watch", "log")
 DOMAIN_ORDER = ("music", "ai", "hardware", "design", "video", "fashion", "home",
                 "outdoor", "game", "food", "auto", "fitness", "business",
                 "sports", "movie", "reading", "craft", "health", "fixit",
-                "pet", "estate", "writing")
+                "pet", "estate", "writing", "emotion", "info", "fun", "taste")
 
 # R28（2026-12-06 用户定口径）：AI × 音乐一律归「AI与效率」。
 #
@@ -459,6 +470,13 @@ def classify_item_with_fallback(
     狗粮、公文写作），补词救不了。这时才查 model_classify.py 的结果——
     模型读标题+标签+摘要判定、只收高置信度，uid 为空则不查（零回归）。
     """
+    # A18（2026-12-06）：人工裁定最高优先。文件不存在 / 为空时
+    # human_domain() 恒为空串，此分支不进入，对存量归卷零影响；只有
+    # apply_decisions.py 双开关确认后写入的 uid 才会改判。
+    override = human_domain(uid) if uid else ""
+    if override in DOMAIN_KEYS:
+        return _as_model(override, 1.0)
+
     cls = classify_item(title, desc=desc, tags=tags)
     if cls["domains"]:
         return cls
@@ -505,6 +523,8 @@ DOMAIN_DEFAULT_INTENT = {
     "pet": "log",          # 宠物多是日常记录/经验分享
     "estate": "learn",     # 房产多是选筹讲解
     "writing": "learn",
+    # 新四类：情感/时事/趣味是欣赏或记录，审美偏灵感；都不带教程信号。
+    "emotion": "watch", "info": "watch", "fun": "watch", "taste": "inspire",
 }
 
 DOMAIN_GROUP = {
@@ -527,6 +547,12 @@ DOMAIN_GROUP = {
     "pet": "生活与形象",
     "estate": "生活与形象",
     "writing": "影视与读书",
+    # 新四类映射到现有卷组，不新开夹：ima 夹删不掉，能复用就不新增。
+    # 情感/审美并入影视与读书（都是文字欣赏类），时事并入同组，趣味并入生活。
+    "emotion": "影视与读书",
+    "info": "影视与读书",
+    "fun": "生活与形象",
+    "taste": "影视与读书",
 }
 GROUP_ORDER = ["音乐乐器", "AI与效率", "数码与工具", "设计与影像",
                "生活与形象", "户外与出行", "影视与读书", "体育与竞技",
