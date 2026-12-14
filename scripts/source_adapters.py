@@ -16,6 +16,8 @@ Q184 守卫锁住（单一写库入口 store.upsert_item、幂等、dry-run）�
   参考 RedLink/xhs-extractor 的做法，不在本模块内做登录）；
 - wps：WPS/本地办公文件（docx/xlsx/pdf/pptx/ofd/rtf/图片…），复用
   ingest_wps.py 已有的 14 种解析器；
+- wechat_fav：微信「收藏」的 Moect 导出目录（data.json + Markdown/*.md），
+  只读本地导出文件，不碰微信数据库/登录态；
 - web / note / image：网页 URL、纯文字、单张图片。
 
 **统一的 SourceDoc 字段**
@@ -37,6 +39,7 @@ download_albums 反复拾取。用户主动导入的文本/图文材料已自带
 """
 from __future__ import annotations
 
+import json
 import re
 import sys
 from dataclasses import dataclass, field
@@ -58,6 +61,7 @@ PLATFORM_BY_KIND = {
     "wechat": "wechat",
     "xhs": "xiaohongshu",
     "wps": "wps",
+    "wechat_fav": "wechatfav",  # 微信收藏，与公众号 wechat 分开命名空间
     "web": "web",
     "note": "note",
     "image": "image",
@@ -377,6 +381,106 @@ def doc_from_bookmark(item: dict[str, str], *, fetch: Callable[[str], SourceDoc]
     return SourceDoc(text=text, title=title, url=url,
                      platform=PLATFORM_BY_KIND["bookmark"], seed=url,
                      extra={"folder": folder})
+
+
+# ---------------------------------------------------------------------------
+# 微信收藏（Moect 导出目录）：data.json + Markdown/*.md
+# ---------------------------------------------------------------------------
+# 事实依据（Moect v1.3.3 core/favorites.py，GPL-3.0）：
+#   export_favorites 写出 data.json = {"items":[ {...}, ... ]}，每条含
+#   id/title/type/type_name/source/link/text/blocks/markdown；markdown 值是
+#   "Markdown/{id}_{title}.md" 相对路径；逐条 md 形如：
+#     # 标题\n\n收藏类型：链接 / 文章\n来源：xxx\n\n原链接：<url>\n\n正文…
+#   公众号正文若导出时勾选，会作为额外 block 附在 item['blocks'];
+#   微信收藏 id（fav_db_item.local_id）在同一账号内稳定 → 天然幂等 seed。
+# 本适配器只读导出目录里的这两个文件，不解密、不联网、不碰微信库。
+WXFAV_MD_META_RE = re.compile(r"^(收藏类型|来源|原链接)[：:]")
+
+
+def wechat_fav_items(export_dir: Path) -> list[dict]:
+    """Moect 收藏导出目录 → item 列表（读 data.json 的结构化元数据）。
+
+    返回每条的原始 dict（含 id/title/source/link/markdown/text/type_name），
+    由 doc_from_wechat_favorite 转成 SourceDoc。找不到 data.json 会明确报错。
+    """
+    if not export_dir.is_dir():
+        raise ValueError(f"微信收藏导出目录不存在：{export_dir}")
+    data_path = export_dir / "data.json"
+    if not data_path.is_file():
+        raise ValueError(f"导出目录缺少 data.json：{export_dir}")
+    try:
+        data = json.loads(data_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"data.json 解析失败：{exc}") from exc
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise ValueError("data.json 没有 items 数组（可能不是 Moect 收藏导出）")
+    return [it for it in items if isinstance(it, dict)]
+
+
+def _wxfav_markdown_body(md_path: Path) -> tuple[str, str, str]:
+    """读 Moect 逐条 md，剥掉它自造的元数据行，返回 (正文, 标题, 来源)。
+
+    同时兼容 YAML frontmatter（部分二次导出工具会加），不改写正文内容。
+    """
+    raw = read_text_file(md_path)
+    # 先吃掉可能的 YAML frontmatter
+    body, fm_title, fm_author = _strip_frontmatter(raw)
+    title = fm_title
+    source = fm_author
+    kept: list[str] = []
+    for line in body.split("\n"):
+        s = line.strip()
+        if s.startswith("# ") and not title:
+            title = s[2:].strip()
+            continue
+        if s.startswith("原链接："):
+            continue  # URL 走 item['link']，避免正文被 <...> 包住
+        m = WXFAV_MD_META_RE.match(s)
+        if m:
+            key = m.group(1)
+            val = s.split("：", 1)[-1].split(":", 1)[-1].strip()
+            if key == "来源" and not source:
+                source = val
+            continue  # 收藏类型/来源行不是正文
+        kept.append(line)
+    return clean_body("\n".join(kept)), title, source
+
+
+def doc_from_wechat_favorite(item: dict, export_dir: Path) -> SourceDoc:
+    """Moect 收藏单条 → SourceDoc（正文优先取 md 文件，回退 item['text']）。
+
+    - 幂等 seed 用微信收藏 id（账号内稳定），同收藏重复导出仍是同一 uid；
+    - 原链接来自 item['link']；标题/来源优先 md，回退 item 字段；
+    - md 相对路径做了目录穿越校验，只读导出目录内的文件。
+    """
+    fid = str(item.get("id", "") or "").strip()
+    if not fid:
+        raise ValueError("收藏条目缺 id，无法生成稳定 uid")
+    rel = str(item.get("markdown", "") or "").strip()
+    text = ""
+    title = str(item.get("title", "") or "").strip()
+    source = str(item.get("source", "") or "").strip()
+    if rel:
+        md_path = (export_dir / rel).resolve()
+        if not md_path.is_relative_to(export_dir.resolve()):
+            raise ValueError(f"markdown 路径越出导出目录：{rel}")
+        if md_path.is_file():
+            text, md_title, md_source = _wxfav_markdown_body(md_path)
+            title = md_title or title
+            source = md_source or source
+    if not text:
+        # md 缺失/为空时回退结构化 text 字段
+        text = clean_body(str(item.get("text", "") or ""))
+    if not text:
+        raise ValueError(f"收藏 {fid} 无正文（导出时可勾选联网保存公众号正文）")
+    link = str(item.get("link", "") or "").strip()
+    return SourceDoc(
+        text=text, title=title or f"微信收藏 {fid}", author=source,
+        url=link, platform=PLATFORM_BY_KIND["wechat_fav"],
+        seed=f"wxfav:{fid}",  # 稳定幂等；与 web/wechat 命名空间分开
+        extra={"fav_id": fid, "type_name": str(item.get("type_name", "") or "")},
+    )
 
 
 # ---------------------------------------------------------------------------

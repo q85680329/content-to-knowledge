@@ -2,6 +2,7 @@
   {"kind": "bookmark", "target": "D:/导出/书签.html"},
   {"kind": "wechat",   "target": "D:/导出/公众号文章.html"},
   {"kind": "xhs",      "target": "D:/导出/小红书笔记.md"},
+  {"kind": "wechat_fav", "target": "D:/文档/Moect/exports/收藏导出"},
   {"kind": "wps",      "target": "D:/WPS云盘/资料"},
   {"kind": "web",      "target": "https://example.com/article"},
   {"kind": "note",     "text": "随手记的一个知识点，直接写在这里，不用单独建文件。"},

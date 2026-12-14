@@ -204,3 +204,101 @@ def test_ingest_sources_batch_writes_all_platforms(tmp_path: Path):
     platforms = {r[0] for r in conn.execute("select distinct platform from items")}
     conn.close()
     assert platforms == {"wechat", "xiaohongshu", "note"}
+
+
+# ---------------- 微信收藏（Moect 导出）----------------
+
+def _make_wxfav_export(tmp_path: Path) -> Path:
+    """造一个 Moect 收藏导出的最小目录（对齐真实 data.json / md 结构）。"""
+    ex = tmp_path / "收藏导出"
+    md_dir = ex / "Markdown"
+    md_dir.mkdir(parents=True)
+    # 逐条 md：Moect 自造的元数据行 + 正文
+    (md_dir / "100_如何本地提纯知识.md").write_text(
+        "# 如何本地提纯知识\n\n"
+        "收藏类型：链接 / 文章\n来源：科技号\n\n"
+        "原链接：<https://mp.weixin.qq.com/s/abc>\n\n"
+        + LONG + "\n",
+        encoding="utf-8",
+    )
+    (md_dir / "101_一段随手记.md").write_text(
+        "# 一段随手记\n\n收藏类型：文本\n来源：文件传输助手\n\n" + LONG + "补充内容\n",
+        encoding="utf-8",
+    )
+    data = {"name": "测试 · 收藏", "items": [
+        {"id": "100", "title": "如何本地提纯知识", "type": 5,
+         "type_name": "链接 / 文章", "source": "科技号",
+         "link": "https://mp.weixin.qq.com/s/abc",
+         "markdown": "Markdown/100_如何本地提纯知识.md", "text": LONG},
+        {"id": "101", "title": "一段随手记", "type": 1,
+         "type_name": "文本", "source": "文件传输助手",
+         "link": "", "markdown": "Markdown/101_一段随手记.md", "text": LONG},
+    ]}
+    (ex / "data.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return ex
+
+
+def test_wxfav_items_and_doc_strips_metadata(tmp_path: Path):
+    ex = _make_wxfav_export(tmp_path)
+    items = sa.wechat_fav_items(ex)
+    assert len(items) == 2
+    doc = sa.doc_from_wechat_favorite(items[0], ex)
+    assert doc.platform == "wechatfav"
+    assert doc.title == "如何本地提纯知识"
+    assert doc.author == "科技号"
+    assert doc.url == "https://mp.weixin.qq.com/s/abc"
+    assert doc.seed == "wxfav:100"  # 稳定幂等
+    assert "收藏类型" not in doc.text and "原链接" not in doc.text  # 元数据行被剥掉
+    assert LONG.strip() in doc.text
+    assert doc.media_kind == "article"
+
+
+def test_wxfav_stable_seed_across_reexport(tmp_path: Path):
+    ex = _make_wxfav_export(tmp_path)
+    a = sa.doc_from_wechat_favorite(sa.wechat_fav_items(ex)[0], ex)
+    b = sa.doc_from_wechat_favorite(sa.wechat_fav_items(ex)[0], ex)
+    assert a.seed == b.seed  # 同 id 重复导出 → 同一 uid → 幂等
+
+
+def test_wxfav_rejects_bad_export_and_path_traversal(tmp_path: Path):
+    bad = tmp_path / "空导出"
+    bad.mkdir()
+    with pytest.raises(ValueError, match="data.json"):
+        sa.wechat_fav_items(bad)
+    ex = _make_wxfav_export(tmp_path)
+    evil = {"id": "999", "title": "越界", "markdown": "../outside.md", "text": LONG}
+    with pytest.raises(ValueError, match="越出导出目录"):
+        sa.doc_from_wechat_favorite(evil, ex)
+
+
+def test_wxfav_falls_back_to_text_field(tmp_path: Path):
+    ex = _make_wxfav_export(tmp_path)
+    # markdown 指向不存在的文件 → 回退 item['text']
+    item = {"id": "200", "title": "无md", "text": LONG,
+            "markdown": "Markdown/不存在.md", "link": ""}
+    doc = sa.doc_from_wechat_favorite(item, ex)
+    assert LONG.strip() in doc.text and doc.title == "无md"
+
+
+def test_ingest_sources_wxfav_end_to_end(tmp_path: Path):
+    ex = _make_wxfav_export(tmp_path)
+    db = tmp_path / "catalog.sqlite3"
+    with db_connect(db):
+        pass
+    manifest = tmp_path / "m.json"
+    manifest.write_text(json.dumps([
+        {"kind": "wechat_fav", "target": str(ex)},
+    ], ensure_ascii=False), encoding="utf-8")
+    args = _args(tmp_path, db)
+    assert isrc.ingest_sources(manifest, args) == 0
+    conn = sqlite3.connect(db)
+    rows = conn.execute("select uid, platform, media_kind from items").fetchall()
+    assert len(rows) == 2
+    assert all(r[1] == "wechatfav" and r[2] == "article" for r in rows)
+    conn.close()
+    # 二次导入幂等：全部跳过
+    state_args = _args(tmp_path, db)
+    assert isrc.ingest_sources(manifest, state_args) == 0
+    conn = sqlite3.connect(db)
+    assert conn.execute("select count(*) from items").fetchone()[0] == 2  # 没新增
+    conn.close()

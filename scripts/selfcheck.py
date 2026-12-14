@@ -3628,6 +3628,28 @@ def check_r35_render(conn) -> None:
         "image/video 会触发 OCR/关键帧队列重复拾取。所有来源必须归一后走 "
         "ingest_generic 的单一落库链，media_kind 锁定 article。",
     )
+    # Q189（2026-12-14）：微信收藏（Moect 导出）适配器只读本地导出、不碰微信库。
+    # 背景：微信收藏库 favorite.db 是 SQLCipher 加密的个人隐私数据，若适配器
+    # 直接读库/模拟登录会引入不可逆风险。守卫钉住：①只读 data.json + md；
+    # ②幂等 seed 用微信收藏 id（wxfav:）；③markdown 路径做越界校验；
+    # ④走同一 ingest_doc 落库链，不自开 INSERT。
+    _sa189 = (ROOT / "scripts" / "source_adapters.py").read_text(encoding="utf-8")
+    _isrc189 = (ROOT / "scripts" / "ingest_sources.py").read_text(encoding="utf-8")
+    check(
+        "Q189 微信收藏只读 Moect 导出 + id 幂等 + 走单一落库链",
+        "def wechat_fav_items" in _sa189
+        and "def doc_from_wechat_favorite" in _sa189
+        and '"wechat_fav": "wechatfav"' in _sa189
+        and 'seed=f"wxfav:{fid}"' in _sa189
+        and "is_relative_to(export_dir.resolve())" in _sa189  # 路径越界校验
+        and "def _wxfav_markdown_body" in _sa189
+        and "wechat_fav" in _isrc189
+        and "sa.wechat_fav_items(path)" in _isrc189
+        and "favorite.db" not in _sa189  # 不碰微信加密库
+        and "insert into" not in _sa189.lower(),
+        "微信收藏必须只读 Moect 导出的 data.json + Markdown/*.md，不能去读/解密 "
+        "favorite.db（隐私+不可逆），也不能自开 INSERT；幂等 seed 用微信收藏 id。",
+    )
     # Q177（R111）：两处「静默错误」——告警页把自检通过行误判成 fail、
     # 任务缓存多线程竞态写回旧数据。两者都不报 ERROR，只能靠静态断言守。
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")

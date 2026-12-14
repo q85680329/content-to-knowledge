@@ -11,6 +11,7 @@
     {"kind":"wechat",   "target":"导出/文章.html"},          # 公众号「另存为」HTML
     {"kind":"xhs",      "target":"导出/笔记.md"},            # 小红书导出 md
     {"kind":"wps",      "target":"D:/WPS云盘/资料/手册.pdf"},# 单个办公文件
+    {"kind":"wechat_fav","target":"文档/Moect/exports/收藏导出"},  # Moect 收藏导出目录
     {"kind":"web",      "target":"https://example.com/a"},
     {"kind":"note",     "text":"随手记的一小段知识"},        # 直接给文字
     {"kind":"image",    "target":"截图/图1.png"}             # OCR 提字
@@ -49,7 +50,7 @@ import source_adapters as sa  # noqa: E402
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 NOTE_DIR = ROOT / "generic-kb"
 
-KINDS = ("bookmark", "wechat", "xhs", "wps", "web", "note", "image")
+KINDS = ("bookmark", "wechat", "wechat_fav", "xhs", "wps", "web", "note", "image")
 # wps 目录展开时复用 ingest_wps 解析器，按扩展名白名单过滤。
 WPS_DIR_EXTS = {".docx", ".xlsx", ".xls", ".pptx", ".pdf", ".html", ".htm",
                 ".ofd", ".doc", ".png", ".jpg", ".jpeg", ".zip", ".csv", ".rtf"}
@@ -104,6 +105,22 @@ def _docs_for_row(row: dict, parsers: dict | None) -> list[sa.SourceDoc]:
         if path.suffix.lower() in {".html", ".htm"}:
             return [sa.wechat_from_html_file(path)]
         return [sa.doc_from_text_file(path, "wechat", url=url_override)]
+
+    if kind == "wechat_fav":
+        # Moect 收藏导出目录：data.json + Markdown/*.md，整目录拆成多条。
+        # 只读导出文件，不碰微信数据库/登录态；逐条 id 稳定 → 幂等。
+        items = sa.wechat_fav_items(path)
+        if not items:
+            raise ValueError(f"收藏导出里没有条目：{path}")
+        docs = []
+        for it in items:
+            try:
+                docs.append(sa.doc_from_wechat_favorite(it, path))
+            except ValueError as exc:
+                print(f"  [跳过收藏条目] {it.get('title','?')}：{exc}")
+        if not docs:
+            raise ValueError(f"收藏导出里没有可入库正文的条目：{path}")
+        return docs
 
     if kind == "xhs":
         return [sa.doc_from_text_file(path, "xhs", url=url_override)]

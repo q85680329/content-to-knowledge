@@ -240,7 +240,7 @@ python scripts\build_kb.py
 
 ---
 
-## 七、导入其他平台的知识（书签 / 公众号 / 小红书 / WPS / 网页 / 文字 / 图片）
+## 七、导入其他平台的知识（书签 / 公众号 / 小红书 / WPS / 微信收藏 / 网页 / 文字 / 图片）
 
 抖音/B 站之外的零碎知识也能进同一个本地库。**三步**：取素材 → 写清单 → 先预览再导入。
 
@@ -252,11 +252,13 @@ python scripts\build_kb.py
 | 公众号 | 文章在浏览器打开 → 另存为「网页，仅 HTML」；或用导出工具得 `.md` |
 | 小红书 | 用开源导出工具（RedLink / xhs-extractor）导出成 `.md` |
 | WPS | 云盘本地同步目录，或任意本地办公文件夹（docx/xlsx/pdf/pptx 等 14 种格式） |
+| 微信收藏 | 用 **Moect**（开源，GPL-3.0）连接电脑微信 →「收藏」页刷新 → 勾选需要的条目 → 导出，得到一个文件夹（含 `data.json` 和 `Markdown/`）；清单里 target 填这个**文件夹** |
 | 网页 | 直接给链接 |
 | 文字 | 直接写进清单 |
 | 图片 | 截图 `.png/.jpg`，自动 OCR 提字 |
 
 公众号/小红书**只接本地导出文件**，不做在线抓取（避免反爬与登录 Cookie 风险）。
+微信收藏也**只读 Moect 导出的文件夹**，不读加密的微信数据库、不扫码、不碰登录态；公众号类型的收藏若想连正文一起存，导出时勾选「联网保存正文」。
 
 **2. 写清单**：复制 `config/manifest.example.json`，改成你的文件或链接（UTF-8 JSON 数组）。例：
 
@@ -265,6 +267,7 @@ python scripts\build_kb.py
   {"kind": "bookmark", "target": "D:/导出/书签.html"},
   {"kind": "wechat",   "target": "D:/导出/文章.html"},
   {"kind": "wps",      "target": "D:/WPS云盘/资料"},
+  {"kind": "wechat_fav", "target": "D:/文档/Moect/exports/收藏导出"},
   {"kind": "note",     "text": "随手记的一个知识点"},
   {"kind": "image",    "target": "D:/截图/图1.png"}
 ]
