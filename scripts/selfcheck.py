@@ -3706,6 +3706,26 @@ def check_r35_render(conn) -> None:
         "只补微信收藏里 Moect 未抓到或过短的正文；失败必须降级保留原文，"
         "dry-run 不得联网，且必须能用 --no-enrich 关闭。",
     )
+    # Q192（2026-12-14）：存量低正文定向刷新。已入库条目重复导入会被跳过，
+    # 故单独脚本补正文；守卫钉住：默认 dry-run、写前备份、只走 save_transcript、
+    # 显著提升才覆盖、摘要标 needs_rewrite、不碰四态/ima。
+    _rf192 = (ROOT / "scripts" / "refresh_wxfav_bodies.py").read_text(encoding="utf-8")
+    check(
+        "Q192 存量正文刷新：默认 dry-run + 备份 + 显著提升才覆盖 + 不碰四态/ima",
+        "def is_improvement" in _rf192
+        and "MIN_OLD_CHARS = 300" in _rf192
+        and "MIN_GAIN = 100" in _rf192
+        and "MIN_RATIO = 1.5" in _rf192
+        and 'ap.add_argument("--apply"' in _rf192
+        and "shutil.copy2" in _rf192
+        and "store.save_transcript" in _rf192
+        and "needs_rewrite=1" in _rf192
+        and "i.platform = 'wechatfav'" in _rf192
+        and "keep_status" not in _rf192
+        and "ima_items" not in _rf192,
+        "存量刷新必须默认 dry-run、写前备份、只补显著更好的正文、"
+        "只写 transcripts 与摘要待重写标记，不碰四态/ima。",
+    )
     # Q177（R111）：两处「静默错误」——告警页把自检通过行误判成 fail、
     # 任务缓存多线程竞态写回旧数据。两者都不报 ERROR，只能靠静态断言守。
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
