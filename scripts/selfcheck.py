@@ -3813,8 +3813,28 @@ def check_r35_render(conn) -> None:
         "列口径不同且受 G40 僵尸守卫约束）；jina 兜底只允许 mp 白名单；"
         "只在新正文显著更好时覆盖；连败降级 dead；绝不碰四态/ima。",
     )
-    # Q177（R111）：两处「静默错误」——告警页把自检通过行误判成 fail、
-    # 任务缓存多线程竞态写回旧数据。两者都不报 ERROR，只能靠静态断言守。
+    # R198：夜间维护编排 —— 编排层自身零删除原语 + rotate 默认 dry-run。
+    _nm198 = (ROOT / "scripts" / "nightly_maintenance.py").read_text(encoding="utf-8")
+    check(
+        "Q198 夜间编排：单入口四步 + 轮转默认 dry-run + 编排层自身不删文件 + 报告落盘",
+        # 四步固定顺序
+        '"collect"' in _nm198 and '"enrich_retry"' in _nm198
+        and '"backup"' in _nm198 and '"rotate"' in _nm198
+        # 编排层自身绝不删除/移动文件（删除只允许在 backup_guard 内部，其有保留规则兜底）
+        and "unlink" not in _nm198 and "rmtree" not in _nm198
+        and "shutil" not in _nm198 and "os.remove" not in _nm198
+        # 轮转真删必须显式 --rotate-apply 放行
+        and "--rotate-apply" in _nm198 and "rotate_apply" in _nm198
+        and 'if rotate_apply:' in _nm198 and 'cmd.append("--apply")' in _nm198
+        # 每步有超时，防止夜间任务挂死
+        and "STEP_TIMEOUTS" in _nm198 and "TimeoutExpired" in _nm198
+        # 结果必须写报告（md + json）
+        and "nightly-report-" in _nm198 and "nightly-latest.json" in _nm198
+        # --dry-run 不执行任何步骤
+        and "--dry-run" in _nm198 and "dry_run=True" in _nm198,
+        "夜间编排是无人值守入口：步骤失败不得中断整条链；"
+        "不可逆的轮转删除必须显式 --rotate-apply；报告落 output/ 供查阅。",
+    )
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",
