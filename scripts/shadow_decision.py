@@ -325,9 +325,11 @@ def main() -> int:
     ap.add_argument("--only-unmarked", action="store_true",
                     help="增量模式：只处理 policy_version 为空的新条目，"
                          "不覆盖存量判定（守护链接入用）")
+    ap.add_argument("--db", default=str(DB),
+                    help="数据库路径（默认生产库；导入链带副本库调用时显式传入避免串库）")
     args = ap.parse_args()
 
-    conn = sqlite3.connect(DB, timeout=30)
+    conn = sqlite3.connect(args.db, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("pragma busy_timeout=30000")
     try:

@@ -3674,9 +3674,12 @@ def check_r35_render(conn) -> None:
         and "update items set intent_source=?" in _tt190  # 只写 intent_source 单列
         and "keep_status" not in _tt190               # 不碰四态
         and "tag_topics.tag_one" in _isrc190          # 导入链接线
-        and "dry_run=bool(args.dry_run)" in _isrc190,
+        and "dry_run=bool(args.dry_run)" in _isrc190
+        and "shadow_decision.py" in _isrc190          # 导入后自动打 A17 标
+        and '"--only-unmarked", "--db", args.db' in _isrc190,  # 同 db 防串库
         "导入链必须给每条新收藏按规则打可见分类（办公/商业），只写 intent_source "
-        "与 topic_entries、幂等覆盖；不得碰四态/ima，dry_run 全程只读。",
+        "与 topic_entries、幂等覆盖；导入后自动打 A17 标（用同一个 --db 防串库），"
+        "不得碰四态/ima，dry_run 全程只读。",
     )
     # Q177（R111）：两处「静默错误」——告警页把自检通过行误判成 fail、
     # 任务缓存多线程竞态写回旧数据。两者都不报 ERROR，只能靠静态断言守。

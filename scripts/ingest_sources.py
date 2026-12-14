@@ -221,6 +221,25 @@ def ingest_sources(manifest_path: Path, args: argparse.Namespace) -> int:
                 failures.append(f"[{idx}.{j+1}] {doc.title}：{type(exc).__name__}: {exc}")
 
     tag_conn.close()
+
+    # A17 增量打标：新入库条目默认 decision_status 为空，会落进 Q19「未分流」黑洞。
+    # 守护本会自动跑这一步，但手动/脚本导入不该依赖守护——导入成功后立即补打，
+    # 用同一个 --db 避免串库；只处理未打标条目，不覆盖存量判定。
+    if ok > 0 and not args.dry_run:
+        try:
+            import subprocess
+            rc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "shadow_decision.py"),
+                 "--apply", "--only-unmarked", "--db", args.db],
+                capture_output=True, text=True, timeout=180,
+            )
+            tail = (rc.stdout or "").strip().split("\n")[-1] if rc.stdout else ""
+            print(f"\nA17 增量打标：{'OK' if rc.returncode == 0 else '失败'} {tail}")
+            if rc.returncode != 0:
+                print(f"  （打标失败不影响导入；守护会补跑。stderr: {(rc.stderr or '')[:120]}）")
+        except Exception as exc:  # noqa: BLE001 打标是附加步骤
+            print(f"\nA17 增量打标跳过（守护会补跑）：{type(exc).__name__}: {exc}")
+
     print("\n=== 多平台导入汇总 ===")
     print(f"总计 {len(rows)} 条记录｜成功 {ok}｜跳过 {skipped}｜失败 {failed}")
     if failures:
