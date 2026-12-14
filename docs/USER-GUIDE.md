@@ -200,7 +200,16 @@ douyin.cmd login --source like
 ```
 
 **Q：换电脑了怎么办？**
-三样东西必须带走：`config/state/catalog.sqlite3`、`config/config.json`、`douyin-kb/` 目录。`media/`、`models/`、`profile/`、`.venv/` 全部不用带（可重建）。新机器上重新 `setup.cmd` + `douyin.cmd login` 扫码即可。
+**两样东西必须带走**：`config/state/catalog.sqlite3`（编目库）、`douyin-kb/` 目录（笔记原文）。
+**不要带走 `config/config.json`**——它里面的 `knowledge_dir`、`ledger_path` 是旧机器的绝对路径
+（如 `D:\douyin-knowledge\...`），照搬过去会让新机器把笔记写回旧路径，且旧路径不存在时脚本会失败。
+新机器重新跑 `setup.cmd`（检测到没有 config.json 会自动生成指向新机器路径的配置），
+再跑 `douyin.cmd login` 扫码即可。`media/`、`models/`、`profile/`、`.venv/` 不用带（可重建）。
+
+如果已经把 config.json 带过去了：先把文件删掉再跑 `setup.cmd`，或手工把里面
+`knowledge_dir`、`ledger_path` 两个值改成新机器上的实际路径（格式见
+`config/settings.py`）。改完可用 `setup.cmd --check` 核对。
+若用 B站导入，`bilibili-kb/` 目录也一并带走。
 
 **Q：为什么桌面上看不到任何窗口，是没在跑吗？**
 在跑。看护、守护、看门狗都按「无可见窗口」方式启动（`scripts/proc_flags.py`），不会在桌面或任务栏留黑窗口。判断有没有在跑，用 `knowledge.cmd status`、控制台页面，或看 `logs/` 里最新的日志。**不要**去任务管理器里随手结束 python 进程——要停就在控制台点「停止」。反过来，如果桌面上突然冒出一个标题是 `...\.venv\Scripts\python.exe` 的黑色窗口，那说明有脚本绕过了统一启动方式，属于 bug，应该报出来。

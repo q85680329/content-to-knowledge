@@ -183,12 +183,24 @@ def check_invariants(conn: sqlite3.Connection) -> list[str]:
     if bad:
         problems.append(f"{bad} 条 items 判无语音、transcripts 却标 ok（两份状态打架）")
 
-    bad = one(
-        "select count(*) from summaries s join items i on i.uid=s.uid "
-        "where s.status='ok' and i.transcript_status='empty'"
-    )
-    if bad:
-        problems.append(f"{bad} 条无语音条目仍生成了摘要（只能靠标题猜）")
+    # 2026-12-14 口径修正：摘要生成允许「无口播、但有画面文字」（图文条目的
+    # ocr_only 分支，summarize_batch.pick_rows 的既定设计）。旧断言只认
+    # transcript_status='empty' 就把这类合法摘要全打成「靠标题猜」——实测
+    # 590 条全部有 ≥20 字画面材料、evidence 写「画面文字 OCR（图文）」，
+    # 每轮巡检误报并推微信，把真告警淹掉。改用生成端同源判据：既无口播、
+    # 又无可用画面文字（clean_ocr_input < MIN_OCR_INPUT）才算真异常。
+    sys.path.insert(0, str(ROOT))
+    from core.evidence import MIN_OCR_INPUT, clean_ocr_input  # noqa: PLC0415
+
+    blind = [
+        uid for uid, ocr in conn.execute(
+            "select s.uid, i.ocr_text from summaries s join items i on i.uid=s.uid "
+            "where s.status='ok' and i.transcript_status='empty'"
+        ).fetchall()
+        if len(clean_ocr_input(ocr or "")) < MIN_OCR_INPUT
+    ]
+    if blind:
+        problems.append(f"{len(blind)} 条无语音且无画面文字仍生成摘要（只能靠标题猜）")
 
     bad = one(
         "select count(*) from transcripts where polish_status='ok' "
@@ -204,9 +216,16 @@ def check_invariants(conn: sqlite3.Connection) -> list[str]:
     if bad:
         problems.append(f"{bad} 条摘要标 ok 但内容为空")
 
+    # 2026-12-14 口径修正：bilibili_transcribe.py 对「无口播(empty)、超长、
+    # 无视频」三种终态**故意只记 transcripts、不落 items**（无正文不进知识库），
+    # 重跑时靠 transcripts 终态去重，不是漏数据。实测 51 条全是这三类、
+    # 集中在 12-13，且 items/mb 里都查无对应条目——属设计产物。旧断言把它们
+    # 一律当孤儿，每轮误报。排除这三种设计性终态后，真孤儿仍照报。
     bad = one(
         "select count(*) from transcripts t where not exists "
-        "(select 1 from items i where i.uid=t.uid)"
+        "(select 1 from items i where i.uid=t.uid) "
+        "and not (t.platform='bilibili' and t.status in "
+        "('empty','skipped_too_long','skipped_no_video','skipped_stuck'))"
     )
     if bad:
         problems.append(f"{bad} 条转录找不到对应条目（孤儿）")

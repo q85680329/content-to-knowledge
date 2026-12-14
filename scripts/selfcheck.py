@@ -17,6 +17,9 @@ A. 口径一致性：守护的 count_pending* 与各脚本的 pick() 选中的�
 B. 状态机不变量：终态不可回退、计数不变量成立
 C. 数值边界：数字归一化的已知用例全部通过
 D. 静默失败：被脚本「跳过但没落终态」的条目会卡住守护
+W. 嵌套仓库测试套件：douyin-favorites-to-knowledge 自己的 pytest 全量跑
+   （R105，2026-12-12 加）。1 小时缓存频控——守护每 5 分钟一轮，
+   不加频控每天要多 ~80 分钟纯测试开销；缓存命中时直接复用上次结论。
 
 只读：不改任何数据状态。可以随时跑。
 用法：python scripts/selfcheck.py [--verbose]
@@ -24,6 +27,7 @@ D. 静默失败：被脚本「跳过但没落终态」的条目会卡住守护
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import sqlite3
 import sys
@@ -31,9 +35,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
 sys.stdout.reconfigure(encoding="utf-8")
 
+import proc_flags  # noqa: E402  子进程隐藏标志（selfcheck 自身可能被 pythonw 守护链路调用）
+
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
+
+# 人工终审标记的判定与运行时同一来源（core.store），守卫里不许再写一遍字符串。
+from core.store import is_human_approved  # noqa: E402
 
 PASS, FAIL, WARN = "PASS", "FAIL", "WARN"
 results: list[tuple[str, str, str]] = []
@@ -43,6 +53,24 @@ def check(name: str, ok: bool, detail: str = "", warn: bool = False) -> None:
     results.append((PASS if ok else (WARN if warn else FAIL), name, detail))
     mark = {"PASS": "✓", "FAIL": "✗", "WARN": "!"}[PASS if ok else (WARN if warn else FAIL)]
     print(f"  {mark} {name}" + (f" — {detail}" if detail else ""))
+
+
+def unflagged_spawns(src: str) -> list[int]:
+    """返回源码里「裸起子进程」的行号（subprocess.* 未带 creationflags）。
+
+    为什么用 AST 而不是数 `creationflags=` 出现次数：次数相等不代表每一处都配上，
+    而漏一处的后果是后台服务里凭空多一个可见控制台窗口（2026-12-12 弹窗排查）。
+    """
+    bad: list[int] = []
+    for node in ast.walk(ast.parse(src)):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if (getattr(fn, "attr", "") in ("run", "Popen", "call", "check_output")
+                and getattr(getattr(fn, "value", None), "id", None) == "subprocess"
+                and "creationflags" not in {k.arg for k in node.keywords}):
+            bad.append(node.lineno)
+    return bad
 
 
 def import_mod(name: str):
@@ -2238,7 +2266,10 @@ def check_faith_evidence(conn: sqlite3.Connection) -> None:
         "scripts/publish_progress.py": 3,          # 与守护同步的三项待办
         "scripts/rebuild_when_idle.py": 1,
         "scripts/transcribe_batch.py": 1,
-        "scripts/upload_review_queue.py": 1,
+        # upload_review_queue.py 已移出登记表（2026-12-12）：复核队列原来按
+        # `keep_status != 'drop'` 取数，与首页快照的进卷口径差 24 vs 13，
+        # 用户点完队列页签仍显示旧数。现改用 store.REVIEW_PENDING_JOINED_WHERE，
+        # 本文件不再出现旧口径。
     }
     _legacy_pat = re.compile(r"keep_status.{0,30}?!=\s*'drop'")
     found: dict[str, int] = {}
@@ -2293,17 +2324,27 @@ def check_boilerplate(conn) -> None:
         )
 
     rows = conn.execute(
-        "select uid, text, halluc_status from transcripts"
+        "select uid, text, halluc_status, halluc_note, native_id from transcripts"
         " where status='ok' and text != ''"
     ).fetchall()
+    # 人工终审优先于机器规则：用户点过「通过」的条目，规则再判回 suspect
+    # 就是冲销人工结论（rescan_hallucination 已按同一标记跳过）。
+    # 实测 2026-12-12：这里挂着的 9 条全部已人工通过，属守卫本身过期。
     bad = [
         r["uid"] for r in rows
         if (r["halluc_status"] or "") == "clean" and is_boilerplate_only(r["text"])
+        and not is_human_approved(r["halluc_note"])
     ]
+    approved_left = sum(
+        1 for r in rows
+        if (r["halluc_status"] or "") == "clean" and is_boilerplate_only(r["text"])
+        and is_human_approved(r["halluc_note"])
+    )
     check(
-        "Q116 整条只有 ASR 幻觉句的条目不得停在 clean",
+        "Q116 整条只有 ASR 幻觉句的条目不得停在 clean（人工通过除外）",
         not bad,
-        f"{len(bad)} 条仍是 clean：{bad[:5]}（跑 scripts/rescan_hallucination.py）",
+        f"{len(bad)} 条仍是 clean：{bad[:5]}（跑 scripts/rescan_hallucination.py）；"
+        f"另有 {approved_left} 条已人工通过，按终审结论保留 clean。",
     )
 
     fc = (ROOT / "scripts" / "faithfulness_check.py").read_text(encoding="utf-8")
@@ -2573,6 +2614,511 @@ def check_r35_render(conn) -> None:
         "no_body 前提（无证据）在转录/OCR 后到时必须失效，否则可恢复的"
         "内容损失（实测 28 条）。终态失败永不重捡，ok/failed/gave_up 摘要不动",
     )
+    # Q146（2026-12-11）：金标准评测器取数口径必须与生产一致。
+    # bug 史：eval_gold.recompute_machine_volumes 给 model_tags 传空串，
+    # 生产 build_kb.load_content 传 summaries.tags——靠摘要标签兜底归卷的
+    # 条目（纸雕动画Skill / 第57次取消发送）被评测器假报「未判出」，错怪
+    # 分类器。行为断言在 tests/test_gold_eval.py；这里钉住源码取数口径，
+    # 防止以后有人图省事又改回空串。
+    eg_src = (ROOT / "scripts" / "eval_gold.py").read_text(encoding="utf-8")
+    check(
+        "Q146 金标准评测重算取数口径与生产一致（model_tags 传摘要标签）",
+        "from summaries s join transcripts t on t.uid = s.uid" in eg_src
+        and 'model_tags(tag_src, r.get("media_kind") or "")' in eg_src
+        and 'model_tags("",' not in eg_src
+        and (ROOT / "tests" / "test_gold_eval.py").exists(),
+        "评测器传空串会让靠摘要标签兜底的条目假判未判出——错怪分类器；"
+        "必须 join summaries+transcripts 取生产同款 tags，行为断言见 test_gold_eval.py",
+    )
+    # Q147/Q148/Q149（2026-12-11）：本机控制台三项修复的行为守卫。
+    # bug 史：① 6 个写接口里 deadletter/resolve 漏了 token 校验；
+    # ② 服务由计划任务直接跑 scripts/console_server.py 时 cwd 不在 sys.path，
+    #    from core import store 报 No module named 'core'，带对 token 也 500；
+    # ③ 原自检查的是 docs/kb-preview/console.html，根本没覆盖实际运行的
+    #    admin-panel/console.html，改造再坏也全绿。
+    cs_src = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
+    guarded_routes = [
+        'if path == "/api/action":\n                if not _token_ok(self):',
+        'if path == "/api/review/decide":\n                if not _token_ok(self):',
+        'if path == "/api/deadletter/resolve":\n                if not _token_ok(self):',
+        'if path == "/api/quality/action":\n                if not _token_ok(self):',
+        'if path in ("/api/judge/decision", "/api/judge/undo"):\n                if not _token_ok(self):',
+    ]
+    check(
+        "Q147 控制台全部写接口都有 token 鉴权（含 deadletter/resolve）",
+        all(g in cs_src for g in guarded_routes),
+        "任一写接口漏 _token_ok 都会让无 token 请求直接落库；"
+        "deadletter/resolve 曾漏，曾与 import bug 叠加掩盖",
+    )
+    check(
+        "Q148 控制台服务显式把项目根加入 sys.path",
+        "sys.path.insert(0, str(ROOT))" in cs_src
+        and "sys.path.insert(0, str(SCRIPTS))" in cs_src,
+        "计划任务直接跑 scripts/console_server.py 时 cwd 不在 sys.path，"
+        "缺这行会让 from core import store 在带 token 的真实请求里 500",
+    )
+    panel = (ROOT / "admin-panel" / "console.html").read_text(encoding="utf-8")
+    check(
+        "Q149 实际运行的控制台页面含协议守卫与无障碍降级",
+        "location.protocol === 'file:'" in panel
+        and 'id="view-today"' in panel
+        and "@media (prefers-reduced-motion: reduce)" in panel
+        # 2026-12-12 v3：材质层从 Liquid Glass 换成中性实色，--lg-glint 与
+        # prefers-reduced-transparency 这两个断言指向的是已删除的实现，不再成立。
+        # 本条要守的意图没变——「页面上有动效，就必须有 reduced-motion 降级」。
+        # 换成校验新实现里的降级语句，检查强度不变（仍是逐字命中）。
+        and ".card { animation: none !important; }" in panel,
+        "原自检只查 docs/kb-preview/console.html，未覆盖真正在跑的 "
+        "admin-panel/console.html；file:// 打开会 Failed to fetch，"
+        "动效在 reduced-motion 下必须关闭",
+    )
+    check(
+        "Q150 控制台源守卫/失败四分/暂停刷新三项修复都在（2026-12-12）",
+        "const BAD_ORIGIN = location.protocol === 'file:'" in panel
+        and "location.hostname !== '127.0.0.1'" in panel
+        and "function describeFetchError(e, path)" in panel
+        and "kind: 'timeout'" in panel
+        and "kind: 'http'" in panel
+        and "kind: 'parse'" in panel
+        and "kind: 'network'" in panel
+        and "paused: false" in panel
+        and 'id="btnPause"' in panel
+        and "function renderPause()" in panel
+        # 四处自动轮询门禁（2 条 hidden||paused + 2 条 !hidden&&!paused）
+        # + 可见性触发，缺一处暂停就漏一条数据流
+        and panel.count("document.hidden || S.paused") >= 2
+        and "!document.hidden && !S.paused" in panel
+        and "if (!document.hidden && !S.paused) {" in panel,
+        "服务活着但入口错（预览代理端口）/某接口 500/超时/JSON 异常时，"
+        "旧版统一报「无法连接」误导人重启服务；暂停生效必须覆盖全部"
+        "自动轮询与可见性触发，否则暂停后仍有数据静默刷新",
+    )
+    import re as _re_q151
+    tab_buttons = set(_re_q151.findall(r'data-tab="([^"]+)"', panel))
+    tab_sections = set(_re_q151.findall(r'id="view-([^"]+)"', panel))
+    m_all = _re_q151.search(r"const ALL_TABS = \[(.*?)\];", panel, _re_q151.S)
+    all_tabs = set(_re_q151.findall(r"'([^']+)'", m_all.group(1))) if m_all else set()
+    check(
+        "Q151 控制台页签分组不破坏遍历：按钮/清单/section 三者集合一致（2026-12-12）",
+        tab_buttons == all_tabs == tab_sections
+        and len(tab_buttons) == 14
+        and panel.count('class="tab-group"') == 3
+        and '<a class="skip-link" href="#tabNav"' in panel
+        and 'id="tabNav"' in panel
+        and "$$('.tab')" in panel,  # 遍历仍只选 button，分组 span 不混入
+        "分组标签是 span（不进 $$('.tab')），但若重排时漏改 data-tab / ALL_TABS / "
+        "section，点页签会像 12-12 的 search 一样空白；集合一致是唯一可靠守卫",
+    )
+    check(
+        "Q152 告警页白话化：服务端翻译映射 + 时间戳不再冒充（2026-12-12）",
+        "def alert_plain(message: str, tech: str, context: str = \"\") -> str:" in cs_src
+        and "_ALERT_PLAIN = (" in cs_src
+        and "database is locked" in cs_src
+        and "browser collection failed" in cs_src
+        and '"time_unknown": time_unknown' in cs_src
+        and '"plain": alert_plain(msg, name, context)' in cs_src
+        and "datetime.fromtimestamp(path.stat().st_mtime)" not in cs_src
+        and "a.plain ||" in panel
+        and "a.time_unknown ? '历史记录'" in panel
+        and 'class="raw"' in panel
+        and "if (S.tab === 'alert') loadAlerts();" in panel,
+        "旧版告警直接显示 Traceback/ERROR 代码，且无时间戳的行拿文件 mtime "
+        "冒充发生时间——每次跑自检刷新 mtime，12-07 的旧错被标成 12-12「刚刚」；"
+        "白话映射 + time_unknown 标记从根上避免误导",
+    )
+    check(
+        "Q153 告警展开态保留 + 覆盖率进度条（借开源，2026-12-12）",
+        "alertOpen: new Set()" in panel
+        and "function alertKey(a)" in panel
+        and "S.alertOpen.has(key) ? ' open' : ''" in panel
+        and "d.addEventListener('toggle'" in panel
+        and 'data-alert-key="${esc(key)}"' in panel
+        and "const liveKeys = new Set(S.alerts.map(alertKey))" in panel
+        and "coverageTotal: 0" in panel
+        and "safeGet('/api/judge/stats', 12000)" in panel
+        and "renderCoverage();" in panel
+        and 'id="tdCoverage"' in panel
+        and 'class="cov-meter"' in panel
+        and "row('转录', c['已转录'], 'info')" in panel
+        and "row('摘要', c['已摘要'], 'ok')" in panel,
+        "告警 30 秒轮询整块重画会把用户展开的『查看原始日志』收起；"
+        "覆盖率原先只有裸数字，看不出完成比例。两者都只借思路、零新增接口",
+    )
+    daemon_src = (ROOT / "scripts" / "pipeline_daemon.py").read_text(encoding="utf-8")
+    refresh_src = (ROOT / "scripts" / "refresh_new_favorites.py").read_text(encoding="utf-8")
+    watchdog_src = (ROOT / "scripts" / "pipeline_watchdog.cmd").read_text(
+        encoding="utf-8", errors="ignore")
+    stdout_guard = 'sys.stdout is not None and hasattr(sys.stdout, "reconfigure")'
+    check(
+        "Q154 计划任务无窗口化：pythonw 兼容 + 子进程隐藏标志（2026-12-12）",
+        stdout_guard in daemon_src
+        and stdout_guard in refresh_src
+        and "import proc_flags" in daemon_src
+        and "import proc_flags" in refresh_src
+        and daemon_src.count("subprocess.run(") == daemon_src.count("creationflags=proc_flags.HIDDEN")
+        and refresh_src.count("subprocess.run(") == refresh_src.count("creationflags=proc_flags.HIDDEN")
+        and "pythonw.exe" in watchdog_src
+        and r'start "" /b "%PYW%" "%ROOT%\scripts\pipeline_daemon.py"' in watchdog_src,
+        "此前 PipelineDaemon 走 .cmd + console 版 python.exe、RefreshNewFavorites 也用 "
+        "python.exe，计划任务每轮都会弹 cmd 窗；换 pythonw 后 sys.stdout 为 None，"
+        "必须守卫；子进程不挂 CREATE_NO_WINDOW 会把窗口从父进程转移到子进程",
+    )
+    check(
+        "Q155 控制台服务里不存在裸起的子进程（无窗口标志必须逐处配齐）",
+        not unflagged_spawns(cs_src) and "import proc_flags" in cs_src,
+        "pythonw 没有控制台，裸起 schtasks / powershell / python.exe 会让系统新建"
+        "**可见**窗口；/api/tasks 每 2 分钟被运维页拉一次，就是桌面反复闪黑框的来源"
+        "（2026-12-12 实测进程树定位）",
+    )
+    _bad_pos = cs_src.find("except BadRequest as exc:")
+    _exc_pos = cs_src.find('except Exception as exc:      # noqa: BLE001\n            log("POST')
+    _legacy = [s for s in ('raise ValueError("decision', 'raise ValueError("resolution',
+                           'raise ValueError("uids', 'raise ValueError(f"action',
+                           'raise ValueError(f"一次最多') if s in cs_src]
+    check(
+        "Q156 写接口参数非法回 400（不与服务端故障 500 混为一谈）",
+        "class BadRequest(ValueError)" in cs_src
+        and '"error": "bad_request"' in cs_src
+        and '"error": "server_error"' in cs_src
+        and _bad_pos > 0 and _exc_pos > _bad_pos      # 必须先捕参数错误再捕兜底
+        and not _legacy,
+        "400 = 你发的东西不对（改请求即可），500 = 服务端自己崩了（要查 console.log）；"
+        "两者混用时前端只能显示一句『失败』，人得猜是谁的问题。"
+        + (f" 残留旧写法：{_legacy}" if _legacy else ""),
+    )
+    # Q157：R73 借 Obsidian 的三件（卡片网格 / 悬停预览 / 命令面板 / 状态栏）。
+    # 守的不是"好看"，是"好用且不会悄悄失效"：
+    #   ①命令面板的页签来源必须是 DOM 里的 $$('.tab')，硬编码列表会漏页签
+    #     （2026-12-12 已发生一次：search 漏进 ALL_TABS 导致点搜索页空白）；
+    #   ②悬停预览必须有关闭路径（滚走/移出），否则浮层会停在旧坐标指向错内容；
+    #   ③状态栏的待办合计必须与今日关注共用 snapPending()，两处各算一次就会漂移。
+    check(
+        "Q157 控制台命令面板/悬停预览/状态栏三者接在既有数据上且各有失效保护",
+        "function cmdkBuild()" in panel
+        and "$$('.tab').map" in panel
+        and "cmdkEl.hidden ? cmdkOpen() : cmdkClose()" in panel
+        and "document.addEventListener('mouseover'" in panel
+        and "window.addEventListener('scroll', hidePreview" in panel
+        and '@media (hover: none) { .pvcard { display: none; } }' in panel
+        and 'class="statusbar"' in panel
+        and "function snapPending()" in panel
+        and panel.count("snapPending()") >= 3          # 定义 + 状态栏 + 今日关注各一处
+        and "renderStatusbar();" in panel
+        and ".td-grid {" in panel,
+        "命令面板若手写页签清单，与 ALL_TABS 必然两套口径，加页签时必漏；"
+        "悬停浮层没有关闭路径会停在旧位置指向错误条目；"
+        "待办合计两处各算一次，改一处就出现两个数字对不上。",
+    )
+    # Q158：启动项检测必须认 .vbs。
+    # 2026-12-12 为不弹黑框把看门狗启动项从 .cmd 换成 .vbs，但运维页的检测
+    # 只找 .cmd/.bat，于是一直显示「未找到 DouyinWatchdog.cmd」——
+    # 把「已经装好了」误报成「没装」。误报比不检查更坏：人会去重复装一遍。
+    _vbs = cs_src.find('"DouyinWatchdog.vbs"')
+    _cmd = cs_src.find('"DouyinWatchdog.cmd"')
+    check(
+        "Q158 启动项看门狗检测认 .vbs（改启动方式后检测不能失准）",
+        _vbs > 0 and _cmd > _vbs,
+        ".vbs 必须排在候选首位：它才是当前实际使用的无窗口启动方式。",
+    )
+    # Q159：Q155 只扫了 console_server.py 一个文件，于是 pipeline_watchdog /
+    # pipeline_supervisor 里的裸 subprocess.run 一直无人管。2026-12-12 实测：
+    # 看门狗每 5 分钟巡检一次，每轮都裸起 netstat / taskkill / python.exe，
+    # venv 的 python.exe 是转发器会丢掉 CreateProcess 标志（见 proc_flags.py
+    # 顶部注释），于是系统给基础解释器新建一个可见控制台 —— 桌面就闪一次。
+    # 守的是「无人值守链路上的每一个子进程」，不是某一个文件。
+    _auto_chain = ["pipeline_daemon.py", "pipeline_watchdog.py", "pipeline_supervisor.py",
+                   "refresh_new_favorites.py", "console_server.py",
+                   # 2026-12-12 补：publish_progress 被 console_server 的快照路径调用，
+                   # 它的 powershell 进程探测原来裸起，每 5 秒在桌面闪一个 Windows Terminal
+                   # ——这才是用户看到的「cmd 老是弹窗」的真凶。它不在原来这五个文件里，
+                   # 所以 Q159 从上线起就没管到它。
+                   "publish_progress.py"]
+    _leaks = {}
+    for _name in _auto_chain:
+        _p = ROOT / "scripts" / _name
+        if not _p.exists():
+            _leaks[_name] = "文件不存在"
+            continue
+        _bad = unflagged_spawns(_p.read_text(encoding="utf-8"))
+        if _bad:
+            _leaks[_name] = _bad
+    check(
+        "Q159 无人值守链路上每个子进程都带无窗口标志",
+        not _leaks,
+        "这六个脚本是计划任务/开机启动/控制台轮询直接拉起的，全程没人看窗口；"
+        "任何一处裸起子进程都会在桌面闪一个控制台（2026-12-12 定位到看门狗"
+        "每 5 分钟闪一次、快照探测每 5 秒闪一次）。漏点：" + (str(_leaks) if _leaks else "无"),
+    )
+
+    # Q160：快照里的进程探测必须走 proc_flags.run。
+    # 2026-12-12 实测链条：页面每 6 秒拉 /api/progress → progress_snapshot →
+    # publish_progress.python_cmdlines() → 裸 subprocess.run("powershell.exe")。
+    # 父进程是 pythonw（无控制台），系统就把 Windows Terminal 打开给这个
+    # powershell 用，桌面上每 5 秒闪一次黑框。A/B 实测：同一个 pythonw 父进程，
+    # 裸调用 16:51:51 抓到 WindowsTerminal+powershell 两条窗口事件，
+    # 改走 proc_flags.run 后 16:51:56 零事件。
+    _pp = (ROOT / "scripts" / "publish_progress.py").read_text(encoding="utf-8")
+    check(
+        "Q160 快照的进程探测走 proc_flags.run（不再裸起 powershell）",
+        "out = proc_flags.run(" in _pp and "out = subprocess.run(" not in _pp,
+        "控制台每 6 秒拉一次快照，裸起的 powershell 会每次都弹一个窗口；"
+        "proc_flags.run 同时给 CREATE_NO_WINDOW 和 STARTF_USESHOWWINDOW(SW_HIDE)，"
+        "因为 Windows Terminal 当默认终端时只给前者挡不住。",
+    )
+
+    # Q161：页签导航形态守卫。历史：R36 顶部横滚 → R75 左侧竖栏（当时
+    # .shell 1180px 封顶，14 页签溢出 127px）→ **R99 顶部导航**（2026-12-12
+    # 用户拍板 Notion/Linear 风）。R99 把容器放开到 1680px 全宽后，R75 的
+    # 溢出前提消失；防溢出的不变量从「竖栏容纳」改成「页签允许换行、
+    # 永不横向裁切」（桌面 .tabs flex-wrap: wrap，561~1040 档同样换行）。
+    # DOM 语义不变：页签 <button data-tab> 仍必须在 <aside class="side"> 里，
+    # $$('.tab') 遍历 / ALL_TABS / #tab 深链全靠它。
+    _side_ok = False
+    try:
+        _a = panel.index('<aside class="side"')
+        _b = panel.index('</aside>', _a)
+        _n = panel.index('id="tabNav"')
+        _side_ok = _a < _n < _b
+    except ValueError:
+        _side_ok = False
+    check(
+        "Q161 页签导航为 R99 顶部导航：aside 容器 + 全宽 1680 + 页签可换行",
+        _side_ok
+        and "顶部导航（R99" in panel
+        and "max-width: 1680px" in panel
+        and "flex-wrap: wrap" in panel
+        and "id=\"crumb\"" in panel,
+        "页签 DOM 必须留在 <aside class=\"side\"> 里（遍历/深链语义依赖）；"
+        "桌面 ≥1041px 用顶部吸顶导航（R99），.tabs 必须 flex-wrap:wrap "
+        "——历史教训：页签被横向裁掉且滚动条隐藏，用户永远找不到后半页签。",
+    )
+
+    # Q162/Q163：复核队列口径与档位计数（2026-12-12）。
+    # 用户实测症状：复核队列点完后页签仍显示 24 条；三个档位按钮全是 0。
+    # 两个独立缺陷叠加：
+    #   ① 队列按 keep_status!='drop' 取数、首页快照按 in_volume 取数（24 vs 13）；
+    #   ② 档位 SQL 的 OR 链含 left join 列，NULL 让 `not NULL` 仍为 NULL，
+    #      A/B/C 三个计数全部归零，用户看不到还有多少条在别的档。
+    _urq = (ROOT / "scripts" / "upload_review_queue.py").read_text(encoding="utf-8")
+    check(
+        "Q162 复核队列与首页快照共用 store.REVIEW_PENDING_JOINED_WHERE",
+        "store.REVIEW_PENDING_JOINED_WHERE" in _urq
+        and "store.REVIEW_PENDING_JOINED_WHERE" in _pp
+        and "coalesce(i.keep_status, '') != 'drop'" not in _urq,
+        "两处各写一套口径时实测 24 vs 13：用户把队列点空，首页仍显示旧数；"
+        "A17 后 keep_status 是采集期残留，不能当进卷闸门。",
+    )
+    _tier_ok = False
+    try:
+        _sp = str(ROOT / "scripts")
+        if _sp not in sys.path:
+            sys.path.insert(0, _sp)
+        import upload_review_queue as _urq_mod
+        _page = _urq_mod.suspect_page(limit=1, source="all", tier="")
+        _tier_ok = sum(_page["tier_counts"].values()) == _page["total"]
+    except Exception:      # noqa: BLE001  自检不该因导入失败整体报错
+        _tier_ok = False
+    check(
+        "Q163 复核档位计数之和等于队列总数（NULL 分支已压成 0）",
+        _tier_ok
+        and '"coalesce(("' in _urq
+        and "coalesce((s.faith_status = 'suspect'" in _urq,
+        "left join 未命中时列是 NULL，`not NULL` 还是 NULL → A/B/C 计数全 0；"
+        "外层必须 coalesce 成 0/1，与 core.review_tiers 的布尔语义对齐。",
+    )
+
+    # Q164：质量页的勾选与单条动作。
+    # 2026-12-12 实测：状态里是 selected，qUpdateBulk 却写 S.quality.sel.size，
+    # 勾选任何条目都抛 TypeError → 三个批量按钮永远 disabled，用户原话
+    # 「质量那里选择了没有重写按键」。单条动作按钮与「重写」入口一并守住。
+    check(
+        "Q164 质量页勾选字段一致，且有单条动作与「重写」入口",
+        "S.quality.selected.size" in panel
+        and "S.quality.sel.size" not in panel
+        and 'id="qRewrite"' in panel
+        and "qualityAction('rewrite')" in panel
+        and 'data-qact="rewrite"' in panel,
+        "集合字段写成 sel 会抛 TypeError，按钮永不启用；"
+        "只留顶部批量按钮时，用户不知道该先勾选，也找不到「重写」。",
+    )
+
+    # Q165：复核页「丢弃」必须同步四态。
+    # 只改 keep_status 时 build_kb 仍按 decision_layer 进卷：用户点了丢弃，
+    # 内容还在主卷、待复核数也不降（2026-12-12 实测 24 点不动）。
+    _ard = (ROOT / "scripts" / "apply_review_decisions.py").read_text(encoding="utf-8")
+    check(
+        "Q165 复核丢弃同步写四态并登记人工裁定（redecide 不会翻回）",
+        'hd.register(conn, uid, "excluded"' in _ard
+        and "decision_layer='excluded'" in _ard,
+        "只改 keep_status 不会让条目离开卷：四态层仍是 core/keep，"
+        "build_kb 照样渲染、复核队列照样列出来。",
+    )
+
+    # Q166/Q167：用户原话「点通过清疑点它真的入库，完成一条后续不会再提醒，
+    # 各个环节内容都是同步互通的」——三条链路各断一处，逐条守住。
+    # ① 复扫冲销人工终审：写入方写「复核通过」，旧复扫只认长写法
+    #    「用户复核通过」→ 232 条人工通过里 28 条露在保护外，下次复扫判回
+    #    suspect，条目重新进队列。口径必须只有一个来源。
+    _rescan = (ROOT / "scripts" / "rescan_hallucination.py").read_text(encoding="utf-8")
+    _store_src = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+    check(
+        "Q166 机器复扫认人工通过标记，且标记只有一处定义",
+        "is_human_approved" in _store_src
+        and "HUMAN_APPROVE_MARK" in _store_src
+        and "is_human_approved(r[\"halluc_note\"])" in _rescan
+        and '"用户复核通过" in' not in _rescan,
+        "复扫只认「用户复核通过」时，控制台写的「复核通过」不在保护范围："
+        "实测 28 条人工通过会被现码规则判回 suspect，用户点完又收到同一条。",
+    )
+    # ② 写库后缓存不作废：快照 8 秒、任务列表 120 秒都只按时间过期。
+    _cs = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
+    check(
+        "Q167 写库端点成功后立即作废快照/任务缓存",
+        "def invalidate_caches" in _cs
+        and _cs.count("invalidate_caches()") >= 4
+        and "if ok:\n                        invalidate_caches()" in _cs,
+        "点完「通过」立刻刷新仍拿到旧快照：角标不降、各页数字不同步，"
+        "要等前端 30 秒轮询才对齐，表现为「点了没反应」。",
+    )
+    # ③ 前端裁定后只刷复核页：角标与今日关注来自 loadToday，最长 30 秒才更新。
+    check(
+        "Q168 裁定后同时刷新复核、快照与今日关注",
+        "  loadToday();\n  if (S.tab === 'quality') loadQuality(false);" in panel,
+        "只刷复核页时，角标和今日关注仍挂旧数，用户会以为没写进库。",
+    )
+
+    # ④ R83（2026-12-12 用户拍板 1B）：弃权卷条目「通过」必须挪回主卷，
+    #    且登记人工裁定（redecide 不得翻回）——旧实现只清疑点，用户预期落空。
+    #    同时裁定必须留痕（events kind=review）：decide 端点不记请求体，
+    #    「我刚才点的是哪条」此前无法回查。
+    _ard = (ROOT / "scripts" / "apply_review_decisions.py").read_text(encoding="utf-8")
+    check(
+        "Q169 keep=通过挪弃权回主卷 + 登记 human_decisions + events 留痕",
+        "decision_layer='core', decision_status='keep'" in _ard
+        and "decision_status='hold'" in _ard
+        # 【2026-12-14 改】原断言钉的字面量 "manual_review_keep" 本身就是野码
+        # （不在 dp.REASON_CODES 里，Q6 会红；drop 侧的 manual_review_drop
+        # 已实测污染 2 条）。改为钉登记表常量，并反向禁止字面量复活。
+        and "(dp.R_HUMAN_DECIDED,)" in _ard
+        and '("manual_review_keep",)' not in _ard
+        and '("manual_review_drop",)' not in _ard
+        and 'log_event(conn, "review"' in _ard,
+        "keep 分支缺层挪移/登记/留痕任一项：用户点了通过弃权条目仍不回主卷，"
+        "或再出「刚才点的是哪条」查不到的局面。",
+    )
+
+    # ⑤ R84→R88（2026-12-12 用户拍板「删除密码」）：LAN 模式不再有 PIN 闸门，
+    #    但必须保留 Origin 与 Host 同主机校验（拦跨站 POST）+ 默认回环绑定。
+    #    这两项少一项就是连跨站防护都没有的裸奔。
+    check(
+        "Q176 LAN 模式保留 Origin-Host 校验且默认回环（PIN 已按拍板移除）",
+        'LAN_MODE = HOST not in ("127.0.0.1", "localhost")' in _cs
+        and "oh != host" in _cs
+        and "_session_ok" not in _cs
+        and "_console_pin" not in _cs,
+        "LAN 跨站校验被拆掉，或 PIN 残骸未清干净：前者放开跨站 POST，"
+        "后者调用不存在的函数直接 500。",
+    )
+    # ④ 「真的入库」要可验证：回读库内状态再回前端，而不是只报「已保存」。
+    check(
+        "Q169 裁定接口回读库内真实状态并回报给用户",
+        "def review_state" in _cs
+        and "_decision_message(decision, review_state(uid))" in _cs
+        and "def _decision_message" in _cs,
+        "只返回 bool 时，用户看到的「已保存」无法证明写进哪张表哪一列；"
+        "回读一次 items/summaries/transcripts 才能当场对账。",
+    )
+    # ⑤ 确认框必须限高可滚（2026-12-12 用户报「点一下整屏黑掉，什么都看不到」）。
+    # 原因：.dialog 无 max-height、.modal 垂直居中且 overflow:visible。
+    # dry-run 20 条预览实测 1527px 高，720 高窗口下 top=-404、按钮 footTop=1059，
+    # 标题与按钮全在视口外，且遮罩不可滚 → 只能强制刷新。
+    check(
+        "Q170 确认框限高可滚，标题与按钮恒定在视口内",
+        "max-height: 88vh" in panel
+        and "align-items: flex-start" in panel
+        and ".dialog p" in panel
+        and "flex: 1 1 auto; min-height: 0; overflow: auto" in panel,
+        "对话框不限高时，长预览会把它撑到 1500px 以上，遮罩盖满全屏却看不到任何"
+        "按钮，用户以为页面卡死。",
+    )
+    # ⑥ 人工裁定内嵌页的 URL 归一（2026-12-12 实测整页只剩一行 not found）。
+    # 内嵌页请求 /api/judgedomains、/api/judgestats（基址与名字之间缺斜杠），
+    # 另有旧前缀 /api/items；只白名单归一裁定六件套，别的路径必须原样。
+    check(
+        "Q171 裁定接口三种写法归一到 /api/judge/<name>",
+        "def judge_path" in _cs
+        and "judge_path(path)" in _cs
+        and '"stats", "items", "actions", "domains", "decision", "undo"' in _cs,
+        "不归一就全部落 404，人工裁定页只显示 not found；"
+        "归一必须按名字白名单，否则会把 /api/logs 之类吃掉。",
+    )
+
+    # Q172（2026-12-12，R74）：失效条目的重写标记必须有自动收尾。
+    # bug 史：needs_rewrite 打标不看归卷，条目 gone/excluded 后标记残留，
+    # claim_rewrites 按进卷口径永不认领、质量页全库口径永远挂着——2 条已
+    # 取消收藏的条目永远显示「待重写」。清偿逻辑必须单源在
+    # store.prune_stale_needs_rewrite，daemon 每轮调用（防复发），
+    # 存量清偿脚本 backfill_stale_needs_rewrite.py 与它同源。
+    _st_src = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+    _da_src = (ROOT / "scripts" / "pipeline_daemon.py").read_text(encoding="utf-8")
+    check(
+        "Q172 失效条目的重写标记由 store 单源清理且守护每轮调用",
+        "def prune_stale_needs_rewrite" in _st_src
+        and "uid not in" in _st_src
+        and "prune_stale_needs_rewrite(_conn)" in _da_src
+        and (ROOT / "scripts" / "backfill_stale_needs_rewrite.py").exists(),
+        "标记残留 = 假待办：claim 永不认领、质量页永远挂着，点重写白做。"
+        "清理必须走 store 单源（daemon 与回填脚本共用），另写 SQL 必然漂移。",
+    )
+
+    # Q173（2026-12-12，R75→R82）：预览主题单源已从服务端注入改为生成器。
+    # bug 史：kb-preview 是 build_preview 产物，R75 曾在响应层注入 :root
+    # 兜底；R82 起 token/材质直接进 build_preview.py 模板（重建不丢、
+    # file:// 直开一致），注入退役。守卫改为钉死两侧**色值**（与书写格式
+    # 无关：两文件空格/前导零风格不同，不能拿字面串互查）——改主控制台
+    # token 不同步 build_preview（或反向）都会在这里挂掉，肉眼分叉前先报警。
+    _bp_src = (ROOT / "scripts" / "build_preview.py").read_text(encoding="utf-8")
+    _html = (ROOT / "admin-panel" / "console.html").read_text(encoding="utf-8")
+    _cs_flat = _cs.replace(" ", "")
+    _html_flat = _html.replace(" ", "")
+    _bp_flat = _bp_src.replace(" ", "")
+    _PIN_BOTH = ("#F5F7FA", "#FFFFFF", "#1D4ED8", "#B45309", "1B2434",
+                 "255,255,255")  # 最后一项 = 玻璃面 rgb 三元组（透明度格式两边不同）
+    for pin in _PIN_BOTH:
+        check(
+            f"Q173 预览生成器与主控制台色值对齐（{pin}）",
+            pin in _bp_flat and pin in _html_flat,
+            f"build_preview.py 与 admin-panel/console.html 色值漂移：{pin} "
+            "两边必须同值（主控制台是唯一事实源）。",
+        )
+    check(
+        "Q173 预览生成器定义玻璃 token 且响应层不再注入（防双源漂移）",
+        "--glass" in _bp_src and "preview_theme" not in _cs,
+        "build_preview.py 缺 --glass 定义，或 console_server.py 残留 "
+        "preview_theme：R82 后主题单源在生成器，服务端注入会盖掉它的值。",
+    )
+
+    # Q174（2026-12-12，R80）：D 方案玻璃层两条硬约束。
+    # ① sticky 面（.top/.statusbar）会被滚动内容穿过，半透明背景必须配
+    #    backdrop-filter，且 @supports/@media 兜底改回不透明——手机实测
+    #    翻过车：状态栏半透明无 blur，滚动内容直接透出来。
+    # ② PAGE_HEAD 必须覆盖 ALL_TABS：新增页签忘补页头文案，页头会显示
+    #    上一页的标题（switchTab 只查表渲染）。
+    _panel_src = (ROOT / "admin-panel" / "console.html").read_text(encoding="utf-8")
+    _m = re.search(r"const ALL_TABS = \[(.*?)\];", _panel_src, re.S)
+    _tabs = re.findall(r"'(\w+)'", _m.group(1)) if _m else []
+    _ph = re.search(r"const PAGE_HEAD = \{(.*?)\};", _panel_src, re.S)
+    _ph_keys = re.findall(r"(\w+):\s*\[", _ph.group(1)) if _ph else []
+    check(
+        "Q174 sticky 面必须配 blur 兜底；页头文案覆盖全部页签",
+        "backdrop-filter: blur(14px)" in _panel_src
+        and "@supports not (backdrop-filter: blur(1px))" in _panel_src
+        and _panel_src.count("backdrop-filter: blur(14px)") >= 2
+        and bool(_tabs) and set(_tabs) <= set(_ph_keys),
+        "半透明 sticky 面没有 blur，滚动内容直接穿透（手机实测翻车）；"
+        "PAGE_HEAD 缺页签键，切到那页时页头显示上一个页签的标题。",
+    )
+
     check(
         "Q124 无可核验正文时摘要派生字段一律不渲染",
         "show_derived = not extra.get(\"no_verifiable_body\")" in kb
@@ -2653,9 +3199,18 @@ def check_r35_render(conn) -> None:
     import json as _json_hd
     _tbls = {r[0] for r in conn.execute(
         "select name from sqlite_master where type='table'")}
+    # 【2026-12-14 修误报】同一 uid 可以有多次人工裁定（先 core 后 excluded）。
+    # 原先逐行比对，同一 uid 的旧裁定必然与 items 的现值不一致 → 假红。
+    # 实测 douyin:7459270138341215545：12-08 判 core、12-13 控制台丢弃判
+    # excluded，items 是 excluded（最新一次生效，load_overrides 也按 id 取最后），
+    # 检查却拿 12-08 那条 core 去比，报「excluded≠core」。
+    # 语义对齐 load_overrides：每条 uid 只认最后一次裁定（max id）。
     hd_rows = conn.execute(
-        "select uid, new_value from human_decisions"
+        "select uid, new_value from human_decisions h"
         " where action='set_layer' and applied=1 and undone=0"
+        "   and id = (select max(id) from human_decisions h2"
+        "             where h2.uid = h.uid and h2.action='set_layer'"
+        "               and h2.applied=1 and h2.undone=0)"
     ).fetchall() if "human_decisions" in _tbls else []
     for row in hd_rows:
         try:
@@ -2842,6 +3397,298 @@ def check_r35_render(conn) -> None:
     except Exception as exc:  # noqa: BLE001
         check("Q74 版本号/产品名机械回溯规则存在且接入判定链",
               False, f"{type(exc).__name__}: {exc}")
+    # Q178（B站字幕接入）：门禁必须遵守三条铁律——凭证明文不落盘（DPAPI 密文可存）、
+    # 字幕不写 md、不复用 halluc_status/faith_status。静态断言守，避免后续改动悄悄破坏。
+    _bili = (ROOT / "scripts" / "bilibili_import.py").read_text(encoding="utf-8")
+    check(
+        "Q178 B站字幕导入：凭证 DPAPI 加密 + 字幕不写 md + 相关性门禁不落点",
+        'class BiliSession' in _bili
+        and 'def _sign_wbi' in _bili                       # wbi 签名，不用已关停的 SDK
+        and 'def check_relevance' in _bili                 # 两道闸存在
+        and 'def _llm_excerpt' in _bili                    # 首尾截取：防长字幕只送前段误判
+        and '_llm_excerpt(text, LLM_MAX_CHARS)' in _bili   # LLM 输入确实用首尾截取
+        and 'def fetch_favorites' in _bili                 # 批量入口：扫一次码拉收藏夹
+        and '--favorites' in _bili
+        and 'prechecked=verdict' in _bili                  # 批量复用判定，不重复调 LLM
+        and 'FAV_GAP_SEC' in _bili                         # 控频率，防 412/429
+        and 'm.get("attr") == 1' in _bili                  # 跳过失效视频
+        and 'MAX_SUB_SEGMENTS' not in _bili                # 段数硬上限已删（误伤长教程）
+        and '强制送 LLM' in _bili                          # 词面 0 命中不直拒，交 LLM
+        and 'MIN_TITLE_HITS' in _bili and 'MAX_TITLE_RATIO' in _bili
+        and 'schema_llm.chat_json' in _bili                # LLM 兜底复用现成封装
+        and 'def record_no_subtitle' in _bili              # 无字幕条目不静默丢弃
+        and 'NO_SUB_LIST' in _bili
+        and 'if bvid in seen:' in _bili                     # Q179：同 bvid 不重复写清单
+        and 'def _dpapi_protect' in _bili and 'def _dpapi_unprotect' in _bili
+        and 'CryptProtectData' in _bili and 'CryptUnprotectData' in _bili
+        and '--relogin' in _bili and '--logout' in _bili
+        and 'halluc_status="clean"' in _bili               # 不把串台塞进 suspect
+        and 'halluc_note="字幕文本，非 ASR 文本' in _bili
+        and 'transcript_source: "bilibili_subtitle"' in _bili
+        and 'NOTE_DIR = ROOT / "bilibili-kb"' in _bili     # 独立目录，不被抖音 catalog 扫
+        and 'make_note(uid, bvid, row["title"], row["author"], source_url, row["desc"])' in _bili
+        and 'save_transcript(\n            conn, uid=uid, native_id=native_id, text=row["subtitle"]' in _bili,
+        "B站字幕是外部注入文本，串台风险需门禁拦截；凭证只能 DPAPI 密文落盘、"
+        "字幕必须只进 transcripts 表、判定结果不落点，否则污染抖音已调好的口径。",
+    )
+    # Q180（2026-12-13）：bucket 回填自动化。新平台采集器落库时拿不到 model_tags，
+    # bucket 只能是「未归类」快照；守护必须在摘要后自动回填，否则每批都触发 G38
+    # 假失败、要人肉补跑。守卫钉住：回填脚本有静默 --auto、守护两处建卷前都挂了它、
+    # 且调用在签名门禁之前（回填改 bucket 要能被签名捕获触发重建）。
+    _bf180 = (ROOT / "scripts" / "backfill_bucket.py").read_text(encoding="utf-8")
+    _pd180 = (ROOT / "scripts" / "pipeline_daemon.py").read_text(encoding="utf-8")
+    check(
+        "Q180 bucket 回填自动化：守护两处建卷前自动回填，空转零副作用",
+        '"--auto", action="store_true"' in _bf180
+        and 'if args.auto and not pending:' in _bf180   # 无可回填必须静默返回
+        and 'args.apply or args.auto' in _bf180          # --auto 复用写库分支
+        and _pd180.count('call("backfill_bucket.py", "--auto")') == 2  # 收工+裁决两处
+        and _pd180.index('call("backfill_bucket.py", "--auto")')
+        < _pd180.index('if volume_signature_unchanged():'),  # 收工分支那次必须在签名门禁调用前
+        "摘要后必须自动回填 bucket；--auto 无回填零写库零输出，否则每轮误触发全量重建。",
+    )
+    # Q181（2026-12-13）：B站平台一等公民化。控制台有 B站 导入 action + 前端按钮，
+    # 快照按平台分组，守护每日一次 B站 采集（带标记文件门禁，不能每轮都跑）。
+    _cs181 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
+    _html181 = (ROOT / "admin-panel" / "console.html").read_text(encoding="utf-8")
+    _pp181 = (ROOT / "scripts" / "publish_progress.py").read_text(encoding="utf-8")
+    _pd181 = (ROOT / "scripts" / "pipeline_daemon.py").read_text(encoding="utf-8")
+    check(
+        "Q181 B站一等公民：控制台导入入口 + 快照平台分组 + 守护每日采集门禁",
+        'if action == "bili":' in _cs181
+        and '"bili": 600' in _cs181                       # 后端频控
+        and 'data-act="bili"' in _html181                 # 前端按钮
+        and 'id="platbar"' in _html181                    # 平台统计条
+        and 'def collect_by_platform' in _pp181
+        and '"by_platform": collect_by_platform(conn)' in _pp181
+        and 'def maybe_bili_refresh' in _pd181
+        and 'BILI_REFRESH_MARKER' in _pd181
+        and _pd181.count('\n        maybe_bili_refresh()') == 1   # 循环外一次
+        and _pd181.count('\n            maybe_bili_refresh()') == 1,  # 每轮一次（定义行不算）
+        "B站 采集必须每日一次（标记文件去重），控制台/快照/前端三端都要有平台入口。",
+    )
+    # Q182（2026-12-14）：编目重建的失效判定必须按平台隔离。
+    # 事故：rebuild 只扫 douyin-kb，seen 里没有 B站 uid → 12-13 15:01:10
+    # 一次性给 349 条 B站 打 gone_at（347 core/keep），卷内 B站内容全部消失。
+    # 两条断言：① 静态——平台白名单 + 其它笔记根已接线；② 动态——不存在
+    # 「B站条目已失效、但它的 md 还在磁盘上」这种自相矛盾的状态。
+    _cat182 = (ROOT / "core" / "catalog.py").read_text(encoding="utf-8")
+    _cli182 = (ROOT / "core" / "cli.py").read_text(encoding="utf-8")
+    _contradiction = 0
+    from config.settings import load_settings as _ls182  # noqa: E402
+    _bili_dir = Path(_ls182().knowledge_dir).parent / "bilibili-kb"
+    if _bili_dir.is_dir():
+        _gone_bili = {r[0] for r in conn.execute(
+            "select uid from items where platform='bilibili' and gone_at!=''")}
+        for _uid in _gone_bili:
+            _bvid = _uid.split(":", 1)[1]
+            if (_bili_dir / f"{_bvid}.md").exists():
+                _contradiction += 1
+    check(
+        "Q182 编目失效判定按平台隔离（B站不被抖音侧重建误杀）",
+        "scanned_platforms" in _cat182
+        and "extra_note_roots" in _cat182
+        and "def iter_note_uids" in _cat182
+        and 'bvid' in _cat182
+        and "extra_note_roots=extra_note_roots()" in _cli182
+        and _contradiction == 0,
+        f"{_contradiction} 条 B站条目「已判失效但 md 还在」——"
+        "这是 12-13 误杀的形态，检查 rebuild 的 scanned_platforms 是否又被绕开",
+    )
+    # Q183（2026-12-14）：12:30/21:30 刷新必须补齐编目。
+    # 事故：refresh_new_favorites.py 为避开转录抢 profile 锁，直接调底层 exe
+    # 的 sync，绕过 cmd_sync 末尾的 catalog.rebuild → 12-14 三条新收藏的 md
+    # 当天写盘却当天不进 catalog，下游转录/摘要/建卷全读 catalog，条目卡到
+    # 23:00 才补。静态守：① 有新条目时调用 rebuild_catalog；② 该函数复用
+    # core.cli 的平台参数（不能自己重写一份清单，否则和 cmd_sync 分叉）。
+    _rf183 = (ROOT / "scripts" / "refresh_new_favorites.py").read_text(encoding="utf-8")
+    check(
+        "Q183 增量刷新写出的新 md 必须当轮进编目",
+        "def rebuild_catalog()" in _rf183
+        and "catalog.rebuild(" in _rf183
+        and "scanned_platforms=cli_mod.scanned_platforms()" in _rf183
+        and "extra_note_roots=cli_mod.extra_note_roots()" in _rf183
+        and "if promoted > 0:" in _rf183
+        and "\n                rebuild_catalog()" in _rf183,
+        "刷新脚本绕过 knowledge.cmd 直调底层 exe 时，必须自行补一次 catalog.rebuild，"
+        "且平台参数复用 core.cli 单一来源；否则新收藏当天不进编目、不可检索。",
+    )
+    # Q184（2026-12-14）：P2 多平台归拢的批量入口 + 写库单源。
+    # 事故背景：原 ingest_generic 手写 25 列 INSERT，列清单与 store.SCHEMA
+    # 分叉（play_urls/keep_status 等生产库有、新库没有），全新库导入直接失败。
+    # 静态守：① batch 子命令存在且逐条复用 ingest；② 写 items 只走
+    # store.upsert_item，不再手写 INSERT；③ keep_* 条件写入兼容新旧库。
+    _ig184 = (ROOT / "scripts" / "ingest_generic.py").read_text(encoding="utf-8")
+    check(
+        "Q184 多平台批量入口 + items 写库单源（不手写列清单）",
+        'sub.add_parser("batch"' in _ig184
+        and "def ingest_batch" in _ig184
+        and "platform_override" in _ig184
+        and "store.upsert_item(conn, {" in _ig184
+        and 'pragma table_info(items)' in _ig184
+        and 'if "keep_status" in _item_cols' in _ig184
+        and 'insert into items' not in _ig184,  # 禁止再出现手写 INSERT
+        "批量导入必须逐条复用单条 ingest、写 items 只走 store.upsert_item；"
+        "手写 INSERT 的列清单会与 SCHEMA 分叉，导致新库部署导入失败。",
+    )
+    # Q185（2026-12-14）：items 六列必须在 SCHEMA 与 MIGRATIONS 双登记。
+    # 事故：这 6 列历史上由临时脚本直接 ALTER 进生产库，图纸和迁移队列都没
+    # 登记。生产库 34 列、按图纸建的新库 28 列，但两边 user_version 都是 16
+    # —— 版本号说"一致"，结构其实分叉，全新部署跑关键帧/复核就报缺列。
+    import re as _re185
+    _st185 = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+    _schema185, _, _rest185 = _st185.partition("MIGRATIONS: tuple")
+    # 终点锚点用常量赋值行，不用 "VERSIONED_MIGRATIONS"：MIGRATIONS 段的注释
+    # 本身会提到那个词，用它截断会把段内的 6 条 alter 一起切掉（实测踩中）。
+    _mig185 = _rest185.partition("SCHEMA_VERSION = ")[0]
+    # 2026-12-14 演练又暴露 summaries 三列（faith_status 等）同样分叉，
+    # 建卷直接报 no such column。守卫按「表 → 列」分组，防止再漏第二张表。
+    _needed185 = {
+        "items": ("play_urls", "play_urls_at", "keyframe_status",
+                  "keep_status", "keep_score", "keep_reason"),
+        "summaries": ("faith_status", "faith_note", "faith_note_history"),
+    }
+    _schema_ok185 = True
+    _mig_ok185 = True
+    _live_ok185 = True
+    for _table185, _cols185 in _needed185.items():
+        _block185 = _re185.search(
+            r"create table if not exists " + _table185 + r" \(.*?\n\);",
+            _schema185, _re185.S)
+        _block185 = _block185.group(0) if _block185 else ""
+        for _c185 in _cols185:
+            if not _re185.search(r"^\s+" + _c185 + r"\s+", _block185, _re185.M):
+                _schema_ok185 = False
+            if f'"{_table185}", "{_c185}"' not in _mig185:
+                _mig_ok185 = False
+        _live185 = {r[1] for r in conn.execute(f"pragma table_info({_table185})")}
+        if not set(_cols185) <= _live185:
+            _live_ok185 = False
+    check(
+        "Q185 items/summaries 共 9 列在 SCHEMA + MIGRATIONS 双登记（新库=生产库结构）",
+        _schema_ok185 and _mig_ok185 and _live_ok185,
+        "play_urls/keep_status/faith_status 等 9 列历史由脚本直接 ALTER 进生产库，"
+        "未登记图纸与迁移队列：全新部署缺列、关键帧/复核/建卷全报 no such column，"
+        "而两边 user_version 同为 16 看不出差异。",
+    )
+    # Q186（2026-12-14）：空库建卷不除零。全新部署演练时报告函数用
+    # `planned / total`，空库 total=0 直接 ZeroDivisionError 中断建卷。
+    _bk186 = (ROOT / "scripts" / "build_kb.py").read_text(encoding="utf-8")
+    check(
+        "Q186 空库建卷不除零（print_report 占比统一走 pct）",
+        "def pct(n: int) -> float:" in _bk186
+        and "return n / total * 100 if total else 0.0" in _bk186
+        and "pct(planned)" in _bk186
+        and "pct(len(inbox))" in _bk186
+        and "planned / total" not in _bk186,
+        "全新机器建空库、还没有条目时，报告占比的裸除法会把 build_kb 直接打断；"
+        "生产库条数永远非零，这个边界只有独立部署才会踩到。",
+    )
+    # Q187（2026-12-14）：巡检不变量口径与生成/采集设计对齐。
+    # patrol 的两条断言 12-05 写下，此后生成端支持图文 OCR 摘要、采集端
+    # 对 B站 empty/skipped 终态只记 transcript 不落 items，断言没跟上，
+    # 每 30 分钟推一次微信假告警（590 条「无语音仍摘要」+ 51 条「孤儿」），
+    # 把 12-14 那轮真 selfcheck 失败都淹掉。守卫钉住新口径防回退。
+    _patrol187 = (ROOT / "scripts" / "patrol.py").read_text(encoding="utf-8")
+    check(
+        "Q187 巡检不变量口径对齐（OCR 合法摘要 + B站设计性终态不误报）",
+        "from core.evidence import MIN_OCR_INPUT, clean_ocr_input" in _patrol187
+        and "len(clean_ocr_input(ocr or \"\")) < MIN_OCR_INPUT" in _patrol187
+        and "t.platform='bilibili' and t.status in" in _patrol187
+        and "'skipped_too_long','skipped_no_video','skipped_stuck'" in _patrol187
+        and "条无语音条目仍生成了摘要（只能靠标题猜）" not in _patrol187,
+        "巡检假告警每 30 分钟推一次，真故障被淹没在 590+51 条固定噪音里；"
+        "必须复用生成端 clean_ocr_input 与采集终态集合，不能另立口径。",
+    )
+    # Q177（R111）：两处「静默错误」——告警页把自检通过行误判成 fail、
+    # 任务缓存多线程竞态写回旧数据。两者都不报 ERROR，只能靠静态断言守。
+    _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
+    check(
+        "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",
+        'def _alert_level(line: str, source: str = "")' in _cs177
+        and 'source == "selfcheck.log" and line.lstrip().startswith("✓")' in _cs177
+        and '_alert_level(ln, name)' in _cs177          # 调用处必须传 source
+        and '_task_lock = threading.Lock()' in _cs177
+        and '_task_cache["epoch"] += 1' in _cs177       # invalidate 递增 epoch
+        and 'epoch = _task_cache["epoch"]' in _cs177    # 查询前快照 epoch
+        and 'if epoch == _task_cache["epoch"]:' in _cs177,  # 写回前比对
+        "selfcheck 检查项描述里带 Traceback/ERROR/告警字样（如 Q152），"
+        "旧正则把 ✓ 通过行判成 fail，每轮刷假告警淹掉真错误；"
+        "ThreadingHTTPServer 下任务缓存无锁，写操作作废后并发查询可能把旧状态写回。",
+    )
+
+
+def check_nested_suite() -> None:
+    """嵌套仓库（douyin-favorites-to-knowledge）自己的 pytest 套件。
+
+    为什么以前一直没跑：收工清单里的 `pytest tests/` 是根项目自己的
+    tests/，嵌套仓库的 120+ 个用例从来没进过任何自动流程。2026-12-12
+    排查发现 sync 链路的 sqlite 连接句柄泄漏（`with sqlite3.connect`
+    只 commit 不 close）基线固挂了几个星期都没暴露——就是因为它不在
+    任何检查清单里。
+
+    守护每 5 分钟跑一次 selfcheck，整套 pytest 约 17 秒：直接挂进去
+    每天要多出 ~80 分钟纯测试开销，所以加了结果缓存——1 小时内直接
+    复用上次结论，守护 12 轮才真跑一次，交互收工时连跑也只真跑一次。
+    缺 venv / 缺 pytest 只算 WARN（项目可降级运行），用例失败算 FAIL。
+    """
+    import json as _json
+    import os as _os
+    import subprocess
+    import time as _time
+
+    venv_py = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
+    suite_dir = ROOT / "douyin-favorites-to-knowledge"
+    if not venv_py.exists() or not (suite_dir / "tests").exists():
+        check("W1 嵌套仓库测试套件（douyin-favorites-to-knowledge）", True,
+              "跳过：venv 或 tests 不存在")
+        return
+    cache = ROOT / "config" / "state" / ".nested_suite_last.json"
+    now = _time.time()
+    if cache.exists():
+        try:
+            _c = _json.loads(cache.read_text(encoding="utf-8"))
+            if now - float(_c.get("ts", 0)) < 3600:
+                _ok = _c.get("rc") == 0
+                check("W1 嵌套仓库测试套件（douyin-favorites-to-knowledge）",
+                      _ok, f"1 小时内缓存：{_c.get('summary', '')[:160]}")
+                return
+        except (ValueError, OSError, KeyError):
+            pass  # 缓存坏了就当没有，真跑一次并覆盖
+    env = {**_os.environ, "PYTHONPATH": ""}
+    try:
+        proc = subprocess.run(
+            [str(venv_py), "-m", "pytest", "tests/", "--tb=line", "--no-header"],
+            cwd=str(suite_dir), capture_output=True, timeout=120,
+            env=env, creationflags=proc_flags.HIDDEN,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        check("W1 嵌套仓库测试套件（douyin-favorites-to-knowledge）",
+              True, f"WARN 跳过：pytest 无法启动（{type(exc).__name__}）", warn=True)
+        return
+    out = (proc.stdout or b"").decode("utf-8", errors="ignore")
+    err = (proc.stderr or b"").decode("utf-8", errors="ignore")
+    # pytest -q 的最后一行往往是进度点行（...... [100%]），信息量低；
+    # 优先抓「N passed / N failed」统计行，抓不到再退回最后一行。
+    stats = re.findall(r"\d+ (?:passed|failed|skipped|error|warning)[^\n]*", out)
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    summary = stats[-1] if stats else (lines[-1] if lines
+                                       else (err.strip().splitlines() or ["无输出"])[-1])
+    stamp = {"ts": now, "rc": proc.returncode, "summary": summary[:200]}
+    try:
+        _tmp = cache.with_suffix(".tmp")
+        _tmp.write_text(_json.dumps(stamp, ensure_ascii=False), encoding="utf-8")
+        _tmp.replace(cache)
+    except OSError:
+        pass  # 缓存写失败不致命，下轮重跑
+    if proc.returncode == 5:
+        check("W1 嵌套仓库测试套件（douyin-favorites-to-knowledge）",
+              True, "WARN：pytest 没收集到任何用例（tests/ 是空的？）", warn=True)
+    else:
+        check("W1 嵌套仓库测试套件（douyin-favorites-to-knowledge）",
+              proc.returncode == 0,
+              summary[:200] if proc.returncode == 0
+              else f"rc={proc.returncode}｜尾部：{summary[:120]}｜{err[-120:] if err.strip() else ''}")
 
 
 def main() -> int:
@@ -2908,6 +3755,8 @@ def main() -> int:
         check_title_conflict_precision(conn)
         print("\n[V] R35 无可核验正文 / 窄屏预览 / 弃权自检（2026-12-08）")
         check_r35_render(conn)
+        print("\n[W] 嵌套仓库测试套件（R105，2026-12-12）")
+        check_nested_suite()
     finally:
         conn.close()
 
