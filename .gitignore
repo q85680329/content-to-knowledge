@@ -50,6 +50,7 @@ models/
 pilot30/
 backups/
 douyin-kb/
+bilibili-kb/
 output/
 ima-export/
 ima-export-cards/
@@ -65,6 +66,10 @@ tmp/
 #     采集器需单独 clone，见 README
 douyin-favorites-to-knowledge/
 Douyin_TikTok_Download_API/
+
+# ---- 改稿备份（本地留档，不入库）----
+*.bak
+*.bak-*
 
 # ---- Python ----
 .venv/
