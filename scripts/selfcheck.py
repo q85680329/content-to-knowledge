@@ -3766,6 +3766,18 @@ def check_r35_render(conn) -> None:
         and "urllib.request.urlopen" not in _sa193.split("def doc_from_report_file")[1].split("# ---")[0],
         "公司报表解析必须复用本地 WPS 解析器、platform 独立、不联网、不写 ima。",
     )
+    # R196：一键收网 collect_inputs —— 只读扫描个人目录 + 默认 dry-run + 幂等入库。
+    _ci196 = (ROOT / "scripts" / "collect_inputs.py").read_text(encoding="utf-8")
+    check(
+        "Q196 一键收网：默认 dry-run、不移动不删除个人文件、清单化入库幂等",
+        "def main" in _ci196
+        and "action=\"store_true\", help=\"真正入库（默认只 dry-run 预览）\"" in _ci196
+        and "shutil" not in _ci196            # 绝不引入移动/删除能力
+        and ".unlink(" not in _ci196
+        and ".rename(" not in _ci196,
+        "collect_inputs 扫描 F:\\本地仓库 个人目录：绝不允许移动/重命名/删除文件，"
+        "默认 dry-run，--apply 才入库且依赖 ingest_sources 的 uid 幂等去重。",
+    )
     # Q177（R111）：两处「静默错误」——告警页把自检通过行误判成 fail、
     # 任务缓存多线程竞态写回旧数据。两者都不报 ERROR，只能靠静态断言守。
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
