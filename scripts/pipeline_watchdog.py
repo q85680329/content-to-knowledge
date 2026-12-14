@@ -87,8 +87,11 @@ def daemon_alive() -> bool:
 def daemon_pid() -> int | None:
     """仅在需要干预时从 netstat 拿 18735 监听者 PID。"""
     try:
+        # creationflags 必须给：看门狗自身的控制台是「隐藏」的，
+        # 裸起 netstat 会让系统给它新建一个**可见**控制台，每 5 分钟闪一次。
         out = subprocess.run(["netstat", "-ano"], capture_output=True,
-                             timeout=15).stdout.decode("utf-8", errors="ignore")
+                             timeout=15,
+                             creationflags=proc_flags.HIDDEN).stdout.decode("utf-8", errors="ignore")
         for line in out.splitlines():
             if f":{LOCK_PORT}" in line and "LISTENING" in line.upper():
                 return int(line.split()[-1])
@@ -144,7 +147,8 @@ def kill_daemon_tree(pid: int) -> bool:
     """级联终止守护及其子进程（/T 杀进程树）。孤儿 whisper 会占显存，必须一次清干净。"""
     try:
         r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                           capture_output=True, timeout=30)
+                           capture_output=True, timeout=30,
+                           creationflags=proc_flags.HIDDEN)
         ok = r.returncode == 0
         err = r.stderr.decode("gbk", errors="ignore") or r.stderr.decode("utf-8", errors="ignore")
         log(f"终止守护进程树 pid={pid}: {'成功' if ok else '失败 ' + err.strip()[:100]}")
@@ -176,6 +180,10 @@ def check_once(dry_run: bool = False) -> None:
         subprocess.run(
             [str(PY), str(ROOT / "scripts" / "apply_review_decisions.py")],
             cwd=str(ROOT), capture_output=True, timeout=120,
+            # 本条是「每 5 分钟一次」的闪窗主源：PY 是 venv 的 python.exe 转发器，
+            # 不给 CREATE_NO_WINDOW 时转发器会让基础解释器新建一个可见控制台。
+            # 见 proc_flags.py 顶部注释（2026-12-05 已记录该机制，此处漏配）。
+            creationflags=proc_flags.HIDDEN,
         )
     except Exception:
         pass  # 复核执行失败只写自己的日志，下次巡检再试

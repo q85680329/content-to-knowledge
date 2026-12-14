@@ -1736,16 +1736,21 @@ def print_report(folders: list[Folder], inbox: list[dict], junk: list[dict],
     print(f"上传计划　生成于 {datetime.now():%Y-%m-%d %H:%M}")
     print(line)
     print(f"收藏总数 {total}")
+
+    def pct(n: int) -> float:
+        """占比。total=0（全新部署的空库演练）时不能除零，显示 0.0%。"""
+        return n / total * 100 if total else 0.0
+
     # 综述卷是同一批条目的**派生视图**，不是新增内容，不能算进「进 ima」。
     # 早期版本把它算进去，报表一度显示「进 ima 5175 条（154.2%）」。
     content_folders = [f for f in folders if f.kind != "overview"]
     planned = sum(f.count for f in content_folders)
-    print(f"进 ima {planned} 条（{planned / total * 100:.1f}%）")
-    print(f"留本地 inbox {len(inbox)} 条（{len(inbox) / total * 100:.1f}%）—— 领域判不出，不硬塞")
+    print(f"进 ima {planned} 条（{pct(planned):.1f}%）")
+    print(f"留本地 inbox {len(inbox)} 条（{pct(len(inbox)):.1f}%）—— 领域判不出，不硬塞")
     if junk:
         reasons = Counter(junk_reason(r) for r in junk)
         detail = "、".join(f"{k} {v}" for k, v in reasons.most_common())
-        print(f"剔除脏数据 {len(junk)} 条（{len(junk) / total * 100:.1f}%）—— {detail}")
+        print(f"剔除脏数据 {len(junk)} 条（{pct(len(junk)):.1f}%）—— {detail}")
     print()
 
     print(f"{'分类夹':<26}{'条数':>6}{'卷':>4}{'字节':>10}{'全文':>6}  状态")

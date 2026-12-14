@@ -68,6 +68,8 @@ def decide(rows: list[dict], content: dict[str, dict]) -> list[tuple[str, str, d
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true", help="真写库（默认只 dry-run）")
+    parser.add_argument("--auto", action="store_true",
+                        help="守护专用：有回填才写库并输出；无可回填静默返回 0，零副作用")
     parser.add_argument("--samples", type=int, default=15, help="抽样条数")
     args = parser.parse_args()
 
@@ -75,6 +77,12 @@ def main() -> int:
     content = bk.load_content()
     pending = decide(rows, content)
     unclassified = sum(1 for r in rows if (r["bucket"] or "") == "未归类")
+
+    # Q180：守护每轮调用。无待回填必须零写库、零输出——空转签名门禁靠
+    # 「无输入变化 → 签名稳定」跳过重复重建，这里哪怕一次空 UPDATE / 一行
+    # print 都不能有，否则每轮都被误判成有变化而重建 67 卷。
+    if args.auto and not pending:
+        return 0
 
     print(f"入卷条目 {len(rows)}｜bucket='未归类' {unclassified}｜可回填 {len(pending)}")
     print(f"回填后仍为未归类 {unclassified - len(pending)}\n")
@@ -88,7 +96,7 @@ def main() -> int:
     for _, name, row in pending[: args.samples]:
         print(f"  {row['seq']}| {name:<6} | {row['title'][:44]}")
 
-    if not args.apply:
+    if not (args.apply or args.auto):
         print("\n（dry-run，未写库。确认后加 --apply）")
         return 0
 

@@ -324,7 +324,10 @@ def main() -> int:
                         f"不重试，见 reset_failed_for_retry 的终态保护）")
             log(f"全部待办清零，停止看护，生成最终报告 …{tail}")
             subprocess.run([str(PY), str(ROOT / "scripts" / "final_report.py")],
-                           cwd=str(ROOT))
+                           cwd=str(ROOT),
+                           # 同 watchdog：venv 的 python.exe 是转发器，
+                           # 不给隐藏标志就会在收工时闪一个控制台窗口。
+                           creationflags=proc_flags.HIDDEN)
             log("最终报告已生成，看护进程退出")
             return 0
 
@@ -430,7 +433,8 @@ def main() -> int:
                 if restarts >= MAX_RESTARTS:
                     log(f"已崩溃重启 {restarts} 次仍异常，停止看护；转入最终报告")
                     subprocess.run([str(PY), str(ROOT / "scripts" / "final_report.py")],
-                                   cwd=str(ROOT))
+                                   cwd=str(ROOT),
+                                   creationflags=proc_flags.HIDDEN)
         else:
             restarts += 1
             log(f"守护进程异常退出（运行 {ran_seconds:.0f}s），"
@@ -438,7 +442,8 @@ def main() -> int:
             if restarts >= MAX_RESTARTS:
                 log(f"已崩溃重启 {restarts} 次仍异常，停止看护；转入最终报告")
                 subprocess.run([str(PY), str(ROOT / "scripts" / "final_report.py")],
-                               cwd=str(ROOT))
+                               cwd=str(ROOT),
+                               creationflags=proc_flags.HIDDEN)
                 return 1
             time.sleep(30)
 

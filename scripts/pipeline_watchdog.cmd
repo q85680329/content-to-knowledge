@@ -5,12 +5,13 @@ rem launch exits immediately - safe to trigger repeatedly.
 setlocal
 set "ROOT=D:\douyin-knowledge"
 set "PY=%ROOT%\douyin-favorites-to-knowledge\.venv\Scripts\python.exe"
+set "PYW=%ROOT%\douyin-favorites-to-knowledge\.venv\Scripts\pythonw.exe"
 
 :loop
 netstat -ano | findstr ":18735 " | findstr "LISTENING" >nul
 if errorlevel 1 (
   echo [%date% %time%] daemon down, starting >> "%ROOT%\logs\watchdog.log"
-  start "" /b cmd /c ""%ROOT%\scripts\pipeline_daemon.cmd""
+  start "" /b "%PYW%" "%ROOT%\scripts\pipeline_daemon.py"
 )
 timeout /t 300 /nobreak >nul
 goto loop

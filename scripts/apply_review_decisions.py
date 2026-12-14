@@ -1,8 +1,10 @@
 """拉取手机端复核决定并写回本地知识库。
 
 云端 review_queue.decision：
-  keep → 清 faith_status='ok' / halluc_status='clean'，条目回主卷
-  drop → items.keep_status='drop'（全链路排除），向量索引下次 --refresh 自动清理
+  keep → 清 faith_status='ok' / halluc_status='clean'，退出重写队列；
+         弃权卷（review/hold）条目同时挪回主卷 core/keep 并登记人工裁定
+         （R83，2026-12-12 用户拍板 1B）；asset 维持素材层只清疑点
+  drop → items.keep_status='drop' + 四态 excluded/drop + 登记人工裁定
 执行后把云端 decision 改成 applied_keep / applied_drop，避免重复执行。
 
 用法：python scripts/apply_review_decisions.py [--dry-run] [--limit N]
@@ -20,6 +22,12 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8")
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
+# 【2026-12-14 修】原因码必须取登记表单源。此前 keep 分支用了 dp.R_HUMAN_DECIDED
+# 但文件里从没 import dp → 每次「通过并把弃权条目挪回主卷」都抛 NameError，
+# 被 main 的 except Exception 吞成「执行失败」，云端 decision 不置 applied，
+# 下一轮再拉同一条 → 用户点了通过永远不生效。模块级导入一次，两处共用。
+from core import decision_policy as dp
+from core import human_decide as hd
 ENDPOINT = "https://douyin-kb-admin.app.workbuddy.host"
 KEY = "wbpk_XwqGmW7zA25MSYh9jmIuEK_zimQFJ7oE5vhMn7l2Pnu0M7hPoAHILVs"
 
@@ -75,7 +83,7 @@ def apply_local(uid: str, decision: str) -> bool:
         cur = conn.cursor()
         changed = 0
         if decision == "keep":
-            # 清质检标记，回主卷；保留摘要/转录正文
+            # 清质检标记；保留摘要/转录正文
             cur.execute("update summaries set faith_status='ok', faith_note='复核通过' "
                         "where uid=? and faith_status='suspect'", (uid,))
             # R25：人工判「通过」必须同时退出自动重写队列。此前只改 faith_status，
@@ -86,6 +94,22 @@ def apply_local(uid: str, decision: str) -> bool:
             cur.execute("update transcripts set halluc_status='clean', halluc_note='复核通过' "
                         "where uid=? and halluc_status='suspect'", (uid,))
             changed += cur.rowcount
+            # R83（2026-12-12 用户拍板 1B）：弃权卷条目人工通过 = 挪回主卷。
+            # 旧实现只清疑点不改层级，用户「点了通过却没回主卷」的预期落空
+            # （库内实测 8 条非主卷条目带「复核通过」标记仍留原层）。
+            # asset 维持素材层：素材/主卷是**分类**不是待审状态，通过≠它算
+            # 知识条目；excluded 不在复核队列口径里，keep 分支命中不到，不加。
+            cur.execute("update items set decision_layer='core', decision_status='keep' "
+                        "where uid=? and decision_layer='review'"
+                        " and decision_status='hold'", (uid,))
+            moved_to_core = cur.rowcount
+            changed += moved_to_core
+            if moved_to_core:
+                # 登记人工裁定：redecide_stale 以 human_decisions 为准，
+                # 不会把「用户通过挪回主卷」再翻回弃权（与 drop 同款保护）。
+                hd.register(conn, uid, "core", (dp.R_HUMAN_DECIDED,),
+                            "控制台复核页通过，弃权回主卷",
+                            reviewer="console", applied=True)
         elif decision == "redo":
             cur.execute("delete from summaries where uid=?", (uid,))
             changed += cur.rowcount
@@ -94,6 +118,21 @@ def apply_local(uid: str, decision: str) -> bool:
             cur.execute("update items set keep_status='drop', keep_reason='手机复核丢弃' "
                         "where uid=?", (uid,))
             changed += cur.rowcount
+            # 【2026-12-12 修「点了丢弃数不降」】只改 keep_status 不够：
+            # build_kb / 复核队列 / 首页快照都按 decision_layer 判进卷（A17 口径），
+            # keep_status 只是采集期残留字段。用户点完复核队列，条目仍留在主卷、
+            # 待复核数也不降（实测 24 条点不动）。
+            # 这里同步把四态写成 excluded/drop，并登记人工裁定——
+            # redecide_stale 以 human_decisions 为准，不会把人工结论翻回来。
+            # 【2026-12-14 修 Q6】此处原先写死字符串 "manual_review_drop"，
+            # 但 core.decision_policy.REASON_CODES 里没有这个码（同义码是
+            # R_HUMAN_EXCLUDED = "HUMAN_EXCLUDED"，登记表唯一）。落库后
+            # items.reason_codes 变成未知码，自检 Q6 亮红（实测 2 条）。
+            # 原因码必须走登记表单源，不能再写字面量。
+            hd.register(conn, uid, "excluded", (dp.R_HUMAN_EXCLUDED,),
+                        "控制台复核页丢弃", reviewer="console", applied=True)
+            cur.execute("update items set decision_layer='excluded', "
+                        "decision_status='drop' where uid=?", (uid,))
         if changed == 0:
             # 幂等重放（重复点击、或决定已经落过库）：条目存在就算成功，
             # 不能让用户看到「没有匹配的记录」。
@@ -103,6 +142,16 @@ def apply_local(uid: str, decision: str) -> bool:
             # Q79：裁决改变了库内容 → 卷需要重建。标记幂等，守护读后清除。
             from core import store
             store.set_app_state(conn, "needs_rebuild", uid)
+            # R83（2026-12-12 用户拍板）：裁定留痕。此前 decide 端点不记
+            # 请求体，出了「我刚才点的是哪条」无法回查（只能靠 notes 无
+            # 时间戳硬推断）。events 表 kind=review：ref=uid，
+            # detail=动作+层级变化。幂等重放不记，避免刷屏。
+            detail = decision
+            if decision == "keep":
+                detail += ";layer=" + ("core" if moved_to_core else "unchanged")
+            elif decision == "drop":
+                detail += ";layer=excluded"
+            store.log_event(conn, "review", uid, detail, ok=True)
         conn.commit()
         return changed > 0
     finally:

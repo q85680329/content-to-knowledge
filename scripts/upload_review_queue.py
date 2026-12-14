@@ -21,6 +21,7 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from core import store  # noqa: E402  复核口径唯一来源（REVIEW_PENDING_JOINED_WHERE）
 from core import review_tiers  # noqa: E402  Q69 疑点分级
 from core.hallucination import drift_only_note  # noqa: E402  2026-12-07 分档对齐
 from core.review_tiers import wording_only_note  # noqa: E402  措辞差异降 A 档
@@ -45,13 +46,11 @@ def log(msg: str) -> None:
 _SUSPECT_COLS = ("i.uid, i.title, i.source_url, s.summary, s.faith_status, s.faith_note, "
                  "t.halluc_status, t.halluc_note, t.text, t.polished, "
                  "i.keep_status, t.polish_status")
-_SUSPECT_FROM = """
+_SUSPECT_FROM = f"""
     from items i
     left join summaries s on s.uid=i.uid and s.status='ok'
     left join transcripts t on t.uid=i.uid and t.status='ok'
-    where (s.faith_status='suspect' or t.halluc_status='suspect')
-      -- 已丢弃的内容不再上报：它不会进知识库，人工复核它没有意义
-      and coalesce(i.keep_status, '') != 'drop'
+    where {store.REVIEW_PENDING_JOINED_WHERE}
 """
 _SOURCE_COND = {
     "all": "1=1",
@@ -74,19 +73,27 @@ _SOURCE_COND = {
 # SQLite 自定义函数，SQL 版与 Python 版共用同一个函数，杜绝口径漂移。
 # 同时删掉「faith_note 含'数字'+'漂移'直通 C」——Python 版已移除该判据。
 _TIER_C = (
-    "(t.halluc_status = 'suspect' and coalesce(drift_only_note(t.halluc_note),0)=0"
+    # 【2026-12-12 修三值逻辑】每支都可能是 NULL：left join 没命中时
+    # t.halluc_status / t.polish_status 为 NULL，`NULL and ...` 仍是 NULL，
+    # 整个 OR 链变成 NULL；上层 `not NULL` 还是 NULL → 三个档位计数全部归零
+    # （实测 faith suspect 13 条，tier_counts 却是 A:0 B:0 C:0）。外层套
+    # coalesce 把「三值」压成 0/1，与 Python 版 classify_tier 的布尔语义对齐。
+    "coalesce(("
+    "(t.halluc_status = 'suspect' and coalesce(drift_only_note(t.halluc_note),0)=0)"
     # 【2026-12-09 体检修复】与 core/review_tiers.classify_tier 同步：
     # rejected 是「闸门不通过、保留原文」终态，原文未被改；纯 rejected
     # 不再直通 C，只有叠加 faith suspect 才升「必须人看」。
     " or (t.polish_status = 'rejected' and s.faith_status = 'suspect')"
     " or s.faith_note like '%完全未出现%'"
     " or s.faith_note like '%毫无关联%'"
-    " or (s.faith_note like '%主题%' and s.faith_note like '%不符%'))"
+    " or (s.faith_note like '%主题%' and s.faith_note like '%不符%')"
+    "), 0)"
 )
 # 措辞/专名近义差异（判定文字自认 ASR 错字 / 换名 / 概括粒度）降 A 档，
 # 与 Python 版 wording_only_note() 共用同一函数，避免两边口径漂移。
-_TIER_B = ("(s.faith_status = 'suspect'"
-           " and coalesce(wording_only_note(s.faith_note),0)=0)")
+# 同样要 coalesce：s.faith_status 在 left join 未命中时为 NULL。
+_TIER_B = ("coalesce((s.faith_status = 'suspect'"
+           " and coalesce(wording_only_note(s.faith_note),0)=0), 0)")
 
 _TIER_COND = {
     "A": f"not {_TIER_C} and not {_TIER_B}",
@@ -211,27 +218,38 @@ def suspect_page(limit: int = 20, offset: int = 0, source: str = "all",
         cond = _SOURCE_COND[source]
         if tier:
             cond = f"({cond}) and {_TIER_COND[tier]}"
-        total = int(conn.execute(
-            f"select count(*) {_SUSPECT_FROM} and {cond}"
-        ).fetchone()[0])
+        # 【2026-12-12 R98 /api/review 提速】此前的 5 条聚合查询（总数 count、
+        # faith/halluc 计数、3 个档位计数）每条都对全量 join 扫一遍，一次
+        # 请求 6 次全扫（v16 索引前实测单扫 0.16s、合计 0.86s）。合并成
+        # **一次扫描**用条件求和同时算完所有口径，语义与原 5 条逐条等价：
+        #   counts.all/faith/halluc  = 全局（不加 source 筛）
+        #   source_total             = source 筛（不带档位）
+        #   tier_counts.A/B/C        = source 筛 + 各档
+        #   total                    = 有档位时即 tier_counts[tier]（原 SQL
+        #                              就是 source+档位的 count），无档位时即
+        #                              source_total。
+        src = _SOURCE_COND[source]
+        agg = conn.execute(
+            "select count(*),"
+            " sum(case when s.faith_status='suspect' then 1 else 0 end),"
+            " sum(case when t.halluc_status='suspect' then 1 else 0 end),"
+            f" sum(case when {src} then 1 else 0 end),"
+            f" sum(case when {src} and {_TIER_C} then 1 else 0 end),"
+            f" sum(case when {src} and {_TIER_B} and not {_TIER_C} then 1 else 0 end),"
+            f" sum(case when {src} and not {_TIER_C} and not {_TIER_B} then 1 else 0 end)"
+            f" {_SUSPECT_FROM}"
+        ).fetchone()
         rows = conn.execute(
             f"select {_SUSPECT_COLS} {_SUSPECT_FROM} and {cond} "
             "order by i.uid limit ? offset ?",
             (limit, offset),
         ).fetchall()
-        # 三个口径一次算完：切换筛选不用再发请求
-        both = conn.execute(
-            "select sum(case when s.faith_status='suspect' then 1 else 0 end), "
-            "       sum(case when t.halluc_status='suspect' then 1 else 0 end), "
-            f"       count(*) {_SUSPECT_FROM}"
-        ).fetchone()
-        # Q69：三档数量（前端做筛选标签用）
-        tier_counts = {}
-        for t_name, t_cond in _TIER_COND.items():
-            tier_counts[t_name] = int(conn.execute(
-                f"select count(*) {_SUSPECT_FROM} and {_SOURCE_COND[source]} "
-                f"and {t_cond}"
-            ).fetchone()[0])
+        tier_counts = {
+            "C": int(agg[4] or 0),
+            "B": int(agg[5] or 0),
+            "A": int(agg[6] or 0),
+        }
+        total = tier_counts[tier] if tier else int(agg[3] or 0)
     finally:
         conn.close()
     return {
@@ -243,9 +261,9 @@ def suspect_page(limit: int = 20, offset: int = 0, source: str = "all",
         "tier": tier,
         "tier_counts": tier_counts,
         "counts": {
-            "all": int(both[2] or 0),
-            "faith": int(both[0] or 0),
-            "halluc": int(both[1] or 0),
+            "all": int(agg[0] or 0),
+            "faith": int(agg[1] or 0),
+            "halluc": int(agg[2] or 0),
         },
     }
 

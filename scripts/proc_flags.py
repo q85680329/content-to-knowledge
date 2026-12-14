@@ -49,3 +49,29 @@ def popen(args, **kwargs) -> subprocess.Popen:
     except OSError:
         # 父 job 不允许 breakaway 时会 ERROR_ACCESS_DENIED(5)，退回普通隐藏启动。
         return subprocess.Popen(args, creationflags=HIDDEN, **kwargs)
+
+
+def startupinfo() -> "subprocess.STARTUPINFO | None":
+    """SW_HIDE 兜底。CREATE_NO_WINDOW 只管 conhost；当系统把 Windows Terminal
+    设成「默认终端」时，Terminal 会先给控制台程序开一个自己的窗口，这个标志
+    对它无效，于是桌面仍会闪一下（2026-12-12 实测：powershell 每次探测闪一次）。
+    再叠 STARTF_USESHOWWINDOW + SW_HIDE，窗口从创建时就是隐藏的。"""
+    if os.name != "nt":
+        return None
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = subprocess.SW_HIDE
+    return si
+
+
+def run(args, **kwargs):
+    """一次性命令的统一入口（与 popen 同源）。返回值同 subprocess.run。
+
+    无人值守路径不要再裸调 subprocess.run：venv 的 python.exe 是转发器、
+    Windows Terminal 又可能接管控制台，两层叠加就会在桌面上闪黑框。
+    """
+    if os.name != "nt":
+        return subprocess.run(args, **kwargs)
+    kwargs.setdefault("creationflags", HIDDEN)
+    kwargs.setdefault("startupinfo", startupinfo())
+    return subprocess.run(args, **kwargs)

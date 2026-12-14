@@ -45,6 +45,8 @@ LOG_DIR = ROOT / "logs"
 sys.stdout.reconfigure(encoding="utf-8")
 
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+import proc_flags  # noqa: E402  无可见窗口地起进程（Windows Terminal 接管控制台时必需）
 from core import store  # noqa: E402  待重写口径唯一来源（与守护/看护共用）
 
 CLOUD_ENDPOINT = "https://douyin-kb-admin.app.workbuddy.host"
@@ -100,21 +102,19 @@ def collect_counts(conn: sqlite3.Connection) -> dict[str, int]:
               and (i.keyframe_status='' or i.keyframe_status is null)"""),
         "已转录": _scalar(conn, "select count(*) from items where transcript_status='ok'"),
         "已摘要": _scalar(conn, "select count(*) from summaries where status='ok'"),
+        # 【2026-12-12 R100】条目总数：控制台 KPI 环形进度的分母（已转录/已摘要
+        # 相对全库的覆盖率）。纯 count，无口径争议，云端上报多一个键无消费方受影响。
+        "条目总数": _scalar(conn, "select count(*) from items"),
         "价值过滤剔除": _scalar(conn, "select count(*) from items where keep_status='drop'"),
+        # 【2026-12-12 口径统一】原来用两条 exists 自行拼「进卷 + suspect」，
+        # 而控制台复核队列按 keep_status != 'drop' 取数，两边差 24 vs 13。
+        # 现统一走 store.REVIEW_PENDING_JOINED_WHERE（唯一来源，控制台/云端
+        # 上报共用），以后改口径只需改这一处。
         "待复核": _scalar(conn, f"""
-            -- 必须去重：同一条目既可能判摘要忠实度 suspect、又可能判转录幻觉
-            -- suspect。原实现是两条 count 相加，同一 uid 被算两次，面板显示
-            -- 1015 而复核队列只有 981，人一对账就发现「数不准」。
             select count(*) from items i
-            where {store.in_volume_where('i')}
-              and (
-                exists (select 1 from summaries s
-                        where s.uid = i.uid and s.status = 'ok'
-                          and s.faith_status = 'suspect')
-                or exists (select 1 from transcripts t
-                           where t.uid = i.uid and t.status = 'ok'
-                             and t.halluc_status = 'suspect')
-              )"""),
+            left join summaries s on s.uid=i.uid and s.status='ok'
+            left join transcripts t on t.uid=i.uid and t.status='ok'
+            where {store.REVIEW_PENDING_JOINED_WHERE}"""),
     }
 
 
@@ -154,7 +154,13 @@ def python_cmdlines(ttl: float = 5.0) -> list[str]:
         return _proc_cache["lines"]
     lines: list[str] = []
     try:
-        out = subprocess.run(
+        # 必须走 proc_flags.run：这里原来裸调 subprocess.run，没有 creationflags，
+        # 而调用它的 console_server 是 pythonw（无控制台）。结果是每 5 秒一次的
+        # 进程探测都会在桌面上新建一个可见的 Windows Terminal，用户看到的就是
+        # 「控制台老是弹黑框」（2026-12-12 WinEventHook 抓到 pid 级证据：
+        # exe=WindowsTerminal.exe + powershell.exe，父进程就是 console_server）。
+        # 另外叠 SW_HIDE：Windows Terminal 当默认终端时 CREATE_NO_WINDOW 挡不住它。
+        out = proc_flags.run(
             ["powershell.exe", "-NoProfile", "-Command",
              # 必须先把控制台输出编码改成 UTF-8：Windows PowerShell 5.1 在
              # 重定向时按 ANSI(GBK) 写，命令里一旦出现中文路径（本项目大量中文
@@ -248,6 +254,26 @@ def collect_health() -> dict:
     }
 
 
+def collect_by_platform(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
+    """按平台分组的条目数（2026-12-13 B站接入后前端需要平台维度）。
+
+    与 collect_counts 完全解耦：这里只按 platform 聚合 items，不改任何既有
+    口径。前端据此显示「抖音 X / B站 Y」；新平台落库后自动出现，无需改代码。
+    """
+    out: dict[str, dict[str, int]] = {}
+    for platform, total, transcribed, summarized in conn.execute(
+        "select coalesce(platform,'douyin') p, count(*) total,"
+        " sum(case when transcript_status='ok' then 1 else 0 end) ts,"
+        " sum(case when exists(select 1 from summaries s where s.uid=i.uid "
+        "and s.status='ok') then 1 else 0 end) sm "
+        "from items i group by p order by total desc"
+    ):
+        out[str(platform)] = {
+            "总数": int(total), "已转录": int(transcribed or 0), "已摘要": int(summarized or 0),
+        }
+    return out
+
+
 def build_snapshot() -> dict:
     conn = sqlite3.connect(f"file:{DB.as_posix()}?mode=ro", uri=True, timeout=30)
     try:
@@ -256,6 +282,7 @@ def build_snapshot() -> dict:
             "status": "ok",
             "at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "counts": collect_counts(conn),
+            "by_platform": collect_by_platform(conn),
             "rates": collect_rates(conn),
             "latest": collect_latest(),
             "health": collect_health(),

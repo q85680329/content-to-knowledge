@@ -22,7 +22,9 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
 
-sys.stdout.reconfigure(encoding="utf-8")
+# 计划任务改用 pythonw.exe 无窗口启动后 sys.stdout 是 None，不能无条件 reconfigure。
+if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -61,7 +63,10 @@ def alert(msg: str, tech: str | None = None) -> None:
       {"serverchan_sendkey": "SCT...", "feishu_webhook": "https://..."}
     """
     line = f"[{datetime.now():%m-%d %H:%M:%S}] ALERT {msg}"
-    print(line)
+    try:
+        print(line)
+    except Exception:
+        pass  # pythonw 无 stdout；日志已落 refresh / alert 文件
     for target in (LOG, ALERT_LOG):
         with target.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
@@ -163,6 +168,7 @@ def transcriber_busy() -> bool:
             ["powershell", "-NoProfile", "-Command",
              "(Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\").CommandLine"],
             capture_output=True, text=True, timeout=30,
+            creationflags=proc_flags.HIDDEN,
         ).stdout or ""
     except Exception:
         return False
@@ -290,6 +296,32 @@ def _offline_env() -> dict[str, str]:
     return apply_offline()
 
 
+def rebuild_catalog() -> dict:
+    """同步后把新写出的 md 收进编目（2026-12-14 P1）。
+
+    本脚本为避开转录抢 profile 锁，直接调底层 exe 的 ``sync``，绕过了
+    ``core.cli.cmd_sync`` 末尾的 ``catalog.rebuild``。后果：12:30/21:30 刷新
+    写出的新 md 当天不进 catalog，下游转录/摘要/建卷全读 catalog，条目卡到
+    23:00 那次走 knowledge.cmd 的同步才补上（实测 12-14 三条新收藏卡一整天）。
+
+    这里显式补一次，参数复用 core.cli 的单一来源，与 cmd_sync 完全一致。
+    幂等；失败不吞——编目没跟上比同步失败更隐蔽，必须留日志和告警。
+    """
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from core import catalog
+    from core import cli as cli_mod
+
+    result = catalog.rebuild(
+        cli_mod.DB_PATH, cli_mod.knowledge_dir(),
+        scanned_platforms=cli_mod.scanned_platforms(),
+        extra_note_roots=cli_mod.extra_note_roots(),
+    )
+    log(f"编目重建完成: indexed={result.get('indexed')} removed={result.get('removed')} "
+        f"restored={result.get('restored')} extra_seen={result.get('extra_seen')}")
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-items", type=int, default=300)
@@ -306,6 +338,7 @@ def main() -> int:
     result = subprocess.run(
         [str(SYNC_EXE), "sync", "--max-items", str(args.max_items)],
         capture_output=True, text=True, timeout=1800,
+        creationflags=proc_flags.HIDDEN,
         env={**dict(__import__("os").environ),
              "DOUYIN_FAVORITES_CONFIG": str(ROOT / "config" / "config.json"),
              "DOUYIN_FAVORITES_PROFILE_DIR": str(ROOT / "profile"),
@@ -339,13 +372,24 @@ def main() -> int:
         cloud_report({"kind": "sync", "status": status, "message": human,
                       "tech": tail[:500], "promoted_count": promoted,
                       "skipped_count": skipped, "meta": meta})
+        # 编目补齐：本脚本绕过 knowledge.cmd，cmd_sync 里的 rebuild 不会执行。
+        # 只要有新条目（promoted>0）就必须重建，否则新 md 当天不进 catalog。
+        # 失败告警但不中断后续守护/复核流程——同步本身已成功，编目可下轮补。
+        if promoted > 0:
+            try:
+                rebuild_catalog()
+            except Exception as exc:
+                human_rebuild = f"同步成功但编目重建失败，新条目暂不可检索: {type(exc).__name__}"
+                log(human_rebuild, level="error")
+                alert(human_rebuild, tech=repr(exc))
     ensure_daemon()
     # 复核闭环：执行手机上做的决定 + 把新增 suspect 推上云端供下次复核
     py = str(ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe")
     for script in ("apply_review_decisions.py", "upload_review_queue.py"):
         try:
             subprocess.run([py, str(ROOT / "scripts" / script)], cwd=str(ROOT),
-                           capture_output=True, timeout=300)
+                           capture_output=True, timeout=300,
+                           creationflags=proc_flags.HIDDEN)
         except Exception as exc:
             log(f"复核脚本 {script} 执行失败（不影响同步）: {type(exc).__name__}")
     return result.returncode

@@ -26,13 +26,18 @@ import subprocess
 import sys
 import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
-sys.stdout.reconfigure(encoding="utf-8")
+# 计划任务改用 pythonw.exe 无窗口启动后 sys.stdout 是 None，不能无条件 reconfigure。
+# log() 里的 print 已有 try/except；这里不再成为整个守护的启动 blockers。
+if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import proc_flags  # noqa: E402  统一的无窗口子进程标志（CREATE_NO_WINDOW）
 
 from core.md_report import Report, clean_title  # noqa: E402
 from core import store
@@ -652,6 +657,7 @@ def call(script: str, *args: str) -> int:
                 cwd=str(ROOT),
                 stdout=handle,
                 stderr=subprocess.STDOUT,
+                creationflags=proc_flags.HIDDEN,
                 timeout=7200,
             )
         # 把「本次子进程新增的输出」并入主日志，保留可追溯性
@@ -743,6 +749,7 @@ def run_selfcheck() -> str | None:
         proc = subprocess.run(
             [str(PY), str(SELFCHECK_SCRIPT)],
             cwd=str(ROOT), capture_output=True, timeout=180,
+            creationflags=proc_flags.HIDDEN,
         )
         out = (proc.stdout or b"").decode("utf-8", errors="ignore")
         err = (proc.stderr or b"").decode("utf-8", errors="ignore")
@@ -889,6 +896,77 @@ def diagnose_stall() -> str | None:
     return check_disk() or check_login_markers()
 
 
+# ── 大批次兜底采集窗口（2026-12-12 任务合并）────────────────────────────
+# 原 DouyinKB_RefreshNewFavorites 计划任务（每天 12:30/21:30 跑
+# refresh_new_favorites.py --max-items 300）并入守护：任务计划程序收敛为
+# 每 5 分钟的守护拉起 + 登录自启的控制台两个任务。
+# - 上一轮批处理超 5 分钟占着单实例锁导致窗口错过时，60 分钟宽限期内
+#   下一轮补跑；
+# - 标记文件 config/state/.last_big_refresh 保证每窗口每天只跑一次，
+#   与原计划任务「到点跑一次、失败不重试」的语义一致；
+# - 先写标记再执行：跑一半崩溃也不会在同一窗口反复重跑。
+BIG_REFRESH_WINDOWS = ((12, 30), (21, 30))
+BIG_REFRESH_GRACE_MIN = 60
+BIG_REFRESH_MARKER = ROOT / "config" / "state" / ".last_big_refresh"
+
+
+def maybe_big_refresh() -> None:
+    now = datetime.now()
+    for hh, mm in BIG_REFRESH_WINDOWS:
+        start = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        end = start + timedelta(minutes=BIG_REFRESH_GRACE_MIN)
+        if not (start <= now <= end):
+            continue
+        key = f"{now:%Y-%m-%d}-{hh:02d}{mm:02d}"
+        try:
+            if BIG_REFRESH_MARKER.exists() and \
+                    BIG_REFRESH_MARKER.read_text(encoding="utf-8").strip() == key:
+                return
+        except OSError:
+            pass
+        tmp = BIG_REFRESH_MARKER.with_suffix(".tmp")
+        tmp.write_text(key, encoding="utf-8")
+        tmp.replace(BIG_REFRESH_MARKER)
+        log(f"兜底采集窗口 {hh:02d}:{mm:02d}"
+            f"（原 RefreshNewFavorites 任务职责），大批次同步…")
+        rc = call("refresh_new_favorites.py", "--max-items", "300")
+        log(f"兜底采集完成 rc={rc}")
+        return
+
+
+# ── B站收藏采集（2026-12-13）─────────────────────────────────────────────
+# 用户拍板「B站挂进现有守护」，但守护每 5 分钟一轮、B站拉全量约 15 分钟，
+# 若每轮都跑会拖垮抖音主流程。故照抄 maybe_big_refresh 的「每日窗口 + 标记
+# 文件」范式：每天 23:00 一次、60 分钟宽限、先写标记再跑（崩溃不重复）。
+# 凭证失效时 bilibili_import 的 nav 校验抛错（不会弹扫码），call 内 try/except
+# 记日志后守护继续，不影响抖音。
+BILI_REFRESH_WINDOW = (23, 0)
+BILI_REFRESH_GRACE_MIN = 60
+BILI_REFRESH_MARKER = ROOT / "config" / "state" / ".last_bili_refresh"
+
+
+def maybe_bili_refresh() -> None:
+    hh, mm = BILI_REFRESH_WINDOW
+    now = datetime.now()
+    start = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    end = start + timedelta(minutes=BILI_REFRESH_GRACE_MIN)
+    if not (start <= now <= end):
+        return
+    key = f"{now:%Y-%m-%d}"
+    try:
+        if BILI_REFRESH_MARKER.exists() and \
+                BILI_REFRESH_MARKER.read_text(encoding="utf-8").strip() == key:
+            return
+    except OSError:
+        pass
+    tmp = BILI_REFRESH_MARKER.with_suffix(".tmp")
+    tmp.write_text(key, encoding="utf-8")
+    tmp.replace(BILI_REFRESH_MARKER)
+    log(f"B站采集窗口 {hh:02d}:{mm:02d}（每日一次），拉取收藏…")
+    rc = call("bilibili_import.py", "--favorites", "600")
+    log(f"B站采集完成 rc={rc}（详情 logs/child-bilibili_import.log）")
+
+
 def run(args: argparse.Namespace) -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -921,10 +999,34 @@ def run(args: argparse.Namespace) -> int:
     except Exception as _exc:  # noqa: BLE001 — 配置读取失败不拦启动
         log(f"⚠ 配置加载失败（{_exc}），沿用脚本内默认值")
     stall_rounds = 0
+    # 任务合并（2026-12-12）：12:30/21:30 兜底采集并入守护，见 maybe_big_refresh。
+    # 兜底失败只记日志，不拦本轮流水线主流程。
+    try:
+        maybe_big_refresh()
+    except Exception as _exc:  # noqa: BLE001
+        log(f"⚠ 兜底采集窗口检查失败：{_exc}")
+    try:
+        maybe_bili_refresh()
+    except Exception as _exc:  # noqa: BLE001
+        log(f"⚠ B站采集窗口检查失败：{_exc}")
     round_no = 0
 
     while True:
         now = datetime.now()
+
+        # 任务合并（2026-12-12）补丁：窗口检查不能只在循环外调一次。
+        # 守护有活时会在 while 里连续处理多轮（大批新收藏能跑几小时），
+        # 期间跨过 12:30/21:30 窗口且宽限耗尽的话，当天兜底采集就漏了——
+        # 原计划任务是无条件到点触发。每轮开头补检一次：幂等（标记文件
+        # 去重）、毫秒级开销（一次时间比较 + 一次文件读）。
+        try:
+            maybe_big_refresh()
+        except Exception as _exc:  # noqa: BLE001
+            log(f"⚠ 兜底采集窗口检查失败（不影响本轮）：{_exc}")
+        try:
+            maybe_bili_refresh()
+        except Exception as _exc:  # noqa: BLE001
+            log(f"⚠ B站采集窗口检查失败（不影响本轮）：{_exc}")
 
         # 健康检查：磁盘是硬红线，登录失效继续跑只会空转，都直接停
         cleanup_trash(now)
@@ -944,6 +1046,17 @@ def run(args: argparse.Namespace) -> int:
                     log(f"富化队列收尾 {_closed} 条（已有正文 / 已判 drop）")
         except Exception as _exc:  # noqa: BLE001
             log(f"⚠ 富化队列收尾失败（不影响主流程）：{_exc}")
+
+        # R74：失效条目的重写标记收尾（零 LLM、单条 UPDATE）。条目取消收藏
+        # （gone_at）或被排除后，needs_rewrite 残留会永远挂在质量页待办上，
+        # 而 claim_rewrites 按进卷口径永不认领——假待办。失败不影响主流程。
+        try:
+            with store_mod.connect(DB) as _conn:
+                _pruned = store_mod.prune_stale_needs_rewrite(_conn)
+                if _pruned:
+                    log(f"待重写标记收尾 {_pruned} 条（条目已不进卷，重写无意义）")
+        except Exception as _exc:  # noqa: BLE001
+            log(f"⚠ 待重写标记收尾失败（不影响主流程）：{_exc}")
 
         to_transcribe, to_polish, to_summarize = count_pending()
         to_rewrite = count_pending_rewrite()
@@ -1013,10 +1126,18 @@ def run(args: argparse.Namespace) -> int:
             # 对不上）。靠 `items.evidence_fp` 逐条比对，指纹没变一律不动，
             # 纯字符串、毫秒级、不调 LLM。
             call("redecide_stale.py", "--apply", "--limit", "600")
+            # 【Q180 2026-12-13 bucket 回填自动化】新平台（B站/小红书）采集器
+            # 落库时拿不到 model_tags（那是摘要阶段才从正文抽的），bucket 只能是
+            # 「未归类」快照，此前每批都要人肉跑 backfill_bucket.py。摘要已就绪，
+            # 这里自动回填；--auto 无待回填时零写库零输出，不破坏下面的签名门禁。
+            # 位置必须在摘要/判定之后、签名比对之前：回填改了 bucket 要能被签名
+            # 捕获触发重建，且拿到的是摘要后的完整 model_tags 证据。
+            call("backfill_bucket.py", "--auto")
 
-            # 【2026-12-10 空转保护】上面 4 个前置脚本在无待办时都零写库
+            # 【2026-12-10 空转保护】上面 5 个前置脚本在无待办时都零写库
             # （model_classify「无需兜底」/ shadow_decision「跳过」/ redecide
-            # 「写库 0」/ topic「未变跳过」），所以此处签名是稳定的。若与上次
+            # 「写库 0」/ topic「未变跳过」/ backfill_bucket「--auto 无回填静默」），
+            # 所以此处签名是稳定的。若与上次
             # 成功重建一致、且无 needs_rebuild 标记，说明这一轮没有任何输入
             # 变化，跳过 67 卷 + 11.4MB 预览的重复重建，直接收工。
             # fail-safe：签名算不出 / 无基线 / 有重建标记 → 照常重建。
@@ -1214,6 +1335,9 @@ def run(args: argparse.Namespace) -> int:
             # 否则这一轮重建仍会把 decision 为空的新收藏过滤掉。
             call("shadow_decision.py", "--apply", "--only-unmarked")
             call("redecide_stale.py", "--apply", "--limit", "600")
+            # 【Q180】同收工分支：复核裁决可能把新条目放进卷，摘要阶段的
+            # model_tags 已就绪，顺手回填 bucket，避免 G38 口径漂移。
+            call("backfill_bucket.py", "--auto")
             # R20：裁决会改 keep/drop 与在库条数，画像卷必须同步刷
             rebuild_briefs()
             rc = call("build_kb.py", "--export")

@@ -15,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.hallucination import detect_text  # noqa: E402
+from core.store import is_human_approved  # noqa: E402
 
 DB = "config/state/catalog.sqlite3"
 
@@ -44,7 +45,10 @@ def main() -> int:
         # 机器规则不得冲销——否则每加一条黑名单，历史复核成果就被反复
         # 打回复核队列。实测 2026-12-11：36 条「用户复核通过」命中旧黑名单
         # 句（明镜/ming pao），全是当年人工看过拍板的，跳过。
-        if old == "clean" and "用户复核通过" in (r["halluc_note"] or ""):
+        # 2026-12-12 修：判定改用 store.is_human_approved 单一口径。
+        # 旧写法只匹配「用户复核通过」，而控制台/手机端通过写的是「复核通过」，
+        # 232 条人工通过里 28 条落在保护之外，下一次复扫就会被判回 suspect。
+        if old == "clean" and is_human_approved(r["halluc_note"]):
             skipped_reviewed += 1
             continue
         # 只收紧、不放宽。理由：detect_text 是**纯文本规则**，看不见纠错层
