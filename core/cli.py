@@ -51,6 +51,20 @@ def knowledge_dir() -> Path:
     return load_settings().knowledge_dir
 
 
+# 【P1 2026-12-14】其它平台的笔记根：只参与失效判定，不回写库。
+# B站笔记在 bilibili-kb/，由 scripts/bilibili_import.py 从字幕生成、转录脚本
+# 再补正文到库；md 是库的派生产物。把它当 upsert 源会用 md 的
+# source=bilibili-subtitle 盖掉库内 bilibili-whisper（丢溯源），所以只取 uid。
+# 加新平台时在这里加一行，并同步 scanned_platforms。
+def extra_note_roots() -> tuple[tuple[Path, str], ...]:
+    bili = knowledge_dir().parent / "bilibili-kb"
+    return ((bili, "bilibili"),) if bili.is_dir() else ()
+
+
+def scanned_platforms() -> tuple[str, ...]:
+    return ("douyin", "generic") + tuple(p for _, p in extra_note_roots())
+
+
 def ledger_path() -> Path:
     return load_settings().ledger_path
 
@@ -97,7 +111,9 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_rebuild(args: argparse.Namespace) -> int:
-    result = catalog.rebuild(DB_PATH, knowledge_dir())
+    result = catalog.rebuild(DB_PATH, knowledge_dir(),
+                             scanned_platforms=scanned_platforms(),
+                             extra_note_roots=extra_note_roots())
     _print({"status": "rebuilt", **result})
     return 0
 
@@ -282,7 +298,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
             ),
         )
 
-    index = catalog.rebuild(DB_PATH, knowledge_dir())
+    index = catalog.rebuild(DB_PATH, knowledge_dir(),
+                            scanned_platforms=scanned_platforms(),
+                            extra_note_roots=extra_note_roots())
     result = {
         "status": status,
         "promoted_count": payload.get("promoted_count", 0),
