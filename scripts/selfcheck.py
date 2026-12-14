@@ -3835,6 +3835,23 @@ def check_r35_render(conn) -> None:
         "夜间编排是无人值守入口：步骤失败不得中断整条链；"
         "不可逆的轮转删除必须显式 --rotate-apply；报告落 output/ 供查阅。",
     )
+    # R199：dry-run 口径 —— 预览必须连库查重，汇总三段式与实跑一致。
+    _ig199 = (ROOT / "scripts" / "ingest_generic.py").read_text(encoding="utf-8")
+    _is199 = (ROOT / "scripts" / "ingest_sources.py").read_text(encoding="utf-8")
+    check(
+        "Q199 dry-run 口径：预览连库查重（只读）+ 汇总三段式（将新增/已存在跳过/失败）",
+        # dry-run 分支里必须做只读查重（mode=ro），且查重在预览输出之前
+        "mode=ro" in _ig199
+        and "dry-run 预判" in _ig199
+        and 'state_holder["action"] = "skipped"' in _ig199
+        # 查重失败降级为预览（库不存在不阻塞）
+        and "except sqlite3.Error" in _ig199
+        # 汇总行区分 dry-run 与实跑口径
+        and "将新增" in _is199 and "已存在跳过" in _is199
+        and "dry-run 已连库查重" in _is199,
+        "dry-run 预览曾把已入库条目计入成功（实测预览 386 vs 实跑新增 220）；"
+        "修复后 dry-run 用只读连接查重，口径与实跑一致；库打不开时降级预览不阻塞。",
+    )
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",

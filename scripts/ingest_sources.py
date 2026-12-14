@@ -302,7 +302,12 @@ def ingest_sources(manifest_path: Path, args: argparse.Namespace) -> int:
             print(f"\nA17 增量打标跳过（守护会补跑）：{type(exc).__name__}: {exc}")
 
     print("\n=== 多平台导入汇总 ===")
-    print(f"总计 {len(rows)} 条记录｜成功 {ok}｜跳过 {skipped}｜失败 {failed}")
+    if args.dry_run:
+        # R199：dry-run 汇总改三段式口径——「将新增」才对应实跑的成功数。
+        print(f"总计 {len(rows)} 条记录｜**将新增 {ok}**｜已存在跳过 {skipped}｜"
+              f"失败 {failed}（dry-run 已连库查重，口径与实跑一致）")
+    else:
+        print(f"总计 {len(rows)} 条记录｜成功 {ok}｜跳过 {skipped}｜失败 {failed}")
     if failures:
         print("失败明细：")
         for line in failures:

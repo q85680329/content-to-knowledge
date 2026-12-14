@@ -234,10 +234,28 @@ def _persist(uid: str, platform: str, native_id: str, title: str, author: str,
     print(f"作者：{author or '（未知）'}　正文 {len(text)} 字　类型 {ctype}")
     print(f"uid：{uid}")
     if args.dry_run:
-        print("--- 正文预览 ---")
-        print(text[:300])
+        # 【R199 2026-12-14】dry-run 也要连库查重（只读连接），否则「成功 N」
+        # 把已入库条目也算进去——实测预览 386 vs 实跑新增 220，预览口径失真。
+        # 只读打开；库不存在/打不开不阻塞预览（按新条目预判）。
+        try:
+            ro = sqlite3.connect(f"file:{Path(args.db).as_posix()}?mode=ro",
+                                 uri=True, timeout=30)
+            try:
+                exists = ro.execute(
+                    "select 1 from items where uid = ?", (uid,)).fetchone()
+            finally:
+                ro.close()
+        except sqlite3.Error:
+            exists = None
+        if exists:
+            print("该来源已入库（dry-run 预判）→ 正式跑将跳过，不会覆盖已有摘要/纠错。")
+            if state_holder is not None:
+                state_holder["action"] = "skipped"
+        else:
+            print("--- 正文预览 ---")
+            print(text[:300])
         print("--- dry-run：未写入任何文件 or 数据库 ---")
-        if state_holder is not None:
+        if state_holder is not None and "action" not in state_holder:
             state_holder["action"] = "dry_run"
         return 0
 
