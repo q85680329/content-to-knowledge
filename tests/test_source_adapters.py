@@ -280,6 +280,49 @@ def test_wxfav_falls_back_to_text_field(tmp_path: Path):
     assert LONG.strip() in doc.text and doc.title == "无md"
 
 
+def test_wxfav_public_article_body_from_blocks(tmp_path: Path):
+    """公众号文章（type=5）正文挂在 blocks：md/text 皆空时也要取到正文。
+
+    对齐 Moect core/favorites.py::export_favorites —— 勾选联网保存后
+    ``item['blocks'].extend(article)``。只导出了 data.json 或 md 仅标题时，
+    blocks 是公众号正文的唯一来源；notice 提示不应当成正文。
+    """
+    ex = _make_wxfav_export(tmp_path)
+    item = {
+        "id": "300", "title": "一篇公众号文章", "type": 5,
+        "type_name": "链接 / 文章", "source": "某公众号",
+        "link": "https://mp.weixin.qq.com/s/abc300", "markdown": "",
+        "text": "",
+        "blocks": [
+            {"kind": "text", "text": LONG},
+            {"kind": "text", "text": "第一段小标题", "children": [
+                {"kind": "text", "text": "嵌套的正文段落"},
+            ]},
+            {"kind": "notice", "notice": "未勾选联网保存正文"},
+        ],
+    }
+    doc = sa.doc_from_wechat_favorite(item, ex)
+    assert doc.title == "一篇公众号文章"
+    assert doc.seed == "wxfav:300"
+    assert doc.url == "https://mp.weixin.qq.com/s/abc300"
+    assert LONG.strip() in doc.text
+    assert "嵌套的正文段落" in doc.text
+    assert "未勾选联网保存正文" not in doc.text  # notice 不是正文
+    assert doc.media_kind == "article"
+
+
+def test_wxfav_md_wins_over_blocks(tmp_path: Path):
+    """md 有正文时优先用 md，不被 blocks 覆盖（保持既有行为）。"""
+    ex = _make_wxfav_export(tmp_path)
+    item = {
+        "id": "301", "title": "how-to", "markdown": "Markdown/100_如何本地提纯知识.md",
+        "text": "", "blocks": [{"kind": "text", "text": "blocks里的另一段"}],
+    }
+    doc = sa.doc_from_wechat_favorite(item, ex)
+    assert LONG.strip() in doc.text
+    assert "blocks里的另一段" not in doc.text
+
+
 def test_ingest_sources_wxfav_end_to_end(tmp_path: Path):
     ex = _make_wxfav_export(tmp_path)
     db = tmp_path / "catalog.sqlite3"

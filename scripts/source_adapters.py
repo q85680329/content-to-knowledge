@@ -17,7 +17,8 @@ Q184 守卫锁住（单一写库入口 store.upsert_item、幂等、dry-run）�
 - wps：WPS/本地办公文件（docx/xlsx/pdf/pptx/ofd/rtf/图片…），复用
   ingest_wps.py 已有的 14 种解析器；
 - wechat_fav：微信「收藏」的 Moect 导出目录（data.json + Markdown/*.md），
-  只读本地导出文件，不碰微信数据库/登录态；
+  只读本地导出文件，不碰微信数据库/登录态；公众号文章正文优先取 md，
+  缺失时回退 data.json 的 blocks（联网保存的正文挂在这里）；
 - web / note / image：网页 URL、纯文字、单张图片。
 
 **统一的 SourceDoc 字段**
@@ -447,9 +448,39 @@ def _wxfav_markdown_body(md_path: Path) -> tuple[str, str, str]:
     return clean_body("\n".join(kept)), title, source
 
 
-def doc_from_wechat_favorite(item: dict, export_dir: Path) -> SourceDoc:
-    """Moect 收藏单条 → SourceDoc（正文优先取 md 文件，回退 item['text']）。
+def _wxfav_blocks_text(blocks) -> str:
+    """从 Moect data.json 的 blocks 递归提取正文（公众号联网正文的兜底来源）。
 
+    依据 Moect core/favorites.py::export_favorites：公众号文章（type=5，
+    ``mp.weixin.qq.com``）勾选「联网保存正文」后，正文经
+    ``item['blocks'].extend(article)`` 挂到 blocks；逐条 md 也是由这些 block
+    拼出来的。正常导出时 md 已含正文，但若只拷了 data.json、或 md 为空/缺失，
+    blocks 就是正文的唯一来源。这里只取 text/title 字段、跳过 notice 提示，
+    只读导出文件里的结构化字段，不碰微信库。
+    """
+    parts: list[str] = []
+
+    def walk(nodes) -> None:
+        if not isinstance(nodes, list):
+            return
+        for block in nodes:
+            if not isinstance(block, dict):
+                continue
+            for key in ("title", "text"):
+                val = block.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+            walk(block.get("children"))
+
+    walk(blocks)
+    return "\n".join(parts)
+
+
+def doc_from_wechat_favorite(item: dict, export_dir: Path) -> SourceDoc:
+    """Moect 收藏单条 → SourceDoc。
+
+    - 正文优先级：md 文件 → item['text'] → item['blocks'] 递归文本。
+      公众号文章勾选「联网保存正文」时正文挂在 blocks，前两者为空也不丢；
     - 幂等 seed 用微信收藏 id（账号内稳定），同收藏重复导出仍是同一 uid；
     - 原链接来自 item['link']；标题/来源优先 md，回退 item 字段；
     - md 相对路径做了目录穿越校验，只读导出目录内的文件。
@@ -472,6 +503,10 @@ def doc_from_wechat_favorite(item: dict, export_dir: Path) -> SourceDoc:
     if not text:
         # md 缺失/为空时回退结构化 text 字段
         text = clean_body(str(item.get("text", "") or ""))
+    if not text:
+        # 公众号文章正文挂在 blocks（勾选联网保存时）：md/text 都空则从这里取，
+        # 避免「只导出了 data.json」或「md 仅标题」时丢正文。
+        text = clean_body(_wxfav_blocks_text(item.get("blocks")))
     if not text:
         raise ValueError(f"收藏 {fid} 无正文（导出时可勾选联网保存公众号正文）")
     link = str(item.get("link", "") or "").strip()

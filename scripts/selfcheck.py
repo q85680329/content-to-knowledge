@@ -3643,6 +3643,9 @@ def check_r35_render(conn) -> None:
         and 'seed=f"wxfav:{fid}"' in _sa189
         and "is_relative_to(export_dir.resolve())" in _sa189  # 路径越界校验
         and "def _wxfav_markdown_body" in _sa189
+        and "def _wxfav_blocks_text" in _sa189          # 公众号正文 blocks 兜底
+        and '_wxfav_blocks_text(item.get("blocks"))' in _sa189
+        and 'for key in ("title", "text")' in _sa189    # 不把 notice 当正文
         and "wechat_fav" in _isrc189
         and "sa.wechat_fav_items(path)" in _isrc189
         and "favorite.db" not in _sa189  # 不碰微信加密库
