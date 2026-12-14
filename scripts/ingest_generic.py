@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import sqlite3
 import sys
@@ -214,7 +215,9 @@ def make_note(uid: str, native_id: str, title: str, author: str,
     ])
 
 
-def ingest(args: argparse.Namespace) -> int:
+def ingest(args: argparse.Namespace, platform_override: str | None = None,
+           state_holder: dict | None = None) -> int:
+    """state_holder 仅供批量入口回读「本次是新建还是跳过」，不影响返回值语义。"""
     if args.kind == "url":
         text, auto_title, author, ctype = fetch_url(args.target)
         platform = "web"
@@ -226,6 +229,11 @@ def ingest(args: argparse.Namespace) -> int:
         platform = "file"
         source_url = path.as_uri()
         seed = f"{path}|{text}"
+
+    # 【P2 2026-12-14】批量导入可指定平台前缀（wechat/bookmark/xiaohongshu）。
+    # 单条 url/file 不传此参数时行为完全不变；uid=platform:hash，平台不同天然隔离。
+    if platform_override:
+        platform = platform_override.strip() or platform
 
     if len(text) < args.min_chars:
         raise ValueError(f"正文只有 {len(text)} 字（低于 --min-chars {args.min_chars}），疑似抓取失败")
@@ -245,6 +253,8 @@ def ingest(args: argparse.Namespace) -> int:
         print("--- 正文预览 ---")
         print(text[:300])
         print("--- dry-run：未写入任何文件 or 数据库 ---")
+        if state_holder is not None:
+            state_holder["action"] = "dry_run"
         return 0
 
     conn = sqlite3.connect(args.db, timeout=30)
@@ -252,6 +262,8 @@ def ingest(args: argparse.Namespace) -> int:
     if exists:
         conn.close()
         print("该来源已入库，跳过（不会覆盖已有摘要/纠错）。")
+        if state_holder is not None:
+            state_holder["action"] = "skipped"
         return 0
 
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -261,19 +273,29 @@ def ingest(args: argparse.Namespace) -> int:
         encoding="utf-8",
     )
     try:
-        conn.execute(
-            """insert into items
-               (uid, platform, native_id, title, author, observed_at, source_url,
-                bucket, transcript_status, transcript_len, note_path, source,
-                first_seen, last_seen, media_kind, image_urls, ocr_text,
-                image_ocr_status, cover_url, play_urls, play_urls_at,
-                keyframe_status, keep_status, keep_score, keep_reason)
-               values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (uid, platform, native_id, title, author, now, source_url,
-             args.bucket or "未归类", "ok", len(text), str(note_path),
-             f"generic-{platform}", now, now, "article", "", "", "done", "",
-             "", "", "", "keep", 10, "用户主动导入，跳过抖音价值过滤"),
-        )
+        # 【2026-12-14】写 items 只走 store.upsert_item 单一入口：
+        # 原先手写 25 列 INSERT，其中 play_urls/play_urls_at/keyframe_status 等
+        # 是生产库历史迁移加的列、SCHEMA 基础表没有 → 全新库部署直接失败
+        # （pytest 新库实测 "no column named play_urls"）。upsert_item 只写
+        # SCHEMA 核心 17 列，靠 store.connect 的迁移兼容，是采集/sync/rebuild
+        # 共用的唯一写库入口，不再维护第二套列清单。
+        store.upsert_item(conn, {
+            "uid": uid, "platform": platform, "native_id": native_id,
+            "title": title, "author": author, "observed_at": now,
+            "source_url": source_url, "bucket": args.bucket or "未归类",
+            "transcript_status": "ok", "transcript_len": len(text),
+            "note_path": str(note_path), "source": f"generic-{platform}",
+            "media_kind": "article", "image_urls": "", "ocr_text": "",
+        })
+        # 用户主动导入：直接 keep，跳过抖音价值过滤。
+        # keep_* 三列是生产库历史迁移列、基础 SCHEMA 没有（实测新库缺列），
+        # 条件写入以兼容全新部署，不因为缺列让整条导入失败。
+        _item_cols = {r[1] for r in conn.execute("pragma table_info(items)")}
+        if "keep_status" in _item_cols:
+            conn.execute(
+                "update items set keep_status='keep', keep_score=10, keep_reason=? where uid=?",
+                ("用户主动导入，跳过抖音价值过滤", uid),
+            )
         store.save_transcript(
             conn, uid=uid, native_id=native_id, text=text, duration=0,
             model="generic-import", status="ok", halluc_status="clean",
@@ -294,7 +316,86 @@ def ingest(args: argparse.Namespace) -> int:
     conn.close()
     print(f"已入库：{uid}；笔记：{note_path}")
     print("后续由守护自动摘要 → 抽检 → 进卷；本脚本不直接上传 ima。")
+    if state_holder is not None:
+        state_holder["action"] = "ingested"
     return 0
+
+
+def ingest_batch(args: argparse.Namespace) -> int:
+    """从 manifest.json 批量导入（P2 多平台归拢的批量入口）。
+
+    manifest 是一个 JSON 数组，每条至少 kind + target，可选 platform/title/author/bucket：
+      [
+        {"kind":"file", "target":"导出/公众号/文章1.md", "platform":"wechat", "bucket":"AI与编程"},
+        {"kind":"url",  "target":"https://...", "platform":"bookmark", "title":"..."}
+      ]
+
+    设计要点（沿用项目既有铁律）：
+    - 逐条独立提交：一条坏（抓取失败/正文过短/重复）不影响其余，最后汇总成功/跳过/失败；
+    - 复用单条 ingest()，不重写落库逻辑，避免两套口径；
+    - --dry-run 全程只预览不写，出报告先给用户核对条数与标题。
+    """
+    manifest = Path(args.manifest).expanduser().resolve()
+    if not manifest.is_file():
+        raise ValueError(f"清单文件不存在：{manifest}")
+    try:
+        rows = json.loads(manifest.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"清单不是合法 JSON：{exc}") from exc
+    if not isinstance(rows, list):
+        raise ValueError("清单必须是 JSON 数组")
+
+    ok = skipped = failed = 0
+    failures: list[str] = []
+    for idx, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            failed += 1
+            failures.append(f"[{idx}] 不是对象：{row!r}")
+            continue
+        kind = str(row.get("kind", "")).strip()
+        target = str(row.get("target", "")).strip()
+        if kind not in ("url", "file") or not target:
+            failed += 1
+            failures.append(f"[{idx}] kind 必须是 url/file 且 target 非空：{row!r}")
+            continue
+        # 构造与单条子命令同形的 Namespace，复用 ingest()。
+        item_args = argparse.Namespace(
+            kind=kind, target=target,
+            title=str(row.get("title", "") or ""),
+            author=str(row.get("author", "") or ""),
+            bucket=str(row.get("bucket", "") or ""),
+            min_chars=args.min_chars, dry_run=args.dry_run,
+            db=args.db, note_dir=args.note_dir,
+        )
+        platform = str(row.get("platform", "") or "").strip()
+        print(f"\n=== [{idx}/{len(rows)}] {kind} {target}  platform={platform or '(按kind推导)'} ===")
+        state: dict[str, str] = {}
+        try:
+            rc = ingest(item_args, platform_override=platform or None, state_holder=state)
+            action = state.get("action", "ingested")
+            if rc != 0:
+                failed += 1
+                failures.append(f"[{idx}] {target} 返回码 {rc}")
+            elif action == "skipped":
+                skipped += 1
+            else:
+                ok += 1  # dry-run 也是 action=ingested 的默认路径，计入预览成功数
+        except (ValueError, urllib.error.URLError, OSError) as exc:
+            failed += 1
+            failures.append(f"[{idx}] {target}：{type(exc).__name__}: {exc}")
+        except Exception as exc:  # 单条崩了不能拖垮整批
+            failed += 1
+            failures.append(f"[{idx}] {target}：未预期 {type(exc).__name__}: {exc}")
+
+    print("\n=== 批量导入汇总 ===")
+    print(f"总计 {len(rows)} 条｜成功 {ok}｜跳过 {skipped}｜失败 {failed}")
+    if failures:
+        print("失败明细：")
+        for line in failures:
+            print(f"  - {line}")
+    if args.dry_run:
+        print("（dry-run：以上均未真正写入）")
+    return 0 if failed == 0 else 3
 
 
 def main() -> int:
@@ -310,8 +411,18 @@ def main() -> int:
         p.add_argument("--dry-run", action="store_true", help="只看不写")
         p.add_argument("--db", default=str(DB), help="数据库路径（调试用）")
         p.add_argument("--note-dir", default=str(NOTE_DIR), help="笔记目录（调试用）")
+
+    pb = sub.add_parser("batch", help="从 manifest.json 批量导入（多平台归拢）")
+    pb.add_argument("manifest", help="JSON 清单路径，数组，每条含 kind/target，可选 platform/title/author/bucket")
+    pb.add_argument("--min-chars", type=int, default=120, help="正文最少字数，默认 120")
+    pb.add_argument("--dry-run", action="store_true", help="只看不写，出报告先核对")
+    pb.add_argument("--db", default=str(DB), help="数据库路径（调试用）")
+    pb.add_argument("--note-dir", default=str(NOTE_DIR), help="笔记目录（调试用）")
+
     args = ap.parse_args()
     try:
+        if args.kind == "batch":
+            return ingest_batch(args)
         return ingest(args)
     except (ValueError, urllib.error.URLError, OSError) as exc:
         print(f"导入失败：{exc}")

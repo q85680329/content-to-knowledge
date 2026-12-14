@@ -30,7 +30,22 @@ create table if not exists items (
     last_seen       text not null default '',
     media_kind      text not null default '',
     image_urls      text not null default '',
-    ocr_text        text not null default ''
+    ocr_text        text not null default '',
+    -- 【2026-12-14 schema 对齐】以下 6 列历史上由临时脚本直接 ALTER 加进生产库
+    -- （12-04 sweep_play_urls 加 play_urls/play_urls_at，其余同类），从未登记
+    -- 进本 SCHEMA 与迁移队列。后果：生产库 34 列、按本图纸建的新库只有 28 列，
+    -- 但两边 user_version 都是 16 —— 版本号说"一致"，结构其实分叉，全新部署
+    -- 一跑关键帧/复核/播放地址就报 "no such column"。此处按生产库原样补登记
+    -- （类型/默认值逐字一致，不加 NOT NULL），下方 MIGRATIONS 负责补齐存量
+    -- 缺列库。不升 SCHEMA_VERSION：这不是新列，是把既有实物补进图纸；升版本
+    -- 反而会触发守护进程拿旧版本号回写 user_version（generate_video_keyframes.py
+    -- 头注释记录过该竞态）。
+    play_urls       text default '',
+    play_urls_at    text default '',
+    keyframe_status text default '',
+    keep_status     text default '',
+    keep_score      integer default -1,
+    keep_reason     text default ''
 );
 create unique index if not exists idx_items_platform on items(platform, native_id);
 create index if not exists idx_items_bucket on items(bucket);
@@ -120,7 +135,14 @@ create table if not exists summaries (
     source_len  integer not null default 0,
     status      text not null default 'ok',
     error       text not null default '',
-    created_at  text not null default ''
+    created_at  text not null default '',
+    -- 【2026-12-14 schema 对齐】忠实度三列历史上由脚本直接 ALTER 进生产库，
+    -- 同样没登记图纸与迁移（2026-12-14 全新部署演练中建卷报 "no such column:
+    -- s.faith_status" 才暴露）。按生产库原样登记：faith_note_history 是 NOT NULL，
+    -- 其余两列可空，逐字一致。下方 MIGRATIONS 负责补齐存量缺列库。
+    faith_status       text default '',
+    faith_note         text default '',
+    faith_note_history text not null default ''
 );
 create index if not exists idx_summaries_status on summaries(status);
 
@@ -194,6 +216,31 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
      "alter table summaries add column attempts integer not null default 0"),
     ("transcripts", "polish_attempts",
      "alter table transcripts add column polish_attempts integer not null default 0"),
+    # 【2026-12-14 schema 对齐】与上方 SCHEMA 新增的 6 列配套。存量库（包括按
+    # 旧图纸建出来、user_version 已盖到 16 的"新库"）executescript(SCHEMA) 里的
+    # create table if not exists 不会补列，靠这里逐列检查补齐；生产库已有列则
+    # 整批跳过。不用 VERSIONED_MIGRATIONS：那套按 user_version 判断，缺列库的
+    # 版本号恰好也是 16，版本化迁移永远不会执行它。
+    ("items", "play_urls",
+     "alter table items add column play_urls text default ''"),
+    ("items", "play_urls_at",
+     "alter table items add column play_urls_at text default ''"),
+    ("items", "keyframe_status",
+     "alter table items add column keyframe_status text default ''"),
+    ("items", "keep_status",
+     "alter table items add column keep_status text default ''"),
+    ("items", "keep_score",
+     "alter table items add column keep_score integer default -1"),
+    ("items", "keep_reason",
+     "alter table items add column keep_reason text default ''"),
+    # 2026-12-14 全新部署演练暴露：summaries 的忠实度三列同样未登记，
+    # 新库建卷时 build_kb 的 "no such column: s.faith_status" 直接中断。
+    ("summaries", "faith_status",
+     "alter table summaries add column faith_status text default ''"),
+    ("summaries", "faith_note",
+     "alter table summaries add column faith_note text default ''"),
+    ("summaries", "faith_note_history",
+     "alter table summaries add column faith_note_history text not null default ''"),
 )
 
 # Q82（2026-12-05）：schema 版本号与版本化迁移队列。
@@ -202,7 +249,7 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
 # 注意：改表走 VERSIONED（SQLite 无 add column if not exists，同一条
 # alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 # Q79（2026-12-05）：跨进程联动标记。复核裁决（keep/drop/redo）后置位
 # needs_rebuild，守护轮末读到即重建知识库卷，裁决结果 1 小时内进交付卷。
@@ -390,6 +437,13 @@ VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
     # 重判**。这一列存判定时的证据指纹；守护每轮比对，变了才重判（毫秒级、
     # 不调 LLM），证据不变就绝不动 `decided_at`。
     (15, "alter table items add column evidence_fp text not null default ''"),
+    # —— v16（2026-12-12）：控制台 /api/review 提速 ——
+    # summaries / transcripts 此前只有 status 索引、没有 uid 索引，复核队列
+    # 的 join（s.uid=i.uid / t.uid=i.uid）每次都对这两张表全表扫，一次
+    # suspect_page 要扫 6 遍（实测单条 count 0.16s）。uid 是 join 键，
+    # 补索引后 join 走查找；与既有 idx_*_uid（ima_items 同款）命名对齐。
+    (16, "create index if not exists idx_summaries_uid on summaries(uid)"),
+    (16, "create index if not exists idx_transcripts_uid on transcripts(uid)"),
 )
 
 
@@ -1112,6 +1166,27 @@ def clear_needs_rewrite(conn: sqlite3.Connection, uid: str) -> None:
     conn.commit()
 
 
+def prune_stale_needs_rewrite(conn: sqlite3.Connection) -> int:
+    """清掉「不进卷」条目的重写标记，返回清掉的条数（R74，2026-12-12）。
+
+    病根：needs_rewrite 打标时不看归卷，之后条目失效（gone_at）或被排除
+    （excluded）后标记残留——claim_rewrites/count_rewrites 按进卷口径不会
+    认领它们，但质量页「待重写」是全库口径，于是 2 条已取消收藏的条目
+    永远挂在待办列表上，人点「重写」也是白做。
+
+    与 claim_rewrites 的进卷口径不矛盾：那边是「能不能重写」，这边是
+    「该不该挂着」。不进卷 = 用户永远看不到重写结果 = 待办失去意义。
+    清标记不改摘要本身（faith_status/summary 原样），条目若哪天重新进卷、
+    忠实度抽检再判 suspect 时 mark_needs_rewrite 会重新打标，无信息损失。
+    """
+    cur = conn.execute(
+        f"update summaries set needs_rewrite=0, rewrite_attempts=0 "
+        f"where needs_rewrite=1 and uid not in "
+        f"(select i.uid from items i where {in_volume_where('i')})"
+    )
+    return cur.rowcount
+
+
 # 重写候选的**唯一口径**：认领（claim_rewrites）、计数（count_rewrites）、
 # 守护触发器（pipeline_daemon.count_pending_rewrite）必须共用这一句。
 # 历史上这三处各写各的，导致「标记了但没人取」和「取到了但触发器不看」两种断链。
@@ -1183,6 +1258,42 @@ FAITH_PENDING_WHERE = f"""
     and (coalesce(t.chars, 0) > 0
          or length(coalesce(i.ocr_text, '')) >= 20)
 """
+
+# 待复核队列的**唯一** JOIN 口径（控制台 / 首页快照 / 云端上报共用）。
+#
+# 2026-12-12 统一：此前控制台按 `keep_status != 'drop'` 取数，首页快照按
+# `in_volume_where()` 取数。A17 之后 keep_status 只是采集期残留（实测全库
+# 1020 条 core/keep 条目 keep_status='drop'），两套口径实测 24 vs 13——用户
+# 把队列里的条目全点完，首页仍显示 24，永远清不到 0。
+#
+# 只认「进卷」：core/keep、review/hold 两类用户都读得到；asset 不进主卷
+# （与 FAITH_PENDING 同理，质检/复核盯素材只会产生做不完的假待办）；
+# excluded 与 gone 由 in_volume_where 一并排除。
+#
+# 依赖别名：i（items）、s（summaries，status='ok'）、t（transcripts，status='ok'）。
+REVIEW_PENDING_JOINED_WHERE = f"""
+    {in_volume_where("i")}
+    and (s.faith_status = 'suspect' or t.halluc_status = 'suspect')
+"""
+
+# 人工复核「通过」的落库标记（唯一来源）。
+#
+# 写入方只有一个：apply_review_decisions.apply_local(keep) —— 摘要写
+# summaries.faith_note、转录写 transcripts.halluc_note。历史数据里存在
+# 「用户复核通过」的长写法，它本身包含「复核通过」，因此一个标记即可覆盖两种；
+# 不要再为长写法单开一条常量（两处表述必然漂移）。
+#
+# 为什么必须有它：机器复扫（rescan_hallucination / 新增黑名单句）会把
+# clean 判回 suspect。若不复扫前查这个标记，用户点完「通过」的条目会在下次
+# 复扫时重新进队列——「完成一条后续不再提醒」就不成立。
+# 实测 2026-12-12：232 条人工通过里 28 条会被现码规则重判 suspect，
+# 而旧实现只认「用户复核通过」，这 28 条全在保护之外。
+HUMAN_APPROVE_MARK = "复核通过"
+
+
+def is_human_approved(*notes: str | None) -> bool:
+    """任一备注含人工通过标记，即视为人工终审通过。"""
+    return any(HUMAN_APPROVE_MARK in (n or "") for n in notes)
 
 _REWRITE_WHERE = (
     "s.needs_rewrite = 1 "
