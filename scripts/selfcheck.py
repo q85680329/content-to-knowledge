@@ -3726,6 +3726,46 @@ def check_r35_render(conn) -> None:
         "存量刷新必须默认 dry-run、写前备份、只补显著更好的正文、"
         "只写 transcripts 与摘要待重写标记，不碰四态/ima。",
     )
+    # R193/R194/R195（2026-12-14）：三类新输入——Obsidian 收件箱 / 手机速记 /
+    # 公司数据报表。守卫钉住：都经统一 note/SourceDoc 落库链、独立 platform
+    # 命名空间、media_kind 仍 article；速记有长度上限与 token 鉴权；报表只读
+    # 本地文件不联网；三处都不碰四态/ima。
+    _sa193 = (ROOT / "scripts" / "source_adapters.py").read_text(encoding="utf-8")
+    _ig193 = (ROOT / "scripts" / "ingest_sources.py").read_text(encoding="utf-8")
+    _cs194 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
+    check(
+        "Q193 Obsidian 收件箱：frontmatter 稳定 id + 独立命名空间 + 不碰 ima",
+        "def parse_frontmatter" in _sa193
+        and "def doc_from_obsidian_file" in _sa193
+        and '"obsidian": "obsidian"' in _sa193
+        and 'seed=f"obsidian:{ident}"' in _sa193
+        and '"obsidian", "report"' in _ig193
+        and "kind == \"obsidian\"" in _ig193
+        and "ima_items" not in _sa193,
+        "Obsidian 手写笔记必须按 frontmatter id 稳定幂等，platform 独立，"
+        "只产出 SourceDoc 走统一落库，不写 ima。",
+    )
+    check(
+        "Q194 手机速记：token 鉴权 + 长度上限 + 统一 note 落库 + 不碰四态/ima",
+        "def quick_note" in _cs194
+        and 'path == "/api/quicknote"' in _cs194
+        and "if not _token_ok(self):" in _cs194
+        and "len(text) > 20000" in _cs194
+        and "_sa.doc_from_note" in _cs194
+        and "_ig.ingest_doc" in _cs194
+        and "keep_status" not in _cs194.split("def quick_note")[1].split("return {")[0],
+        "速记接口必须带 console token、限长、走 note 适配器 + ingest_doc 落库，"
+        "不直接改四态/ima。",
+    )
+    check(
+        "Q195 数据报表：独立 report 命名空间 + 本地解析不联网 + 不碰 ima",
+        "def doc_from_report_file" in _sa193
+        and '"report": "report"' in _sa193
+        and 'seed=f"report:{path.resolve()}"' in _sa193
+        and "kind == \"report\"" in _ig193
+        and "urllib.request.urlopen" not in _sa193.split("def doc_from_report_file")[1].split("# ---")[0],
+        "公司报表解析必须复用本地 WPS 解析器、platform 独立、不联网、不写 ima。",
+    )
     # Q177（R111）：两处「静默错误」——告警页把自检通过行误判成 fail、
     # 任务缓存多线程竞态写回旧数据。两者都不报 ERROR，只能靠静态断言守。
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")

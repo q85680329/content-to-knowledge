@@ -437,6 +437,44 @@ def decide(uid: str, decision: str) -> bool:
     return ard.apply_local(uid, decision)
 
 
+def quick_note(text: str, *, title: str = "", bucket: str = "",
+               client_id: str = "", db: str = "", note_dir: str = "") -> dict:
+    """手机/网页速记 → 走统一 note 适配器 + ingest_doc 落库（R194）。
+
+    - client_id 非空时作为 seed，保证手机重复提交同一条不会建重复条目；
+      留空则按正文前 500 字幂等（与 note 适配器一致）。
+    - 不联网、不碰四态、不碰 ima；写成功只回 uid，摘要由守护处理。
+    """
+    text = str(text or "").strip()
+    if len(text) < 4:
+        raise BadRequest("速记内容太短（至少 4 个字）")
+    if len(text) > 20000:
+        raise BadRequest("速记内容过长（上限 2 万字）")
+    import argparse as _ap
+    import source_adapters as _sa
+    import ingest_generic as _ig
+    import tag_topics as _tt
+    doc = _sa.doc_from_note(text, str(title or ""))
+    if client_id:
+        doc.seed = f"quicknote:{str(client_id).strip()[:200]}"
+    args = _ap.Namespace(
+        kind="generic", title=str(title or ""), author="",
+        bucket=str(bucket or "随手记") or "随手记", min_chars=4,
+        dry_run=False, db=db or str(ROOT / "config" / "state" / "catalog.sqlite3"),
+        note_dir=note_dir or str(ROOT / "generic-kb"),
+    )
+    state: dict[str, str] = {}
+    _ig.ingest_doc(doc, args, state_holder=state)
+    uid = f"{doc.platform}:{__import__('hashlib').sha256(doc.seed.encode('utf-8')).hexdigest()[:16]}"
+    try:
+        conn = sqlite3.connect(args.db, timeout=30)
+        _tt.tag_one(conn, uid, doc.title, doc.text, dry_run=False)
+        conn.close()
+    except Exception as exc:  # 分类是附加能力，失败不影响速记落库
+        log(f"quicknote 分类跳过：{exc}")
+    return {"ok": True, "uid": uid, "action": state.get("action", "ingested")}
+
+
 def decide_batch(uids: list[str], decision: str) -> dict:
     if decision not in ("keep", "drop", "redo"):
         raise BadRequest("decision 必须是 keep、drop 或 redo")
@@ -1744,6 +1782,19 @@ class Handler(BaseHTTPRequestHandler):
                 if not _token_ok(self):
                     return
                 res = run_action(str(body.get("action", "")))
+                if res.get("ok"):
+                    invalidate_caches()
+                self._json(res)
+                return
+            if path == "/api/quicknote":
+                if not _token_ok(self):
+                    return
+                res = quick_note(
+                    str(body.get("text", "")),
+                    title=str(body.get("title", "") or ""),
+                    bucket=str(body.get("bucket", "") or ""),
+                    client_id=str(body.get("client_id", "") or ""),
+                )
                 if res.get("ok"):
                     invalidate_caches()
                 self._json(res)

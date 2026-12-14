@@ -66,7 +66,36 @@ PLATFORM_BY_KIND = {
     "web": "web",
     "note": "note",
     "image": "image",
+    "obsidian": "obsidian",  # Obsidian 收件箱手写笔记（R193）
+    "report": "report",      # 公司数据报表 xlsx/csv（R195）
 }
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    """解析 YAML frontmatter 的标量字段，返回 (字段字典, 去掉头部的正文)。
+
+    不引第三方 YAML（沿用 _strip_frontmatter 的极简口径），新增支持
+    id / bucket / source / tags / created 等收件箱字段。标量只取单行、
+    去掉配对引号；数组/多行值保持原样字符串，交给调用方按需处理。
+    """
+    fields: dict[str, str] = {}
+    if not text.startswith("---"):
+        return fields, text
+    lines = text.split("\n")
+    if lines[0].strip() != "---":
+        return fields, text
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:
+        return fields, text
+    for line in lines[1:end]:
+        m = re.match(r"\s*([A-Za-z_][\w-]*)\s*[:：]\s*(.*?)\s*$", line)
+        if not m:
+            continue
+        key, val = m.group(1).lower(), m.group(2).strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        fields[key] = val
+    return fields, "\n".join(lines[end + 1:]).strip()
 
 
 @dataclass
@@ -515,6 +544,67 @@ def doc_from_wechat_favorite(item: dict, export_dir: Path) -> SourceDoc:
         url=link, platform=PLATFORM_BY_KIND["wechat_fav"],
         seed=f"wxfav:{fid}",  # 稳定幂等；与 web/wechat 命名空间分开
         extra={"fav_id": fid, "type_name": str(item.get("type_name", "") or "")},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Obsidian 收件箱笔记 / 公司数据报表（R193 / R195）
+# ---------------------------------------------------------------------------
+def doc_from_obsidian_file(path: Path, *, root: Path | None = None) -> SourceDoc:
+    """Obsidian 手写 .md → SourceDoc。
+
+    frontmatter 约定（都可选）：
+      id: 稳定标识 → seed=obsidian:<id>；不填则用相对路径。
+      title / author / bucket / source：常规覆盖字段。
+      tags: 逗号分隔标签，写入 extra['tags'] 供主题标注参考。
+    """
+    if path.suffix.lower() not in MD_EXTS:
+        raise ValueError(f"Obsidian 笔记需 .md/.txt，收到 {path.suffix or '(无)'}")
+    text = read_text_file(path)
+    fields, body = parse_frontmatter(text)
+    body = clean_body(body)
+    if not body:
+        raise ValueError("Obsidian 笔记正文为空")
+    ident = (fields.get("id") or "").strip()
+    if not ident:
+        try:
+            ident = str(path.relative_to(root)) if root else str(path.resolve())
+        except ValueError:
+            ident = str(path.resolve())
+    tags = [t.strip() for t in re.split(r"[,，]", fields.get("tags", "")) if t.strip()]
+    return SourceDoc(
+        text=body,
+        title=(fields.get("title") or "").strip() or path.stem,
+        author=(fields.get("author") or "").strip(),
+        url=(fields.get("source") or fields.get("url") or "").strip() or path.resolve().as_uri(),
+        platform=PLATFORM_BY_KIND["obsidian"],
+        seed=f"obsidian:{ident}",
+        extra={"bucket": (fields.get("bucket") or "").strip(), "tags": tags},
+    )
+
+
+def doc_from_report_file(path: Path, *, parsers: dict | None = None) -> SourceDoc:
+    """公司数据报表 xlsx/xls/csv → SourceDoc（R195）。
+
+    表格结构化解析复用 ingest_wps 的 PARSERS（已是 Markdown 表格），
+    platform/report 独立命名空间，避免和云端 WPS 收藏混淆。
+    """
+    ext = path.suffix.lower()
+    if ext not in {".xlsx", ".xls", ".csv"}:
+        raise ValueError(f"报表仅支持 xlsx/xls/csv，收到 {ext or '(无)'}")
+    if parsers is None:
+        parsers = _load_wps_parsers()
+    parse = parsers.get(ext)
+    if parse is None:
+        raise ValueError(f"报表解析器缺失：{ext}")
+    text = clean_body(parse(path))
+    if not text or text.startswith("["):
+        raise ValueError(f"报表无可入库内容：{text[:80]}")
+    return SourceDoc(
+        text=text, title=path.stem,
+        url=path.resolve().as_uri(),
+        platform=PLATFORM_BY_KIND["report"],
+        seed=f"report:{path.resolve()}",
     )
 
 

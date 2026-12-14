@@ -55,7 +55,11 @@ import tag_topics  # noqa: E402
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 NOTE_DIR = ROOT / "generic-kb"
 
-KINDS = ("bookmark", "wechat", "wechat_fav", "xhs", "wps", "web", "note", "image")
+KINDS = ("bookmark", "wechat", "wechat_fav", "xhs", "wps", "web", "note", "image",
+         "obsidian", "report")
+
+# Obsidian 收件箱：扫描目录里的 .md/.txt，按 frontmatter 生成清单条目。
+OBSIDIAN_MD_EXTS = {".md", ".markdown", ".txt"}
 # wps 目录展开时复用 ingest_wps 解析器，按扩展名白名单过滤。
 WPS_DIR_EXTS = {".docx", ".xlsx", ".xls", ".pptx", ".pdf", ".html", ".htm",
                 ".ofd", ".doc", ".png", ".jpg", ".jpeg", ".zip", ".csv", ".rtf"}
@@ -148,6 +152,43 @@ def _docs_for_row(row: dict, parsers: dict | None) -> list[sa.SourceDoc]:
             return docs
         return [sa.doc_from_office_file(path, parsers=parsers)]
 
+    if kind == "obsidian":
+        # 收件箱目录：递归 .md/.txt；单文件也支持。root 用相对路径做稳定 seed。
+        files = ([path] if path.is_file() else sorted(
+            p for p in path.rglob("*")
+            if p.is_file() and p.suffix.lower() in sa.MD_EXTS and not p.name.startswith(".")))
+        if not files:
+            raise ValueError(f"Obsidian 收件箱没有 .md/.txt 笔记：{path}")
+        root = path if path.is_dir() else path.parent
+        docs = []
+        for f in files:
+            try:
+                docs.append(sa.doc_from_obsidian_file(f, root=root))
+            except (ValueError, OSError) as exc:
+                print(f"  [跳过 Obsidian 笔记] {f.name}：{exc}")
+        if not docs:
+            raise ValueError(f"Obsidian 收件箱无可入库笔记：{path}")
+        return docs
+
+    if kind == "report":
+        # 报表目录：递归 xlsx/xls/csv；单文件也支持。
+        files = ([path] if path.is_file() else sorted(
+            p for p in path.rglob("*")
+            if p.is_file() and p.suffix.lower() in {".xlsx", ".xls", ".csv"}
+            and not p.name.startswith("~$")))
+        if not files:
+            raise ValueError(f"没有可解析的报表（xlsx/xls/csv）：{path}")
+        rp = sa._load_wps_parsers()
+        docs = []
+        for f in files:
+            try:
+                docs.append(sa.doc_from_report_file(f, parsers=rp))
+            except (ValueError, OSError) as exc:
+                print(f"  [跳过报表] {f.name}：{exc}")
+        if not docs:
+            raise ValueError(f"没有可入库的报表：{path}")
+        return docs
+
     raise ValueError(f"未知 kind：{kind}")
 
 
@@ -195,6 +236,10 @@ def ingest_sources(manifest_path: Path, args: argparse.Namespace) -> int:
         for j, doc in enumerate(docs):
             state: dict[str, str] = {}
             try:
+                # Obsidian 笔记 frontmatter 的 bucket/tags 是逐条的，覆盖行级默认。
+                fm_bucket = str((doc.extra.get("bucket") or "").strip())
+                if fm_bucket and not str(row.get("bucket", "") or "").strip():
+                    item_args.bucket = fm_bucket
                 # 正文自动补抓：只对「微信收藏 + 公众号链接 + 正文疑似不足」联网，
                 # dry-run 绝不联网；失败保留原正文，不影响入库（Q191）。
                 enrich_on = (not args.dry_run) and (not getattr(args, "no_enrich", False)) \
