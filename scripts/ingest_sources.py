@@ -1,0 +1,212 @@
+#!/usr/bin/env python
+"""多平台来源统一入库 CLI（P2 归拢）。
+
+把书签 / 公众号 / 小红书 / WPS / 网页 / 文字 / 图片各自解析成 SourceDoc，
+再统一交给 ingest_generic.ingest_doc 落库——共用那一条写库链（Q184/Q188），
+不给任何平台开第二套 INSERT。
+
+**输入**：manifest.json（UTF-8 数组），每条至少有 kind + target：
+  [
+    {"kind":"bookmark", "target":"导出/书签.html"},          # 整份书签拆成多条
+    {"kind":"wechat",   "target":"导出/文章.html"},          # 公众号「另存为」HTML
+    {"kind":"xhs",      "target":"导出/笔记.md"},            # 小红书导出 md
+    {"kind":"wps",      "target":"D:/WPS云盘/资料/手册.pdf"},# 单个办公文件
+    {"kind":"web",      "target":"https://example.com/a"},
+    {"kind":"note",     "text":"随手记的一小段知识"},        # 直接给文字
+    {"kind":"image",    "target":"截图/图1.png"}             # OCR 提字
+  ]
+
+  可选字段：title / author / bucket / url（覆盖）、fetch_bookmarks（书签逐条抓正文，
+  默认 false，只存标题+URL）。
+
+  也支持"目录展开"：kind=wps 且 target 是目录时，递归解析目录里所有支持格式
+  （复用 ingest_wps 的 PARSERS）。占位文件自动跳过。
+
+**铁律**：--dry-run 全程只预览不写；逐条错误隔离；同一来源重复导入幂等跳过；
+不碰 ima（投递仍为 0）；media_kind 统一 article。
+
+用法：
+  python scripts/ingest_sources.py manifest.json --dry-run
+  python scripts/ingest_sources.py manifest.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import urllib.error
+from pathlib import Path
+from typing import Callable
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.stdout.reconfigure(encoding="utf-8")
+
+import ingest_generic as ig  # noqa: E402
+import source_adapters as sa  # noqa: E402
+
+DB = ROOT / "config" / "state" / "catalog.sqlite3"
+NOTE_DIR = ROOT / "generic-kb"
+
+KINDS = ("bookmark", "wechat", "xhs", "wps", "web", "note", "image")
+# wps 目录展开时复用 ingest_wps 解析器，按扩展名白名单过滤。
+WPS_DIR_EXTS = {".docx", ".xlsx", ".xls", ".pptx", ".pdf", ".html", ".htm",
+                ".ofd", ".doc", ".png", ".jpg", ".jpeg", ".zip", ".csv", ".rtf"}
+
+
+def _args_for(args: argparse.Namespace, row: dict) -> argparse.Namespace:
+    """构造与 ingest_generic 子命令同形的 Namespace（逐条可覆盖标题/作者/分类）。"""
+    return argparse.Namespace(
+        kind="generic",  # ingest_doc 不看 kind，仅为兼容旧签名
+        title=str(row.get("title", "") or ""),
+        author=str(row.get("author", "") or ""),
+        bucket=str(row.get("bucket", "") or ""),
+        min_chars=args.min_chars, dry_run=args.dry_run,
+        db=args.db, note_dir=args.note_dir,
+    )
+
+
+def _docs_for_row(row: dict, parsers: dict | None) -> list[sa.SourceDoc]:
+    """一条 manifest 记录 → 一个或多个待入库文档。"""
+    kind = row["kind"]
+    target = str(row.get("target", "") or "").strip()
+    title_override = str(row.get("title", "") or "").strip()
+    url_override = str(row.get("url", "") or "").strip()
+
+    if kind == "note":
+        text = str(row.get("text", "") or "")
+        return [sa.doc_from_note(text, title_override)]
+
+    if kind == "web":
+        if not url_override and not target:
+            raise ValueError("web 需要 target 或 url")
+        doc = sa.doc_from_url(url_override or target)
+        if title_override:
+            doc.title = title_override
+        return [doc]
+
+    if not target:
+        raise ValueError(f"{kind} 需要 target")
+    path = Path(target).expanduser().resolve()
+
+    if kind == "bookmark":
+        items = sa.bookmark_items(path)
+        if not items:
+            raise ValueError(f"书签里没有可用的 http(s) 链接：{path}")
+        fetch = sa.doc_from_url if row.get("fetch_bookmarks") else None
+        docs = [sa.doc_from_bookmark(it, fetch=fetch) for it in items]
+        for d in docs:
+            d.extra["folder"] = d.extra.get("folder", "")
+        return docs
+
+    if kind == "wechat":
+        if path.suffix.lower() in {".html", ".htm"}:
+            return [sa.wechat_from_html_file(path)]
+        return [sa.doc_from_text_file(path, "wechat", url=url_override)]
+
+    if kind == "xhs":
+        return [sa.doc_from_text_file(path, "xhs", url=url_override)]
+
+    if kind == "image":
+        return [sa.doc_from_image(path)]
+
+    if kind == "wps":
+        if path.is_dir():
+            files = sorted(p for p in path.rglob("*")
+                           if p.is_file() and p.suffix.lower() in WPS_DIR_EXTS)
+            if not files:
+                raise ValueError(f"目录里没有可解析的办公文件：{path}")
+            docs = []
+            for f in files:
+                try:
+                    docs.append(sa.doc_from_office_file(f, parsers=parsers))
+                except (ValueError, OSError) as exc:
+                    print(f"  [跳过办公文件] {f.name}：{exc}")
+            return docs
+        return [sa.doc_from_office_file(path, parsers=parsers)]
+
+    raise ValueError(f"未知 kind：{kind}")
+
+
+def ingest_sources(manifest_path: Path, args: argparse.Namespace) -> int:
+    manifest = manifest_path.expanduser().resolve()
+    if not manifest.is_file():
+        raise ValueError(f"清单文件不存在：{manifest}")
+    try:
+        rows = json.loads(manifest.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"清单不是合法 JSON：{exc}") from exc
+    if not isinstance(rows, list):
+        raise ValueError("清单必须是 JSON 数组")
+
+    parsers: dict[str, Callable] | None = None
+    if any(str(r.get("kind", "")) == "wps" for r in rows if isinstance(r, dict)):
+        parsers = sa._load_wps_parsers()
+
+    ok = skipped = failed = 0
+    failures: list[str] = []
+    for idx, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            failed += 1
+            failures.append(f"[{idx}] 不是对象：{row!r}")
+            continue
+        kind = str(row.get("kind", "")).strip()
+        if kind not in KINDS:
+            failed += 1
+            failures.append(f"[{idx}] kind 必须是 {'/'.join(KINDS)}，收到 {kind!r}")
+            continue
+        label = row.get("target") or row.get("text", "")[:30] or "(空)"
+        print(f"\n=== [{idx}/{len(rows)}] {kind} {label} ===")
+        item_args = _args_for(args, row)
+        try:
+            docs = _docs_for_row(row, parsers)
+        except Exception as exc:  # 解析失败：单条隔离
+            failed += 1
+            failures.append(f"[{idx}] 解析 {label}：{type(exc).__name__}: {exc}")
+            continue
+        for j, doc in enumerate(docs):
+            state: dict[str, str] = {}
+            try:
+                rc = ig.ingest_doc(doc, item_args, state_holder=state)
+                action = state.get("action", "ingested")
+                if rc != 0:
+                    failed += 1
+                    failures.append(f"[{idx}.{j+1}] {doc.title} 返回码 {rc}")
+                elif action == "skipped":
+                    skipped += 1
+                else:
+                    ok += 1
+            except Exception as exc:  # 单条崩溃不拖垮整批
+                failed += 1
+                failures.append(f"[{idx}.{j+1}] {doc.title}：{type(exc).__name__}: {exc}")
+
+    print("\n=== 多平台导入汇总 ===")
+    print(f"总计 {len(rows)} 条记录｜成功 {ok}｜跳过 {skipped}｜失败 {failed}")
+    if failures:
+        print("失败明细：")
+        for line in failures:
+            print(f"  - {line}")
+    if args.dry_run:
+        print("（dry-run：以上均未真正写入）")
+    return 0 if failed == 0 else 3
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="多平台来源统一入库（书签/公众号/小红书/WPS/网页/文字/图片）")
+    ap.add_argument("manifest", help="JSON 清单路径（UTF-8 数组）")
+    ap.add_argument("--min-chars", type=int, default=30,
+                    help="正文最少字数，默认 30（比抖音低：导出材料常较短）")
+    ap.add_argument("--dry-run", action="store_true", help="只看不写，先核对条数与标题")
+    ap.add_argument("--db", default=str(DB), help="数据库路径（调试用）")
+    ap.add_argument("--note-dir", default=str(NOTE_DIR), help="笔记目录（调试用）")
+    args = ap.parse_args()
+    try:
+        return ingest_sources(Path(args.manifest), args)
+    except (ValueError, urllib.error.URLError, OSError) as exc:
+        print(f"导入失败：{exc}")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

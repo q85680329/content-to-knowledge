@@ -1,0 +1,410 @@
+#!/usr/bin/env python
+"""多平台来源适配器（P2 归拢）：把异构内容归一成 SourceDoc。
+
+**为什么单独一层**
+``ingest_generic.py`` 已把「文本 → catalog/transcripts」这件事做对且被
+Q184 守卫锁住（单一写库入口 store.upsert_item、幂等、dry-run）。本模块只做
+「各平台原始素材 → 干净文本 + 元数据」，不碰数据库、不写笔记文件，因此
+不会给已验证的落库链带出新问题。调用方（ingest_sources）拿 SourceDoc 去
+复用 ingest_generic 的落库函数。
+
+**支持的来源**
+- bookmark：Netscape 书签 HTML（Chrome/Firefox/Edge 导出），逐条拆成 URL；
+- wechat：公众号文章。只处理**本地导出 md/txt**（在线抓正文要走 js_content
+  容器专用解析，且平台反爬易变，见 wechat_from_html），需要用户提供素材；
+- xhs：小红书笔记，只处理**本地导出 md/txt**（在线抓取需扫码 Cookie，
+  参考 RedLink/xhs-extractor 的做法，不在本模块内做登录）；
+- wps：WPS/本地办公文件（docx/xlsx/pdf/pptx/ofd/rtf/图片…），复用
+  ingest_wps.py 已有的 14 种解析器；
+- web / note / image：网页 URL、纯文字、单张图片。
+
+**统一的 SourceDoc 字段**
+  text        正文（喂给 ingest 的 min_chars / transcripts）
+  title       标题
+  author      作者
+  url         来源 URL（书签/公众号用，幂等 seed 的稳定来源）
+  platform    uid 前缀，平台间天然隔离
+  media_kind  统一 "article"（见下方说明）
+  seed        幂等 hash 的输入串（同来源重复导入得到同一 uid）
+
+**media_kind 为什么统一 article（2026-12-14 的约束）**
+本项目对 media_kind 的消费全是 ``== image`` / ``!= image`` / ``== video``
+的隐式二分：article 若被当成 image 会进 download_albums 找图片地址、被当
+video 会进关键帧队列；反过来新条目写成 image 但没 image_urls，会被
+download_albums 反复拾取。用户主动导入的文本/图文材料已自带正文，不需要
+再走 OCR/关键帧队列，所以统一写 article —— 这是**显式决定**而非默认值，
+并由 Q188 守卫锁定，杜绝「靠巧合正确」。
+"""
+from __future__ import annotations
+
+import re
+import sys
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Callable
+from urllib.parse import urlparse
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.stdout.reconfigure(encoding="utf-8")
+
+# 所有通用导入统一 media_kind。不要在适配器里改成 image/video。
+MEDIA_KIND_GENERIC = "article"
+
+# 来源类型 → 默认 platform 前缀。uid = platform:hash(seed)，互相隔离。
+PLATFORM_BY_KIND = {
+    "bookmark": "bookmark",
+    "wechat": "wechat",
+    "xhs": "xiaohongshu",
+    "wps": "wps",
+    "web": "web",
+    "note": "note",
+    "image": "image",
+}
+
+
+@dataclass
+class SourceDoc:
+    """一个待入库的归一化文档。字段与 ingest_generic 的落库参数对齐。"""
+    text: str
+    title: str = ""
+    author: str = ""
+    url: str = ""
+    platform: str = ""
+    media_kind: str = MEDIA_KIND_GENERIC
+    seed: str = ""
+    extra: dict = field(default_factory=dict)
+    # 正文以外的画面文字：图片 OCR 时把提字同时放进 text 与 ocr_text，
+    # 让「搜得到」和「进卷判定」都有材料；其余来源留空。
+    ocr_text: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.platform:
+            self.platform = "generic"
+        if not self.seed:
+            self.seed = self.url or self.text[:200] or self.title
+
+
+# ---------------------------------------------------------------------------
+# 文本文件（公众号导出 / 小红书导出 / 随手记）——共用
+# ---------------------------------------------------------------------------
+MD_EXTS = {".md", ".markdown", ".txt"}
+WPS_TEXT_EXTS = MD_EXTS | {".html", ".htm"}
+
+
+def read_text_file(path: Path) -> str:
+    """读纯文本，容忍 BOM 与 GBK（公众号/小红书导出常见）。"""
+    if not path.is_file():
+        raise ValueError(f"文件不存在：{path}")
+    raw = path.read_bytes()
+    for enc in ("utf-8-sig", "gb18030", "utf-8"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="ignore")
+
+
+def _strip_frontmatter(text: str) -> tuple[str, str, str]:
+    """取 YAML frontmatter 里的 title/author，正文去掉 frontmatter。
+
+    公众号/小红书导出工具（RedLink、wechat-article-parser 等）普遍输出
+    ``---\ntitle: ...\nauthor: ...\n---`` 头，这里用极简解析，不引第三方 YAML。
+    """
+    title = author = ""
+    if not text.startswith("---"):
+        return text, title, author
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return text, title, author
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:
+        return text, title, author
+    for line in lines[1:end]:
+        m = re.match(r"\s*(title|author|source_url)\s*[:：]\s*(.+?)\s*$", line, re.I)
+        if not m:
+            continue
+        key, val = m.group(1).lower(), m.group(2).strip().strip('"\'')
+        if key == "title":
+            title = val
+        elif key == "author":
+            author = val
+    return "\n".join(lines[end + 1:]).strip(), title, author
+
+
+def clean_body(text: str) -> str:
+    """统一压缩空行与行尾空白，不改写内容本身。"""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    for line in text.split("\n"):
+        out.append(re.sub(r"[ \t]+", " ", line).rstrip())
+    return "\n".join(out).strip()
+
+
+def doc_from_text_file(path: Path, kind: str, *, url: str = "") -> SourceDoc:
+    """公众号 / 小红书 / 随手记的本地导出文件 → SourceDoc。"""
+    ext = path.suffix.lower()
+    if ext not in WPS_TEXT_EXTS:
+        raise ValueError(f"{kind} 仅接 .md/.txt/.html，收到 {ext or '(无扩展名)'}")
+    text = read_text_file(path)
+    if ext in {".html", ".htm"}:
+        from bs4 import BeautifulSoup
+        text = BeautifulSoup(text, "html.parser").get_text("\n", strip=True)
+    body, title, author = _strip_frontmatter(text)
+    body = clean_body(body)
+    if not title:
+        title = path.stem
+    platform = PLATFORM_BY_KIND[kind]
+    return SourceDoc(
+        text=body, title=title, author=author,
+        url=url or path.resolve().as_uri(),
+        platform=platform, seed=url or str(path.resolve()),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 网页 URL
+# ---------------------------------------------------------------------------
+def doc_from_url(url: str) -> SourceDoc:
+    """复用 ingest_generic 的抓取 + 正文提取，产出 web SourceDoc。"""
+    from ingest_generic import fetch_url
+    text, title, author, _ctype = fetch_url(url)
+    text = clean_body(text)
+    if not title:
+        title = urlparse(url).netloc or url[:80]
+    return SourceDoc(text=text, title=title.strip(), author=author.strip(),
+                     url=url, platform=PLATFORM_BY_KIND["web"], seed=url)
+
+
+# ---------------------------------------------------------------------------
+# 微信公众号：本地导出的 HTML → 正文（js_content 容器）
+# ---------------------------------------------------------------------------
+class _Wechat正文Extractor(HTMLParser):
+    """只取公众号 ``#js_content`` 内的正文，跳过脚本/样式/推荐区。
+
+    参考开源实践（wechat-article-parser / openJiuwen WeChatArticleParser）：
+    公众号正文固定在 ``id="js_content"`` 容器，通用 article/main 选择器抓不到，
+    必须从该容器取。这里用标准库，避免为一条来源引入新依赖。
+    """
+    SKIP = {"script", "style", "noscript", "svg", "iframe"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.depth = 0
+        self.skip = 0
+        self.in_content = False
+        self.parts: list[str] = []
+        self.title_parts: list[str] = []
+        self.in_title = False
+        self.author = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attrs_d = {k.lower(): (v or "") for k, v in attrs}
+        if attrs_d.get("id") == "js_content":
+            self.in_content = True
+            self.depth = 1
+            return
+        if attrs_d.get("id") == "activity-name":
+            self.in_title = True
+        if attrs_d.get("id") in {"js_author_name", "author_name"}:
+            self.in_title = "author"
+        if attrs_d.get("name", "").lower() == "author":
+            self.author = attrs_d.get("content", "").strip()
+        if tag in self.SKIP:
+            self.skip += 1
+        elif self.in_content:
+            self.depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self.SKIP and self.skip:
+            self.skip -= 1
+            return
+        if self.in_content:
+            self.depth -= 1
+            if self.depth <= 0:
+                self.in_content = False
+        if tag == "h1" or (tag == "span" and self.in_title == "author"):
+            self.in_title = False
+
+    def handle_data(self, data: str) -> None:
+        s = data.strip()
+        if not s or self.skip:
+            return
+        if self.in_content:
+            self.parts.append(s)
+        if self.in_title == "author" and not self.author:
+            self.author = s
+        elif self.in_title is True:
+            self.title_parts.append(s)
+
+    def text(self) -> str:
+        out: list[str] = []
+        for s in self.parts:
+            line = re.sub(r"\s+", " ", s).strip()
+            if line and (not out or out[-1] != line):
+                out.append(line)
+        return "\n".join(out)
+
+
+def wechat_from_html_file(path: Path) -> SourceDoc:
+    """用户把公众号文章「另存为 HTML」后的解析入口。"""
+    if path.suffix.lower() not in {".html", ".htm"}:
+        raise ValueError("公众号 HTML 需 .html/.htm；md/txt 请用 wechat 的普通文件入口")
+    raw = read_text_file(path)
+    ex = _Wechat正文Extractor()
+    ex.feed(raw)
+    body = clean_body(ex.text())
+    title = " ".join(ex.title_parts).strip() or path.stem
+    return SourceDoc(text=body, title=title, author=ex.author.strip(),
+                     url=path.resolve().as_uri(), platform=PLATFORM_BY_KIND["wechat"],
+                     seed=str(path.resolve()))
+
+
+# ---------------------------------------------------------------------------
+# WPS / 办公文件：复用 ingest_wps.py 的 14 种解析器
+# ---------------------------------------------------------------------------
+def _load_wps_parsers() -> dict[str, Callable[[Path], str]]:
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ingest_wps", ROOT / "scripts" / "ingest_wps.py")
+    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return dict(mod.PARSERS)  # type: ignore[attr-defined]
+
+
+def doc_from_office_file(path: Path, *, parsers: dict[str, Callable[[Path], str]] | None = None) -> SourceDoc:
+    """WPS 云盘/本地办公文件 → SourceDoc（解析失败会抛异常，由调用方隔离）。"""
+    ext = path.suffix.lower()
+    if parsers is None:
+        parsers = _load_wps_parsers()
+    parse = parsers.get(ext)
+    if parse is None:
+        if ext in {".wpsonline", ".khi", ".ini"}:
+            raise ValueError(f"{ext} 是云端占位文件（本地无正文），跳过")
+        raise ValueError(f"暂不支持的办公格式：{ext or '(无扩展名)'}")
+    text = clean_body(parse(path))
+    body, fm_title, _author = _strip_frontmatter(text)
+    if body.strip():
+        text = body.strip()
+    if not text or text.startswith("["):
+        # 解析器用 [xxx] 标记「解析失败/为空」，不把它当正文入库。
+        raise ValueError(f"办公文件无可入库正文：{text[:80]}")
+    return SourceDoc(text=text, title=fm_title or path.stem,
+                     url=path.resolve().as_uri(), platform=PLATFORM_BY_KIND["wps"],
+                     seed=str(path.resolve()))
+
+
+# ---------------------------------------------------------------------------
+# 书签 HTML（Netscape 格式）
+# ---------------------------------------------------------------------------
+class _BookmarkParser(HTMLParser):
+    """解析 Netscape 书签：把每个 <A HREF> 连同所在文件夹 H3 拆出来。
+
+    只做结构解析，不抓网页正文（抓取交给 web 适配器逐条做，避免一次导入
+    卡在某一个慢站点）。文件夹路径作为 bucket 建议，交由调用方决定。
+    """
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.stack: list[str] = []
+        self.items: list[dict[str, str]] = []
+        self.in_h3 = False
+        self.h3_buf: list[str] = []
+        self.cur_href = ""
+        self.cur_text: list[str] = []
+        self.in_a = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "h3":
+            self.in_h3 = True
+            self.h3_buf = []
+        elif tag == "a":
+            d = {k.lower(): (v or "") for k, v in attrs}
+            href = d.get("href", "").strip()
+            if href.lower().startswith(("http://", "https://")):
+                self.in_a = True
+                self.cur_href = href
+                self.cur_text = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "h3" and self.in_h3:
+            name = "".join(self.h3_buf).strip()
+            if name:
+                self.stack.append(name)
+            self.in_h3 = False
+        elif tag == "dl" and self.stack:
+            self.stack.pop()
+        elif tag == "a" and self.in_a:
+            title = re.sub(r"\s+", " ", "".join(self.cur_text)).strip()
+            self.items.append({"url": self.cur_href, "title": title,
+                               "folder": "/".join(self.stack)})
+            self.in_a = False
+            self.cur_href = ""
+
+    def handle_data(self, data: str) -> None:
+        if self.in_h3:
+            self.h3_buf.append(data)
+        elif self.in_a:
+            self.cur_text.append(data)
+
+
+def bookmark_items(path: Path) -> list[dict[str, str]]:
+    """Netscape 书签 HTML → [{url,title,folder}]，按 URL 去重（首次优先）。"""
+    raw = read_text_file(path)
+    ex = _BookmarkParser()
+    ex.feed(raw)
+    seen: set[str] = set()
+    out: list[dict[str, str]] = []
+    for it in ex.items:
+        if it["url"] in seen:
+            continue
+        seen.add(it["url"])
+        out.append(it)
+    return out
+
+
+def doc_from_bookmark(item: dict[str, str], *, fetch: Callable[[str], SourceDoc] | None = None) -> SourceDoc:
+    """单条书签 → SourceDoc。
+
+    默认只用书签自身的 title/url 作正文（够短、幂等、零网络）；调用方若传
+    fetch，则改用它抓正文（会慢，逐条隔离）。
+    """
+    url = item["url"]
+    if fetch is not None:
+        return fetch(url)
+    title = item.get("title") or urlparse(url).netloc
+    folder = item.get("folder", "")
+    text = "\n".join(x for x in (title, url, folder) if x)
+    return SourceDoc(text=text, title=title, url=url,
+                     platform=PLATFORM_BY_KIND["bookmark"], seed=url,
+                     extra={"folder": folder})
+
+
+# ---------------------------------------------------------------------------
+# 纯文字 / 单张图片
+# ---------------------------------------------------------------------------
+def doc_from_note(text: str, title: str = "") -> SourceDoc:
+    text = clean_body(text)
+    if not text:
+        raise ValueError("文字为空")
+    return SourceDoc(text=text, title=title or text.split("\n", 1)[0][:80],
+                     platform=PLATFORM_BY_KIND["note"], seed=text[:500])
+
+
+def doc_from_image(path: Path) -> SourceDoc:
+    """单张图片 → RapidOCR 提字。提字同时进 text 与 ocr_text。"""
+    from PIL import Image
+    from rapidocr_onnxruntime import RapidOCR
+    if not path.is_file():
+        raise ValueError(f"图片不存在：{path}")
+    img = Image.open(path)
+    img.thumbnail((2400, 2400))
+    result, _ = RapidOCR()(img)
+    if not result:
+        raise ValueError("图片未识别到文字")
+    lines = [str(line[1]).strip() for line in result if len(line) > 1]
+    text = clean_body("\n".join(x for x in lines if x))
+    if len(text) < 2:
+        raise ValueError("图片 OCR 结果过短")
+    return SourceDoc(text=text, title=path.stem, ocr_text=text,
+                     url=path.resolve().as_uri(), platform=PLATFORM_BY_KIND["image"],
+                     seed=str(path.resolve()))

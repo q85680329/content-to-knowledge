@@ -215,37 +215,21 @@ def make_note(uid: str, native_id: str, title: str, author: str,
     ])
 
 
-def ingest(args: argparse.Namespace, platform_override: str | None = None,
-           state_holder: dict | None = None) -> int:
-    """state_holder 仅供批量入口回读「本次是新建还是跳过」，不影响返回值语义。"""
-    if args.kind == "url":
-        text, auto_title, author, ctype = fetch_url(args.target)
-        platform = "web"
-        source_url = args.target
-        seed = args.target
-    else:
-        path = Path(args.target).expanduser().resolve()
-        text, auto_title, author, ctype = read_file(path)
-        platform = "file"
-        source_url = path.as_uri()
-        seed = f"{path}|{text}"
+def _persist(uid: str, platform: str, native_id: str, title: str, author: str,
+             source_url: str, text: str, args: argparse.Namespace,
+             state_holder: dict | None = None, *, ctype: str = "text/plain",
+             ocr_text: str = "", media_kind: str = "article") -> int:
+    """所有通用来源共用的唯一落库链（Q184：写 items 只走 store.upsert_item）。
 
-    # 【P2 2026-12-14】批量导入可指定平台前缀（wechat/bookmark/xiaohongshu）。
-    # 单条 url/file 不传此参数时行为完全不变；uid=platform:hash，平台不同天然隔离。
-    if platform_override:
-        platform = platform_override.strip() or platform
-
-    if len(text) < args.min_chars:
-        raise ValueError(f"正文只有 {len(text)} 字（低于 --min-chars {args.min_chars}），疑似抓取失败")
-
-    title = derive(auto_title, text, args.title, "无标题")
-    author = (args.author or author).strip()
-    native_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
-    uid = f"{platform}:{native_id}"
+    从原 ingest() 抽出的落库段，单条 url/file 与多平台适配器走同一份代码，
+    避免两套口径再次分叉。参数比原来多 ocr_text/media_kind：图片 OCR 提字
+    需要同时进 items.ocr_text（供检索/进卷判定），但 media_kind 仍统一
+    article（见 source_adapters 模块说明，Q188 守卫）。
+    """
     note_dir = Path(args.note_dir)
     note_path = note_dir / f"{native_id}.md"
 
-    print(f"来源：{platform}　{args.target}")
+    print(f"来源：{platform}　{title}")
     print(f"标题：{title}")
     print(f"作者：{author or '（未知）'}　正文 {len(text)} 字　类型 {ctype}")
     print(f"uid：{uid}")
@@ -285,7 +269,7 @@ def ingest(args: argparse.Namespace, platform_override: str | None = None,
             "source_url": source_url, "bucket": args.bucket or "未归类",
             "transcript_status": "ok", "transcript_len": len(text),
             "note_path": str(note_path), "source": f"generic-{platform}",
-            "media_kind": "article", "image_urls": "", "ocr_text": "",
+            "media_kind": media_kind, "image_urls": "", "ocr_text": ocr_text,
         })
         # 用户主动导入：直接 keep，跳过抖音价值过滤。
         # keep_* 三列是生产库历史迁移列、基础 SCHEMA 没有（实测新库缺列），
@@ -319,6 +303,61 @@ def ingest(args: argparse.Namespace, platform_override: str | None = None,
     if state_holder is not None:
         state_holder["action"] = "ingested"
     return 0
+
+
+def ingest_doc(doc, args: argparse.Namespace, state_holder: dict | None = None) -> int:
+    """落库一个已归一化的 SourceDoc（source_adapters.SourceDoc）。
+
+    这是多平台适配器进入现有流水线的唯一入口：doc 已经带好
+    platform/seed/text/ocr_text，本函数只做 uid 派生 + 调共用 _persist。
+    """
+    from source_adapters import MEDIA_KIND_GENERIC  # 值域单源在适配器模块
+
+    text = doc.text
+    if len(text) < args.min_chars:
+        raise ValueError(f"正文只有 {len(text)} 字（低于 --min-chars {args.min_chars}），疑似抓取失败")
+    title = derive(doc.title, text, args.title, "无标题")
+    author = (args.author or doc.author).strip()
+    media_kind = doc.media_kind or MEDIA_KIND_GENERIC
+    if media_kind != MEDIA_KIND_GENERIC:
+        # 显式拒绝新值：见 source_adapters 的 media_kind 约束与 Q188 守卫。
+        raise ValueError(f"通用导入 media_kind 只允许 {MEDIA_KIND_GENERIC!r}，收到 {media_kind!r}")
+    native_id = hashlib.sha256(doc.seed.encode("utf-8")).hexdigest()[:16]
+    uid = f"{doc.platform}:{native_id}"
+    return _persist(uid, doc.platform, native_id, title, author, doc.url, text,
+                    args, state_holder, ctype="text/plain",
+                    ocr_text=doc.ocr_text, media_kind=media_kind)
+
+
+def ingest(args: argparse.Namespace, platform_override: str | None = None,
+           state_holder: dict | None = None) -> int:
+    """单条 url/file 入口。解析后交给共用 _persist，行为与原版完全一致。"""
+    if args.kind == "url":
+        text, auto_title, author, ctype = fetch_url(args.target)
+        platform = "web"
+        source_url = args.target
+        seed = args.target
+    else:
+        path = Path(args.target).expanduser().resolve()
+        text, auto_title, author, ctype = read_file(path)
+        platform = "file"
+        source_url = path.as_uri()
+        seed = f"{path}|{text}"
+
+    # 【P2 2026-12-14】批量导入可指定平台前缀（wechat/bookmark/xiaohongshu）。
+    # 单条 url/file 不传此参数时行为完全不变；uid=platform:hash，平台不同天然隔离。
+    if platform_override:
+        platform = platform_override.strip() or platform
+
+    if len(text) < args.min_chars:
+        raise ValueError(f"正文只有 {len(text)} 字（低于 --min-chars {args.min_chars}），疑似抓取失败")
+
+    title = derive(auto_title, text, args.title, "无标题")
+    author = (args.author or author).strip()
+    native_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+    uid = f"{platform}:{native_id}"
+    return _persist(uid, platform, native_id, title, author, source_url, text,
+                    args, state_holder, ctype=ctype)
 
 
 def ingest_batch(args: argparse.Namespace) -> int:

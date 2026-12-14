@@ -3600,6 +3600,34 @@ def check_r35_render(conn) -> None:
         "巡检假告警每 30 分钟推一次，真故障被淹没在 590+51 条固定噪音里；"
         "必须复用生成端 clean_ocr_input 与采集终态集合，不能另立口径。",
     )
+    # Q188（2026-12-14）：多平台来源适配器 + media_kind 值域单源。
+    # 背景：8 类来源（书签/公众号/小红书/WPS/网页/文字/图片/批量）若各自
+    # 写一套 INSERT，会重蹈 ingest_generic 手写 25 列与 SCHEMA 分叉的覆辙；
+    # 且 media_kind 在消费侧全是 ==image/==video 隐式二分，新值 article 若
+    # 写成 image 会被 download_albums 反复拾取。守卫钉住：①所有来源归一到
+    # SourceDoc → ingest_generic.ingest_doc → _persist 单一链；②落库只走
+    # store.upsert_item；③media_kind 值域只有 article，不匹配即拒。
+    _sa188 = (ROOT / "scripts" / "source_adapters.py").read_text(encoding="utf-8")
+    _isrc188 = (ROOT / "scripts" / "ingest_sources.py").read_text(encoding="utf-8")
+    _ig188 = (ROOT / "scripts" / "ingest_generic.py").read_text(encoding="utf-8")
+    check(
+        "Q188 多平台来源走单一落库链 + media_kind 值域锁定 article",
+        "class SourceDoc" in _sa188
+        and 'MEDIA_KIND_GENERIC = "article"' in _sa188
+        and "def _load_wps_parsers" in _sa188          # WPS 复用既有解析器
+        and "class _BookmarkParser" in _sa188
+        and "class _Wechat正文Extractor" in _sa188
+        and "def ingest_doc" in _ig188
+        and "def _persist" in _ig188
+        and "store.upsert_item(conn, {" in _ig188
+        and 'media_kind != MEDIA_KIND_GENERIC' in _ig188  # 非 article 显式拒绝
+        and "ig.ingest_doc(doc" in _isrc188
+        and "insert into" not in _sa188.lower()
+        and "insert into" not in _isrc188.lower(),
+        "新增来源若各写一套 INSERT 会再次制造 SCHEMA 分叉；media_kind 若被写成 "
+        "image/video 会触发 OCR/关键帧队列重复拾取。所有来源必须归一后走 "
+        "ingest_generic 的单一落库链，media_kind 锁定 article。",
+    )
     # Q177（R111）：两处「静默错误」——告警页把自检通过行误判成 fail、
     # 任务缓存多线程竞态写回旧数据。两者都不报 ERROR，只能靠静态断言守。
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
