@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import urllib.error
@@ -46,6 +47,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 
 import ingest_generic as ig  # noqa: E402
 import source_adapters as sa  # noqa: E402
+import tag_topics  # noqa: E402
 
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 NOTE_DIR = ROOT / "generic-kb"
@@ -161,6 +163,11 @@ def ingest_sources(manifest_path: Path, args: argparse.Namespace) -> int:
     if any(str(r.get("kind", "")) == "wps" for r in rows if isinstance(r, dict)):
         parsers = sa._load_wps_parsers()
 
+    # 分类标注连接：dry_run 用内存库（tag_one 在 dry_run 下只算不写，仍给个合法连接）。
+    import sqlite3
+    tag_conn = sqlite3.connect(":memory:" if args.dry_run else args.db, timeout=30)
+    tag_conn.row_factory = sqlite3.Row
+
     ok = skipped = failed = 0
     failures: list[str] = []
     for idx, row in enumerate(rows, 1):
@@ -190,7 +197,22 @@ def ingest_sources(manifest_path: Path, args: argparse.Namespace) -> int:
                 if rc != 0:
                     failed += 1
                     failures.append(f"[{idx}.{j+1}] {doc.title} 返回码 {rc}")
-                elif action == "skipped":
+                    continue
+                # 分类标注（R32）：落库成功后按规则写 topic_entries + intent_source。
+                # uid 与 ingest_doc 同源：platform:sha256(seed)[:16]；不碰四态/ima。
+                # dry_run 只预览不写；skipped 条目也补标（幂等覆盖，修历史无分类）。
+                # 标注是附加能力：失败只警告，绝不让一条导入判失败。
+                uid = f"{doc.platform}:{hashlib.sha256(doc.seed.encode('utf-8')).hexdigest()[:16]}"
+                try:
+                    tag_res = tag_topics.tag_one(
+                        tag_conn, uid, doc.title, doc.text,
+                        dry_run=bool(args.dry_run),
+                    )
+                    if tag_res.get("topic"):
+                        print(f"    分类：{tag_res['topic']}")
+                except Exception as tag_exc:  # noqa: BLE001
+                    print(f"    [分类跳过] {type(tag_exc).__name__}: {tag_exc}")
+                if action == "skipped":
                     skipped += 1
                 else:
                     ok += 1
@@ -198,6 +220,7 @@ def ingest_sources(manifest_path: Path, args: argparse.Namespace) -> int:
                 failed += 1
                 failures.append(f"[{idx}.{j+1}] {doc.title}：{type(exc).__name__}: {exc}")
 
+    tag_conn.close()
     print("\n=== 多平台导入汇总 ===")
     print(f"总计 {len(rows)} 条记录｜成功 {ok}｜跳过 {skipped}｜失败 {failed}")
     if failures:

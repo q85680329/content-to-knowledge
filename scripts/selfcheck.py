@@ -3653,6 +3653,31 @@ def check_r35_render(conn) -> None:
         "微信收藏必须只读 Moect 导出的 data.json + Markdown/*.md，不能去读/解密 "
         "favorite.db（隐私+不可逆），也不能自开 INSERT；幂等 seed 用微信收藏 id。",
     )
+    # Q190（2026-12-14）：导入即分类（R32）——办公/商业两类可见分类 + 导入链接线。
+    # 背景：导入链原先不分类，微信收藏进来全「无分类」；饮料/快消/零售因 business
+    # 词表缺词大面积判不出。守卫钉住：①business 词表含消费品行业词；②办公/商业
+    # 两个 topic 种子存在；③导入成功后调 tag_topics 写分类；④标注只写 intent_source
+    # + topic_entries，用 on conflict 幂等，绝不碰四态/ima；⑤dry_run 不写库。
+    _ps190 = (ROOT / "scripts" / "plan_structure.py").read_text(encoding="utf-8")
+    _tg190 = (ROOT / "scripts" / "topic_grow.py").read_text(encoding="utf-8")
+    _tt190 = (ROOT / "scripts" / "tag_topics.py").read_text(encoding="utf-8")
+    _isrc190 = (ROOT / "scripts" / "ingest_sources.py").read_text(encoding="utf-8")
+    check(
+        "Q190 导入即分类：办公/商业可见分类 + 导入链接线 + 幂等不碰四态",
+        '"饮料", "饮品", "无糖"' in _ps190          # business 补消费品行业词
+        and '"经销商", "渠道", "终端"' in _ps190
+        and '"办公与演示"' in _tg190                  # 两个 topic 种子
+        and '"商业与零售"' in _tg190
+        and "OFFICE_RE.search" in _tt190              # design→办公细分
+        and 'domain == "business"' in _tt190          # business→商业
+        and "on conflict(uid) do update" in _tt190    # 幂等覆盖
+        and "update items set intent_source=?" in _tt190  # 只写 intent_source 单列
+        and "keep_status" not in _tt190               # 不碰四态
+        and "tag_topics.tag_one" in _isrc190          # 导入链接线
+        and "dry_run=bool(args.dry_run)" in _isrc190,
+        "导入链必须给每条新收藏按规则打可见分类（办公/商业），只写 intent_source "
+        "与 topic_entries、幂等覆盖；不得碰四态/ima，dry_run 全程只读。",
+    )
     # Q177（R111）：两处「静默错误」——告警页把自检通过行误判成 fail、
     # 任务缓存多线程竞态写回旧数据。两者都不报 ERROR，只能靠静态断言守。
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
