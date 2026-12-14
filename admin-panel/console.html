@@ -3,31 +3,51 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="light dark">
 <title>内容中台 · 本机控制台</title>
+<script>
+/* R100 主题预置：DOM 渲染前先定主题，避免深色用户看到白屏闪一下。
+   读同一份 kbAppearance 设置；主脚本里的 apApply() 会做完整同步。 */
+(function () {
+  try {
+    var ap = JSON.parse(localStorage.getItem('kbAppearance') || '{}');
+    var t = ap.theme || 'auto';
+    var dark = t === 'dark' || (t === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+    if (dark) document.documentElement.classList.add('theme-dark');
+  } catch (e) {}
+})();
+</script>
 <style>
   /* ── 设计令牌 ────────────────────────────────────────────────────────────
      深色运维面板：中性冷灰底 + 四个状态色。所有前景色都在自己的底色上
      过了 4.5:1；数字统一 tabular-nums，避免刷新时宽度跳动。
      不引用任何外链字体/CDN——断网、内网、关机重启后都必须照常打开。 */
   :root {
-    --bg:        #0A0E14;
-    --surface:   #111823;
-    --surface-2: #18202C;
-    --surface-3: #202A38;
-    --border:    #263243;
-    --border-2:  #33465C;
-    --fg:        #E7EEF7;
-    --fg-dim:    #B4C2D4;
-    --muted:     #8C9CB0;
-    --ok:        #2FD08B;
-    --ok-dim:    rgba(47, 208, 139, 0.14);
-    --warn:      #F5B544;
-    --warn-dim:  rgba(245, 181, 68, 0.14);
-    --danger:    #FF6B6B;
-    --danger-dim:rgba(255, 107, 107, 0.14);
-    --info:      #5B9DFF;
-    --info-dim:  rgba(91, 157, 255, 0.14);
+    /* R89（2026-12-12）：整体重构——放弃深色玻璃，改走「数据密集仪表盘」
+       浅色主题（ui-ux-pro-max 技能 --design-system 产出：Enterprise 蓝 +
+       琥珀强调 + 浅灰蓝底）。变量名全部保留，只有值换血：下游规则不用改。
+       所有前景色都在自己的底色上过了 4.5:1；数字统一 tabular-nums。
+       不引用任何外链字体/CDN——断网、内网、关机重启后都必须照常打开。 */
+    --bg:        #F5F7FA;
+    --surface:   #FFFFFF;
+    --surface-2: #EEF2F7;
+    --surface-3: #E4EAF3;
+    --border:    #D9E0EB;
+    --border-2:  #C5CFDE;
+    --fg:        #1B2434;
+    --fg-dim:    #46536B;
+    --muted:     #64748F;
+    --ok:        #15803D;
+    --ok-dim:    rgba(21, 128, 61, 0.10);
+    --warn:      #B45309;
+    --warn-dim:  rgba(180, 83, 9, 0.10);
+    --danger:    #DC2626;
+    --danger-dim:rgba(220, 38, 38, 0.09);
+    --info:      #1D4ED8;
+    --info-dim:  rgba(29, 78, 216, 0.09);
+    /* R100：强调色 = 用户可在外观面板换的交互主色（链接/选中/建议徽标）。
+       默认与 --info 同值；外观面板只改 --accent，语义状态色不动。 */
+    --accent:    #1D4ED8;
     --r-sm: 8px;
     --r-md: 12px;
     --r-lg: 16px;
@@ -39,12 +59,31 @@
     --sp-6: 32px;
     --font: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI", system-ui, sans-serif;
     --mono: "Cascadia Mono", Consolas, ui-monospace, "SF Mono", monospace;
-    --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    --shadow: 0 6px 18px rgba(15, 35, 70, 0.08);
+
+    /* ── 玻璃层（R89 浅色化）──────────────────────────────────────────
+       浅色主题的「玻璃」= 白色半透明面。顶栏/状态栏 sticky 面保留
+       blur(14px)（滚动内容穿过时柔化），其余面不透明度 72% 起步、
+       边线改用深色调（白边线在浅底上会隐形）。 */
+    --glass:      rgba(255, 255, 255, 0.72);
+    --glass-line: rgba(27, 36, 52, 0.10);
+    --glass-hi:   rgba(255, 255, 255, 0.85);
+    --glass-lo:   rgba(27, 36, 52, 0.06);
+    --glass-sheen: linear-gradient(180deg, rgba(255,255,255,.55), rgba(255,255,255,0) 46%);
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   html { -webkit-text-size-adjust: 100%; }
   body {
-    background: var(--bg);
+    /* R96 玻璃要有东西可折射：三块固定彩色光域（蓝/琥珀/青）铺在底层，
+       alpha 0.06~0.11——比 R89 时明显（当时拍板「不回到被否的光斑」，
+       但玻璃没有背景变化就只剩一层白雾，液态无从谈起），仍是低透明
+       大尺度、不花。嫌花就整体调低三个 alpha。 */
+    background:
+      radial-gradient(1100px 680px at 88% -12%, color-mix(in srgb, var(--accent) 11%, transparent), transparent 62%),
+      radial-gradient(900px 620px at -8% 112%, rgba(180, 83, 9, 0.07), transparent 58%),
+      radial-gradient(760px 540px at 46% 48%, rgba(13, 148, 136, 0.06), transparent 60%),
+      var(--bg);
+    background-attachment: fixed;
     color: var(--fg);
     font-family: var(--font);
     font-size: 14px;
@@ -52,12 +91,18 @@
     min-height: 100vh;
     -webkit-font-smoothing: antialiased;
   }
+
+  /* 玻璃面公共材质见样式表末尾（R80）：必须排在所有组件定义之后，
+     源顺序才能覆盖各自的 background/border/box-shadow。 */
   button, input, select { font: inherit; color: inherit; }
-  /* Q77 搜索框 */
-  #sq { padding:8px 12px; border-radius:8px; border:1px solid var(--line);
-        background:var(--panel-2, rgba(255,255,255,.04)); outline:none; }
-  #sq:focus { border-color:var(--accent, #4a9eff); }
-  .sqrow { padding:12px 18px; border-bottom:1px solid var(--line, rgba(255,255,255,.08)); }
+  /* Q77 搜索框。2026-12-12 全面检查修复：原 border 用 var(--line)（未定义，
+     声明作废后回退 currentColor 深色重边）；.input 类（质量页/失效页搜索框）
+     此前没有任何样式定义，是浏览器默认外观。#sq 与 .input 统一一套。 */
+  #sq, .input { padding:8px 12px; border-radius:8px; border:1px solid var(--border-2);
+        background:rgba(27,36,52,.05); outline:none; color:var(--fg); }
+  .theme-dark #sq, .theme-dark .input { background:rgba(255,255,255,.06); }
+  #sq:focus, .input:focus { border-color:var(--accent, #1D4ED8); }
+  .sqrow { padding:12px 18px; border-bottom:1px solid var(--line, rgba(27,36,52,.10)); }
   .sqrow .t { font-weight:600; margin-bottom:3px; }
   .sqrow .m { opacity:.7; font-size:12px; }
   .sqrow .p { opacity:.75; font-size:13px; margin-top:5px; line-height:1.5; }
@@ -75,13 +120,18 @@
     position: sticky; top: 0; z-index: 30;
     display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap;
     padding: var(--sp-3) 0;
-    background: rgba(10, 14, 20, 0.9);
-    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    /* 2026-12-12 v3：去玻璃。不透明底 + 1px 分隔，不再 blur 后面那层 */
+    background: var(--bg);
     border-bottom: 1px solid var(--border);
   }
-  .brand { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
-  .brand b { font-size: 16px; font-weight: 700; letter-spacing: 0.3px; }
-  .brand span { font-size: 12px; color: var(--muted); }
+  /* 品牌块从顶栏移进侧栏（R75）。窄屏时它落在页签条上方，宽屏时是竖栏的栏头。 */
+  .side-brand { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; padding: 14px 10px 10px; }
+  .side-brand b { font-size: 16px; font-weight: 700; letter-spacing: 0.3px; }
+  .side-brand-t { display: flex; flex-direction: column; line-height: 1.25; }
+  .side-brand-t span { font-size: 11px; color: var(--muted); }
+  /* 窄屏没有实体键盘，快捷键提示不显示；宽屏竖栏底部才出现 */
+  .side-foot { display: none; }
+  .crumb { font-size: 15px; font-weight: 700; letter-spacing: 0.2px; min-width: 0; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
   .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-dim); }
   .dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-dim); }
@@ -92,11 +142,17 @@
   .fresh { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .icon-btn {
     display: inline-flex; align-items: center; justify-content: center;
-    width: 36px; height: 36px; border-radius: var(--r-sm);
+    /* 2026-12-13 触控目标：36→40px（WCAG 2.5.8 建议 44px，桌面 40 兼顾视觉密度；
+       ≤560 断点已抬到 44px） */
+    width: 40px; height: 40px; border-radius: var(--r-sm);
     background: var(--surface-2); border: 1px solid var(--border); color: var(--fg-dim);
   }
   .icon-btn:hover { background: var(--surface-3); color: var(--fg); }
   .icon-btn svg { width: 16px; height: 16px; }
+  /* 暂停自动刷新：按下态用 warn 色，和「出问题」的 danger 灯区分开 */
+  .icon-btn[aria-pressed="true"] {
+    background: var(--warn-dim); border-color: rgba(245, 181, 68, 0.5); color: var(--warn);
+  }
 
   /* 数据过期横幅：快照时间超过 2 分钟才出现，避免正常 8 秒缓存就闪 */
   .stale {
@@ -135,14 +191,26 @@
   .btn:active:not(:disabled) { transform: translateY(1px); }
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn svg { width: 15px; height: 15px; }
-  .btn.primary { background: var(--info); border-color: var(--info); color: #06101F; }
-  .btn.primary:hover:not(:disabled) { background: #74AFFF; }
-  .btn.danger { background: transparent; border-color: rgba(255,107,107,0.5); color: var(--danger); }
+  /* 主按钮：浅色主题实心蓝，白字（Enterprise 蓝 #1D4ED8 过 4.5:1），
+     hover 加深一档；不再用深色主题的发光渐变。 */
+  .btn.primary {
+    background: var(--info);
+    border-color: var(--info);
+    color: #FFFFFF;
+    box-shadow: 0 2px 8px color-mix(in srgb, var(--info) 25%, transparent);
+  }
+  .btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--info) 88%, #000); }
+  .btn.danger { background: transparent; border-color: rgba(220,38,38,0.45); color: var(--danger); }
   .btn.danger:hover:not(:disabled) { background: var(--danger-dim); }
   .btn.ghost { background: transparent; }
   .btn.small { min-height: 34px; padding: 0 var(--sp-3); font-size: 13px; }
-  .btn.ok { background: var(--ok); border-color: var(--ok); color: #04140D; }
-  .btn.ok:hover:not(:disabled) { background: #55DDA3; }
+  .btn.ok {
+    background: var(--ok);
+    border-color: var(--ok);
+    color: #FFFFFF;
+    box-shadow: 0 2px 8px rgba(21, 128, 61, 0.22);
+  }
+  .btn.ok:hover:not(:disabled) { background: #116B32; }
 
   /* ── KPI ─────────────────────────────────────────────────────────────── */
   .kpis {
@@ -164,35 +232,88 @@
   .kpi .v.danger { color: var(--danger); }
   .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
 
-  /* ── 流水线 ───────────────────────────────────────────────────────────── */
-  .pipe {
-    display: grid; gap: var(--sp-2); margin-top: var(--sp-2);
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+  /* ── 平台分布条（2026-12-13 B站接入）：一个平台一个 chip ───────────── */
+  .platbar {
+    display: flex; flex-wrap: wrap; gap: var(--sp-2);
+    margin-top: var(--sp-2);
   }
-  @media (min-width: 760px) { .pipe { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
-  .step {
-    position: relative; padding: var(--sp-2) var(--sp-3);
+  .plat {
+    display: inline-flex; align-items: center; gap: 6px;
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: var(--r-sm);
+    border-radius: var(--r-md); padding: 6px 12px;
+    font-size: 12px; color: var(--muted);
   }
-  .step .n { font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 5px; }
-  .step .q {
-    font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums;
-    font-family: var(--mono); color: var(--fg-dim); margin-top: 1px;
+  .plat .pdot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .plat .pdot.douyin { background: var(--fg); }
+  .plat .pdot.bilibili { background: var(--accent, var(--ok)); }
+  .plat b { color: var(--fg); font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  /* ── 流水线：改成一条轨道，不是七个指标卡 ─────────────────────────────
+     原来七个同尺寸格子并排，7 个环节全为 0 时就是七个空盒子，占了近
+     五分之一屏高却零信息，是整页最"空"的地方。流水线本身是一条线，
+     七个环节是线上七个节点，画成轨道才对。有积压的节点才亮、才显数字，
+     全 0 时整条安静地躺在那里，另有右侧一句总结交代状态。 */
+  .pipe {
+    display: flex; align-items: center; gap: 0; flex-wrap: nowrap;
+    margin-top: var(--sp-2); padding: 16px 18px;
+    background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 10px; overflow-x: auto; scrollbar-width: none;
   }
-  .step.has .q { color: var(--warn); }
-  .step.zero .q { color: var(--ok); }
-  .step.now { border-color: rgba(91,157,255,0.55); background: var(--info-dim); }
-  .step.now .n { color: var(--info); }
-  .step .now-tag { display: none; }
-  .step.now .now-tag { display: inline; }
+  .pipe::-webkit-scrollbar { display: none; }
+  .pipe-node { display: flex; align-items: center; gap: 7px; flex: 0 0 auto; }
+  /* 节点之间那根线：用伪元素画在节点前，第一个不画 */
+  .pipe-node + .pipe-node::before {
+    content: ""; display: block; width: 30px; height: 1px;
+    background: var(--border-2); margin-right: 7px; flex: none;
+  }
+  .pipe-node.has + .pipe-node::before,
+  .pipe-node.has::before { background: rgba(245, 181, 68, 0.45); }
+  .pipe-dot {
+    width: 9px; height: 9px; border-radius: 50%; flex: none;
+    background: transparent; border: 1px solid var(--border-2);
+  }
+  .pipe-node.has .pipe-dot {
+    background: var(--warn); border-color: var(--warn);
+    box-shadow: 0 0 0 3px var(--warn-dim);
+  }
+  .pipe-node.now .pipe-dot {
+    background: var(--info); border-color: var(--info);
+    box-shadow: 0 0 0 3px var(--info-dim);
+    animation: pulse 2s ease-in-out infinite;
+  }
+  .pipe-lb { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .pipe-node.has .pipe-lb { color: var(--fg-dim); }
+  .pipe-node.now .pipe-lb { color: var(--info); }
+  .pipe-n {
+    font-family: var(--mono); font-size: 12px; font-weight: 700;
+    font-variant-numeric: tabular-nums; color: var(--warn);
+    padding: 0 6px; border-radius: 99px; background: var(--warn-dim);
+  }
+  .pipe-node.now .pipe-n { color: var(--info); background: var(--info-dim); }
+  /* 右侧总结：把"七个 0"这一堆信息压成一句 */
+  .pipe-sum {
+    margin-left: auto; padding-left: 16px; font-size: 12px;
+    color: var(--muted); white-space: nowrap; flex: none;
+  }
+  .pipe-sum.clear { color: var(--ok); }
 
   /* ── 页签 ─────────────────────────────────────────────────────────────── */
   .tabs {
-    display: flex; gap: 2px; margin-top: var(--sp-5);
+    display: flex; gap: 2px; margin-top: var(--sp-2);
     border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none;
   }
   .tabs::-webkit-scrollbar { display: none; }
+  /* 职能分组标签（R36）：纯视觉，用 span 实现，不进 $$('.tab') 遍历，
+     因此 ALL_TABS / switchTab / 深链一个都不用改——避免「搜索页空白」重演。
+     组间竖线做分隔，标签比页签小、弱一档，不抢主导航的视觉权重。 */
+  .tab-group {
+    display: inline-flex; align-items: center; flex: 0 0 auto;
+    padding: 0 var(--sp-2) 0 var(--sp-3); margin: var(--sp-3) 2px var(--sp-3) 0;
+    border-left: 1px solid var(--border-2);
+    color: var(--muted); font-size: 11px; font-weight: 600;
+    letter-spacing: 1px; white-space: nowrap; text-transform: none;
+  }
+  .tab-group:first-child { border-left: none; margin-left: 0; }
   .tab {
     position: relative; padding: var(--sp-3) var(--sp-4);
     background: none; border: none; color: var(--muted);
@@ -202,7 +323,10 @@
   .tab[aria-selected="true"] { color: var(--fg); }
   .tab[aria-selected="true"]::after {
     content: ""; position: absolute; left: var(--sp-3); right: var(--sp-3); bottom: -1px;
-    height: 2px; background: var(--info); border-radius: 2px;
+    height: 2px; border-radius: 2px;
+    /* 两端收头的光带：中间亮、末端透明，比一根实心线更像「灯」 */
+    background: linear-gradient(90deg, transparent, var(--info) 16%, #9CC6FF 50%, var(--info) 84%, transparent);
+    box-shadow: 0 0 10px rgba(91, 157, 255, 0.75), 0 0 22px rgba(91, 157, 255, 0.30);
   }
   .tab .count {
     display: inline-block; margin-left: 5px; padding: 0 6px;
@@ -241,6 +365,52 @@
     padding: var(--sp-5) var(--sp-3); text-align: center; color: var(--muted); font-size: 13px;
   }
   .empty b { display: block; color: var(--fg-dim); font-size: 14px; margin-bottom: 4px; }
+
+  /* ── 今日关注（R35）─────────────────────────────────────────────────
+     只做聚合与导航：数字来自既有接口，点条目跳回原页签。按「处置成本」分四档：
+     必须人看 → 扫一眼 → 确认可批量 → 机器可跑但未验收（未抽检单列，不混进放行档）。
+     不新增写操作。 */
+  /* R73（2026-12-12）改卡片网格。
+     依据：kepano Minimal 的 Cards snippet（MIT）——auto-fit/minmax 网格、
+     首行加粗作标题、其余 muted 小字号、hover 只改边框不加浮起阴影。
+     原来 8 条整行色带在 1440 下吃掉近半屏，且满幅底色让「哪条最急」反而不明显。
+     现在 4×2 排开，急的程度由左侧 2px 色条 + 数字颜色表达，底色统一。 */
+  .td-grid {
+    display: grid; gap: 10px; margin-top: 4px;
+    /* 240px 是实测值：内容区 1180 宽下正好 4 列，8 张卡排成整齐的 4×2；
+       196px 会排成 5+3，第二行右侧空一截，比原来更难看。 */
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  }
+  .td-band {
+    position: relative; display: flex; flex-direction: column; gap: 6px;
+    padding: 13px 15px 12px 17px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--surface); margin: 0;
+    transition: border-color 0.15s linear, background 0.15s linear;
+  }
+  .td-band:hover { border-color: var(--border-2); background: var(--surface-2); }
+  /* 2px 状态条：够细，是提示不是装饰 */
+  .td-band::before {
+    content: ""; position: absolute; left: 0; top: 13px; bottom: 12px;
+    width: 2px; border-radius: 2px; background: var(--border-2);
+  }
+  .td-band.must::before { background: var(--danger); }
+  .td-band.should::before { background: var(--warn); }
+  .td-band.auto::before { background: var(--ok); }
+  .td-band .td-head { display: flex; align-items: baseline; gap: 8px; }
+  .td-band .td-n {
+    font-size: 24px; font-weight: 700; font-family: var(--mono);
+    font-variant-numeric: tabular-nums; line-height: 1;
+  }
+  .td-band .td-t { font-size: 13.5px; font-weight: 600; }
+  .td-band .td-d { font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .td-band .td-go { align-self: flex-start; margin-top: 2px; }
+  .td-band.must .td-n { color: var(--danger); }
+  .td-band.should .td-n { color: var(--warn); }
+  .td-band.auto .td-n { color: var(--ok); }
+  /* 0 条不是「好消息」，是「无事件」：整卡降灰，不参与视线竞争 */
+  .td-band.is-zero { opacity: 0.6; }
+  .td-band.is-zero .td-n { color: var(--muted); }
+  .td-band.allclear .td-t { color: var(--ok); }
   .err {
     padding: var(--sp-3) var(--sp-4); border-radius: var(--r-sm);
     background: var(--danger-dim); border: 1px solid rgba(255,107,107,0.3);
@@ -255,7 +425,7 @@
   pre.tail {
     margin-top: var(--sp-2); padding: var(--sp-2) var(--sp-3);
     background: #070A0F; border: 1px solid var(--border); border-radius: var(--r-sm);
-    font-family: var(--mono); font-size: 12px; line-height: 1.65; color: var(--fg-dim);
+    font-family: var(--mono); font-size: 12px; line-height: 1.65; color: #B7C2D4;
     white-space: pre-wrap; word-break: break-word;
     max-height: 260px; overflow: auto;
   }
@@ -272,7 +442,8 @@
   .seg { display: inline-flex; padding: 2px; background: var(--surface-2); border-radius: var(--r-sm); border: 1px solid var(--border); }
   .seg button {
     border: none; background: none; color: var(--muted);
-    padding: 6px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;
+    /* 2026-12-13 触控目标：6px 10px→8px 12px（高度约 30→35px；≤560 断点 44px） */
+    padding: 8px 12px; border-radius: 6px; font-size: 12px; font-weight: 600;
   }
   .seg button[aria-pressed="true"] { background: var(--surface-3); color: var(--fg); }
   .seg button .c { margin-left: 4px; font-variant-numeric: tabular-nums; opacity: 0.8; }
@@ -326,7 +497,7 @@
     margin: 0; max-height: 240px; overflow: auto;
     padding: var(--sp-2); background: #070A0F; border: 1px solid var(--border);
     border-radius: var(--r-sm); font-family: var(--mono); font-size: 12px; line-height: 1.65;
-    white-space: pre-wrap; word-break: break-word; color: var(--fg-dim);
+    white-space: pre-wrap; word-break: break-word; color: #B7C2D4;
   }
   .cmp pre.pol { background: rgba(91,157,255,0.07); border-color: rgba(91,157,255,0.25); }
   .pager { display: flex; align-items: center; justify-content: center; gap: var(--sp-3); margin-top: var(--sp-4); }
@@ -361,7 +532,7 @@
   .logbox {
     background: #070A0F; border: 1px solid var(--border); border-radius: var(--r-sm);
     padding: var(--sp-3); font-family: var(--mono); font-size: 12px; line-height: 1.7;
-    color: var(--fg-dim); white-space: pre-wrap; word-break: break-word;
+    color: #B7C2D4; white-space: pre-wrap; word-break: break-word;
     height: min(58vh, 520px); overflow: auto;
   }
 
@@ -374,23 +545,55 @@
   }
   .alert.fail { border-left-color: var(--danger); }
   .alert .t { font-size: 11px; color: var(--muted); flex: none; font-variant-numeric: tabular-nums; }
-  .alert .m { font-size: 12.5px; color: var(--fg-dim); overflow-wrap: anywhere; font-family: var(--mono); }
+  /* R37：主文案显示人话（普通字体），原始日志代码收进 details 默认折叠——
+     用户要「看得懂的文字」而不是代码。无白话映射时回退原文。 */
+  .alert .m { font-size: 13px; color: var(--fg); overflow-wrap: anywhere; }
   .alert .src { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .alert .raw { margin-top: 6px; font-size: 11px; color: var(--muted); }
+  .alert .raw summary { cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 4px; }
+  .alert .raw summary::-webkit-details-marker { display: none; }
+  .alert .raw summary::before { content: "▸"; font-size: 10px; }
+  .alert .raw[open] summary::before { content: "▾"; }
+  .alert .raw code {
+    display: block; margin-top: 4px; padding: 6px 8px; border-radius: 6px;
+    background: var(--surface-2); color: var(--fg-dim);
+    font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere;
+  }
+  /* 分组小标题：与 .sec-title 同语言，但不带 24px 上边距（组是列表的一部分） */
+  .alert-grp {
+    font-size: 11px; font-weight: 700; letter-spacing: 1.2px; color: var(--muted);
+    margin: 16px 0 8px;
+  }
+  .alert-grp:first-child { margin-top: 0; }
 
   /* ── 弹层 / toast ─────────────────────────────────────────────────────── */
+  /* 2026-12-12 修「点一下整屏黑掉、什么都看不到」：
+     原来 .modal 垂直居中且 overflow:visible，.dialog 没有最大高度。
+     dry-run 预览一次 20 条就有 1500px 高（实测 720 高窗口下 dialog
+     top=-404、按钮 footTop=1059），标题和「执行/取消」全在视口外，
+     用户看到的只是一层盖满全屏的黑遮罩，且无法滚动 → 只能刷新页面。
+     现在：顶部对齐 + 遮罩自身可滚，对话框限高 88vh 且正文独立滚动，
+     标题与按钮恒定可见。 */
   .modal {
     position: fixed; inset: 0; z-index: 60; display: none;
-    align-items: center; justify-content: center; padding: var(--sp-4);
+    align-items: flex-start; justify-content: center;
+    padding: 6vh var(--sp-4) var(--sp-4);
+    overflow-y: auto; overscroll-behavior: contain;
     background: rgba(4, 7, 12, 0.7);
   }
   .modal.on { display: flex; }
   .dialog {
-    width: min(420px, 100%); background: var(--surface); border: 1px solid var(--border-2);
+    width: min(520px, 100%);
+    max-height: 88vh;
+    display: flex; flex-direction: column;
+    background: var(--surface); border: 1px solid var(--border-2);
     border-radius: var(--r-lg); box-shadow: var(--shadow); padding: var(--sp-5);
   }
-  .dialog h3 { font-size: 16px; margin-bottom: var(--sp-2); }
-  .dialog p { font-size: 13.5px; color: var(--fg-dim); line-height: 1.65; }
-  .dialog .foot { display: flex; gap: var(--sp-2); justify-content: flex-end; margin-top: var(--sp-5); }
+  .dialog h3 { font-size: 16px; margin-bottom: var(--sp-2); flex: none; }
+  .dialog p { font-size: 13.5px; color: var(--fg-dim); line-height: 1.65;
+    flex: 1 1 auto; min-height: 0; overflow: auto; overflow-wrap: anywhere; }
+  .dialog .foot { display: flex; gap: var(--sp-2); justify-content: flex-end;
+    margin-top: var(--sp-4); flex: none; }
   .toasts {
     position: fixed; left: 50%; top: var(--sp-5); transform: translateX(-50%);
     z-index: 70; display: flex; flex-direction: column; gap: var(--sp-2); align-items: center;
@@ -407,14 +610,102 @@
   @keyframes rise { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
 
   .foot-note { margin-top: var(--sp-6); text-align: center; font-size: 11px; color: var(--muted); }
+
+  /* ══ R73 借 Obsidian 的四项（2026-12-12）═════════════════════════════════
+     来源：kepano Minimal「Cards」与「list-cards」、TfTHacker Dashboard++ 的
+     宽块独占/窄块并排、Obsidian 的 Page preview 与 Quick switcher、状态栏。
+     原则不变：不加装饰，只加秩序与可达性。 */
+
+  /* ① 窄块并排：单列在 1440 下右侧会空掉近一半。 */
+  .flow-2 { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); align-items: start; }
+  @media (min-width: 1000px) { .flow-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+  /* ② 底部状态栏：快照时间、轮次、待办统一收在这里，
+     各卡片头上的「更新于」不再重复承担这个职责。 */
+  .statusbar {
+    position: sticky; bottom: 0; z-index: 20;
+    display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+    margin-top: var(--sp-5); padding: 7px 12px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    font-size: 11.5px; color: var(--muted);
+  }
+  /* R80：sticky 面会被滚动内容穿过，半透明玻璃必须配 blur，
+     否则（手机 emulation / 不支持 blur 的浏览器）内容直接透出
+     （r80 手机截图实测翻过车）。不支持时由样式表末尾的 @supports 兜底。 */
+  .statusbar {
+    -webkit-backdrop-filter: blur(14px) saturate(1.1);
+    backdrop-filter: blur(14px) saturate(1.1);
+  }
+  .statusbar b { color: var(--fg-dim); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .statusbar .sb-sep { opacity: .45; }
+  .statusbar .sb-spacer { margin-left: auto; }
+  .statusbar .sb-key {
+    border: 1px solid var(--border-2); border-radius: 4px; padding: 0 5px;
+    font-family: var(--mono); font-size: 10.5px; color: var(--fg-dim);
+  }
+
+  /* ③ 悬停预览（Page preview）：浮层只用实底 + 一道边，不做毛玻璃——
+     它是临时信息层，越轻越好，抖光会抢走正在读的那一行。 */
+  .pvcard {
+    position: fixed; z-index: 60; width: min(420px, 78vw);
+    padding: 12px 14px; border-radius: 9px;
+    background: var(--surface-2); border: 1px solid var(--border-2);
+    box-shadow: 0 12px 32px rgba(15,35,70,.18);
+    font-size: 12.5px; line-height: 1.6; color: var(--fg-dim);
+    opacity: 0; transform: translateY(4px); pointer-events: none;
+    transition: opacity .12s linear, transform .12s linear;
+  }
+  .pvcard.on { opacity: 1; transform: none; }
+  .pvcard .pv-t { font-size: 13px; font-weight: 600; color: var(--fg); margin-bottom: 5px; }
+  .pvcard .pv-m { font-size: 11px; color: var(--muted); margin-bottom: 7px; font-family: var(--mono); }
+  .pvcard .pv-b { display: -webkit-box; -webkit-line-clamp: 12; -webkit-box-orient: vertical; overflow: hidden; }
+
+  /* ④ 命令面板（Quick switcher）：Alt+K 唤出，输入即筛，↑↓ 选择，回车执行。 */
+  .cmdk {
+    position: fixed; inset: 0; z-index: 80;
+    display: flex; align-items: flex-start; justify-content: center;
+    padding-top: 14vh; background: rgba(27, 36, 52, 0.38);
+  }
+  .cmdk[hidden] { display: none; }
+  .cmdk-box {
+    width: min(560px, 92vw); border-radius: 10px; overflow: hidden;
+    background: var(--surface-2); border: 1px solid var(--border-2);
+    box-shadow: 0 24px 60px rgba(15,35,70,.22);
+  }
+  .cmdk-box input {
+    width: 100%; padding: 13px 16px; border: none; border-bottom: 1px solid var(--border);
+    background: transparent; color: var(--fg); font-size: 14px; outline: none;
+    font-family: inherit;
+  }
+  .cmdk-list { max-height: 46vh; overflow: auto; padding: 6px; }
+  .cmdk-item {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 10px; border-radius: 6px; cursor: pointer;
+    font-size: 13px; color: var(--fg-dim);
+  }
+  .cmdk-item .k { font-size: 10.5px; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 4px; padding: 0 5px; font-family: var(--mono); }
+  .cmdk-item .g { margin-left: auto; font-size: 11px; color: var(--muted); }
+  .cmdk-item[aria-selected="true"] { background: var(--surface-3); color: var(--fg); }
+  .cmdk-empty { padding: 18px; text-align: center; color: var(--muted); font-size: 12.5px; }
+  /* 悬停预览只在有精确指针的设备上开：触屏没有 hover，长按会误触 */
+  @media (hover: none) { .pvcard { display: none; } }
+  /* 窄屏没有实体键盘，Ctrl K 提示是噪音，藏掉 */
+  @media (max-width: 620px) { .statusbar .sb-key { display: none; } }
+  @media (prefers-reduced-motion: reduce) {
+    .pvcard, .cmdk-item { transition: none !important; }
+  }
   /* 窄屏：环节改两列（三列在 390 宽会把「关键帧」「审查」压到 4 个字宽），
      动作按钮等分换行，避免右侧被裁 */
   @media (max-width: 560px) {
-    .pipe { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .actions .btn { flex: 1 1 140px; }
+    /* 轨道窄屏允许换行，连接线缩短；总结另起一行，否则会被 auto 边距顶出屏幕 */
+    .pipe { flex-wrap: wrap; row-gap: 10px; padding: 14px; }
+    .pipe-node + .pipe-node::before { width: 16px; }
+    .pipe-sum { width: 100%; margin-left: 0; padding-left: 0; }
+    .actions .btn { flex: 1 1 46%; }   /* 两个一行，第三个换行；140px 的 basis 在 390 宽会挤成一行被裁 */
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .kpi .v { font-size: 22px; }
-    .brand span { display: none; }
+    .side-brand-t span { display: none; }
     .tabs { margin-left: calc(-1 * var(--sp-2)); }
     /* R35 手机：搜索框原来的 inline min-width:260px 会把整页撑出屏幕；
        页签改横向滚动而不是换行挤压；触控目标抬到 40px 以上；
@@ -425,15 +716,131 @@
     .tabs::-webkit-scrollbar { display: none; }
     .tab { flex: 0 0 auto; min-height: 44px; }
     .seg { flex-wrap: wrap; }
-    .seg button { min-height: 40px; }
+    .seg button { min-height: 44px; }
+    .icon-btn, .icon-btn.gear-btn { width: 44px; height: 44px; }
     .card, .kv dd, .rv-why, .flow div, .hint { overflow-wrap: anywhere; }
   }
   @media (prefers-reduced-motion: reduce) {
     * { animation: none !important; transition: none !important; }
   }
+  /* ══ 中性材质层（2026-12-12 v3）══════════════════════════════════
+     替换 12-11 的 Liquid Glass 与 12-12 v2 的增强层。
+     替换理由：深底 + 紫蓝渐变 + 毛玻璃卡片 + 彩色光斑，这套组合是
+     「AI 生成页面」最典型的长相。新原则是不用滤镜，层级只由
+     「底色明度差 + 1px 实边 + 字重 + 间距」建立，视觉重量交给数据本身。
+     顺带的好处：去掉二十多处 backdrop-filter 与整层固定光斑，
+     低配机滚动不再掉帧，也省掉一整层合成。
+     回滚＝把本段换回 console.html.bak-1305-pre-glass-v2 的材质段。 */
+
+  /* 卡片：实底 + 一像素边。不加阴影，是因为所有块都在同一平面，
+     阴影会暗示它们「浮起」，而这个页面没有可浮起的层次。 */
+  .card, .rc-row {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: none;
+  }
+  /* 卡片头用「小字号 + 大字距」做标签感，不靠加粗扮标题 */
+  .card-h { padding-bottom: 10px; border-bottom: 1px solid var(--border); margin-bottom: 12px; }
+  .card-h h2 { font-size: 11px; letter-spacing: 1.4px; color: var(--muted); font-weight: 700; }
+
+  /* 页签：选中用「比底色亮一档的实底」托住，下压一条白线。
+     白线是秩序，发光是特效，这里只要前者。 */
+  .tab[aria-selected="true"] {
+    background: var(--surface-2); border-radius: 8px 8px 0 0;
+  }
+  .tab[aria-selected="true"]::after {
+    left: 0; right: 0; height: 2px; background: var(--fg); box-shadow: none;
+  }
+
+  /* 顶栏：实色 + 1px 分隔。sticky 本身已经说明它是导航层，不需要玻璃。 */
+  .top { background: var(--bg); border-bottom: 1px solid var(--border); }
+
+  /* 胶囊：不透明，靠边框分状态 */
+  .pill { background: var(--surface-2); }
+
+  /* 主按钮（R89 浅色主题）：Enterprise 蓝实心白字，hover 加深一档。
+     状态色本身在传达语义，不再叠渐变/发光装饰。 */
+  .btn.primary {
+    background: var(--info); border-color: var(--info); color: #FFFFFF;
+    box-shadow: 0 2px 8px color-mix(in srgb, var(--info) 25%, transparent);
+  }
+  .btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--info) 88%, #000); border-color: color-mix(in srgb, var(--info) 88%, #000); }
+  .btn.ok { background: var(--ok); border-color: var(--ok); color: #FFFFFF; box-shadow: none; }
+  .btn.ok:hover:not(:disabled) { background: #116B32; }
+
+  /* KPI 数字回到纯色。渐变文字会把「这个数字是好是坏」搅浑，
+     颜色本身就在传达状态，不该再叠一层装饰。 */
+  .kpi .v {
+    background: none; filter: none; color: var(--fg);
+    -webkit-background-clip: border-box; background-clip: border-box;
+    -webkit-text-fill-color: currentColor;
+  }
+  .kpi .v.ok { color: var(--ok); }
+  .kpi .v.warn { color: var(--warn); }
+  .kpi .v.danger { color: var(--danger); }
+
+  /* 流水线 0 值：0 不是「好事」，是「无事件」。降到背景层，
+     有积压的格子才会自己跳出来。 */
+  .step.zero { background: transparent; border-color: var(--border); }
+  .step.zero .q { color: var(--muted); }
+  .step.zero .n { opacity: 0.7; }
+
+  /* 处理条的左侧状态条见上方 .td-band::before（R73 起由伪元素绘制，
+     不再用 inset box-shadow——卡片圆角下 inset 阴影会切角）。 */
+
+  /* 唯一保留的动效：卡片进场 8px 上浮，只播一次（.card 是静态节点，
+     刷新不重建）。悬停抬升全部取消，静态面板不该跟着鼠标动。 */
+  @keyframes lg-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  .card { animation: lg-in .38s ease-out both; }
+  @media (prefers-reduced-motion: reduce) { .card { animation: none !important; } }
+
+  /* ── 诊断时间轴（2026-12-12）── */
+  .tl-row {
+    display: flex; align-items: flex-start; gap: 10px;
+    padding: 8px 0; border-bottom: 1px solid var(--border);
+  }
+  .tl-row:last-child { border-bottom: none; }
+  .tl-dot { width: 9px; height: 9px; border-radius: 50%; flex: none; margin-top: 5px; }
+  .tl-dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-dim); }
+  .tl-dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-dim); }
+  .tl-dot.fail { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-dim); }
+  .tl-dot.info { background: #3B82F6; box-shadow: 0 0 0 3px rgba(59,130,246,.18); }
+  .tl-body { min-width: 0; flex: 1; }
+  .tl-body b { font-size: 13px; font-weight: 600; }
+  .tl-time { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tl-msg { font-size: 12.5px; color: var(--fg-dim); line-height: 1.55; word-break: break-word; }
+  .tl-tag {
+    display: inline-block; font-size: 10.5px; padding: 1px 7px; border-radius: 999px;
+    border: 1px solid var(--border-2); color: var(--muted); margin-left: 6px;
+  }
+  .tl-tag.now { color: var(--ok); border-color: var(--ok-dim); }
+  .tl-tag.prev { color: var(--warn); border-color: var(--warn-dim); }
+  @media (prefers-reduced-transparency: reduce) {
+    .top { background: var(--surface); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .tab, .btn, .seg button, .card, .rc-row, .td-band, .td-go {
+      transition: none !important;
+    }
+    .tab:hover, .btn:hover:not(:disabled), .seg button:hover:not(:disabled),
+    .card:hover, .rc-row:hover, .td-band:hover {
+      transform: none !important;
+    }
+  }
+
   /* ── 质量队列 / 体检 / 运维（2026-12-10 扩展）── */
   .dialog p { white-space: pre-wrap; }          /* dry-run 预览保留换行 */
   .hb-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  /* 覆盖率进度条（借 Obsidian-Homepage 的项目追踪）：完成/总量一眼可见 */
+  .cov-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+  .cov-row .k { width: 40px; flex: none; font-size: 12px; color: var(--muted); }
+  .cov-meter { flex: 1; height: 6px; border-radius: 99px; background: var(--surface-3); overflow: hidden; }
+  .cov-meter i { display: block; height: 100%; border-radius: 99px; }
+  .cov-meter i.info { background: var(--info); }
+  .cov-meter i.ok { background: var(--ok); }
+  .cov-row .v { flex: none; min-width: 132px; text-align: right; font-size: 12px;
+    color: var(--fg-dim); font-variant-numeric: tabular-nums; }
   .hb-light { width: 12px; height: 12px; border-radius: 50%; background: var(--muted); }
   .hb-light.ok { background: var(--ok); }
   .hb-light.warn { background: var(--warn); }
@@ -458,6 +865,17 @@
     border-radius: 8px; padding: 6px 9px; margin-top: 6px; line-height: 1.5;
     white-space: pre-wrap; word-break: break-word; }
   .qcard .qsum { font-size: 12.5px; color: var(--fg-dim); margin-top: 6px; line-height: 1.55; }
+  /* 单条动作列：竖排在卡片右侧，不跟批量工具栏抢位置（窄屏也能点到） */
+  .qacts { display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto; }
+  .qacts .btn { white-space: nowrap; padding: 4px 9px; }
+  /* R94 建议动作徽标：高亮 = 服务端 _quality_suggest 算出的唯一建议 */
+  .qacts .qsug { font-size: 11px; color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 6px;
+    padding: 2px 8px; white-space: nowrap; text-align: center; }
+  @media (max-width: 640px) {
+    .qacts { flex-direction: row; flex-wrap: wrap; margin-top: 8px; }
+    .qcard > div { flex-wrap: wrap; }
+  }
   .minitable { width: 100%; font-size: 12px; border-collapse: collapse; }
   .minitable th { text-align: left; color: var(--muted); font-weight: 500;
     padding: 4px 8px; border-bottom: 1px solid var(--border); }
@@ -468,23 +886,533 @@
     margin-top: 8px; flex-wrap: wrap; }
   .trend-legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px;
     vertical-align: middle; margin-right: 4px; }
+  /* 键盘跳转链接（R36 / a11y）：平时移出视口，Tab 聚焦时才显现，
+     让键盘用户跳过顶栏动作直接到页签导航。不用 display:none（那样聚焦不到）。 */
+  .skip-link {
+    position: absolute; left: var(--sp-3); top: -60px; z-index: 100;
+    padding: 8px 14px; background: var(--surface-3); color: var(--fg);
+    border: 1px solid var(--border-2); border-radius: var(--r-sm);
+    font-size: 13px; font-weight: 600; text-decoration: none;
+    transition: top .15s ease;
+  }
+  .skip-link:focus { top: var(--sp-3); }
+  @media (prefers-reduced-motion: reduce) { .skip-link { transition: none; } }
+
+  /* 561~1040：不够宽放竖栏，又比手机宽得多。这个区间若沿用「单行横向滚动」，
+     实测 1000 宽仍有 4 个页签（概览/搜索/卷预览/ima 对账）落在视口外、且没有
+     任何提示，等于原来的缺陷换个尺寸复现。改自动换行，全部露出。 */
+  @media (min-width: 561px) and (max-width: 1040px) {
+    .tabs { flex-wrap: wrap; overflow: visible; row-gap: 0; }
+    .tab { min-height: 38px; }
+    .tab-group { margin: var(--sp-2) 2px var(--sp-2) 0; }
+  }
+
+  /* ══ 顶部导航（R99，2026-12-12 用户拍板 Notion/Linear 风）═════════════
+     前史：R36 顶部横滚 → R75 左侧竖栏（当时 1180px 封顶下 14 页签溢出
+     127px）。R99 全宽放开后溢出的前提消失，回到顶部导航——与 Linear 一致：
+     品牌在左、页签横排居左、快捷提示靠右，整条吸顶，内容从它底下滚过。
+     只改容器排布：.tab 仍是 <button data-tab>，$$('.tab') 遍历、
+     ALL_TABS 校验、#tab 深链、Q151 / Q157 守卫全部原样有效。
+     页签允许换行（与 561~1040 档同一理由：换行好过藏进滚动条）。
+     ≤1040px 整块不生效，回退为原来的横向页签条。 */
+  @media (min-width: 1041px) {
+    .shell {
+      /* 1180 → 1680：全宽内容 + 48px 呼吸边距，大屏不再两侧留大片空白 */
+      max-width: 1680px;
+      padding-left: 48px; padding-right: 48px;
+    }
+    /* 整条导航吸顶：玻璃面板铺满行宽，内容从底下滑过 */
+    .side {
+      position: sticky; top: 0; z-index: 40;
+      display: flex; align-items: center; flex-wrap: wrap;
+      margin: 0 -48px;                 /* 抵消 shell 边距，铺到视口两缘 */
+      padding: 0 20px 0 14px;
+      border-radius: 0; border-left: none; border-right: none;
+      border-top: none;
+      box-shadow: inset 0 1px 0 var(--glass-hi), inset 0 -1px 0 var(--glass-lo);
+      scrollbar-width: none;
+    }
+    .side::-webkit-scrollbar { display: none; }
+    .side-brand { padding: 8px 14px 8px 6px; }
+    .side-brand b { font-size: 15px; }
+
+    /* 页签横排：Linear 式药丸选中态（浅蓝染底），发光下划线退场 */
+    .tabs {
+      flex: 1 1 auto; flex-direction: row; flex-wrap: wrap;
+      align-items: center; gap: 2px;
+      margin-top: 0; border-bottom: none; overflow: visible;
+    }
+    .tab {
+      padding: 8px 12px; border-radius: 8px;
+      font-size: 13.5px; font-weight: 500;
+    }
+    .tab:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+    .tab[aria-selected="true"] {
+      background: linear-gradient(180deg,
+        color-mix(in srgb, var(--accent) 12%, transparent),
+        color-mix(in srgb, var(--accent) 5%, transparent));
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+      color: var(--fg); font-weight: 600;
+    }
+    .tab[aria-selected="true"]::after { display: none; }
+    .tab-group {
+      display: inline-flex; padding: 0 8px 0 6px; margin: 0;
+      border-left: 1px solid var(--border-2);
+    }
+    .tab-group:first-child { border-left: none; margin-left: 4px; }
+
+    .side-foot {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      margin-left: auto; padding: 0 0 0 var(--sp-3);
+      font-size: 11px; color: var(--muted); white-space: nowrap;
+    }
+    .side-foot kbd {
+      padding: 1px 5px; border-radius: 4px;
+      font-family: var(--mono); font-size: 10px;
+      background: var(--surface-2); border: 1px solid var(--border); color: var(--fg-dim);
+    }
+
+    /* 第二行页头：不再是吸顶条（吸顶让给导航），crumb 与 page-head 大标题
+       完全重复，桌面隐藏；fresh/暂停/刷新保留右对齐 */
+    .top {
+      position: static; z-index: auto;
+      background: none; border-bottom: none;
+      -webkit-backdrop-filter: none; backdrop-filter: none;
+      box-shadow: none;
+      padding: var(--sp-3) 0 0; justify-content: flex-end;
+    }
+    .top .crumb { display: none; }
+    .main { margin-top: var(--sp-2); }
+    /* 状态栏回归普通流（原 grid 跨列规则随竖栏一起退役） */
+    .statusbar { grid-column: auto; grid-row: auto; }
+  }
+
+  /* ── Obsidian 式页头（R80 → R99 微调）：kepano 的 note header 思路——大
+     标题立在内容最顶上，说明一行小字。R99 Notion/Linear 化：标题加大一档、
+     上方呼吸感加厚，与吸顶导航拉开层级。 */
+  .page-head { padding: var(--sp-5) 2px var(--sp-3); }
+  .page-head h1 { font-size: 24px; font-weight: 700; letter-spacing: 0.2px; line-height: 1.3; }
+  .page-head p { font-size: 13px; color: var(--muted); margin-top: 4px; }
+
+  /* ── D 方案玻璃层（R80，2026-12-12）──────────────────────────────────
+     必须放在全部组件定义之后：特异性相同靠源顺序覆盖。sticky 顶栏是唯一
+     用 backdrop-filter 的地方（内容要从它底下穿过，不透明就失去意义）；
+     其余组件只用边缘光 + 内高光 + sheen，零 blur，低配不卡。 */
+  .card, .td-band, .dialog, .statusbar {
+    background: var(--glass);
+    background-image: var(--glass-sheen);
+    border-color: var(--glass-line);
+    box-shadow:
+      inset 0 1px 0 var(--glass-hi),
+      inset 0 -1px 0 var(--glass-lo),
+      0 8px 24px rgba(15, 35, 70, 0.07);
+  }
+  .card:hover, .td-band:hover { border-color: var(--border-2); }
+
+  /* 顶栏：半透明 + 一次 blur（每帧只有一个层，代价可控） */
+  .top {
+    background: rgba(255, 255, 255, 0.72);
+    -webkit-backdrop-filter: blur(14px) saturate(1.1);
+    backdrop-filter: blur(14px) saturate(1.1);
+    border-bottom-color: var(--glass-line);
+  }
+  /* ── B 档强化（R81，2026-12-12）：用户拍板在 D 之上再加一档玻璃感。
+     仍是纯 CSS：只动「边缘受光」的强度，不加 blur 层、不加 WebGL。
+     三处改动各对应玻璃的一个物理特征：
+     ① 顶栏底边受光（内容从亮边下滚过，像玻璃板的裁边）；
+     ② 弹层浮在最上层，玻璃最厚，边缘光与投影都最深；
+     ③ 侧栏是常驻大面板，内高光略提一档避免和卡片拉不开层级。 */
+  .top {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.9),
+      inset 0 -1px 0 rgba(27, 36, 52, 0.08);
+  }
+  .dialog {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.95),
+      inset 0 -1px 0 rgba(27, 36, 52, 0.10),
+      0 0 0 1px rgba(27, 36, 52, 0.06),
+      0 24px 60px rgba(15, 35, 70, 0.20);
+  }
+  .side {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.9),
+      inset 0 -1px 0 var(--glass-lo),
+      0 8px 24px rgba(15, 35, 70, 0.08);
+  }
+  /* 系统级关透明 / 浏览器不支持 blur：退回不透明，功能不受影响 */
+  @media (prefers-reduced-transparency: reduce) {
+    .top { background: var(--bg); -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none; }
+    .statusbar { background: var(--surface); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  }
+  @supports not (backdrop-filter: blur(1px)) {
+    .top { background: var(--bg); box-shadow: none; }
+    .statusbar { background: var(--surface); }
+  }
+
+  /* ── R86 全量液态玻璃（2026-12-12 用户拍板 C 档）─────────────────────
+     实现说明：**不引 React/WebGL**——引依赖会破坏「单文件零依赖、断网可用」
+     硬约束。液态感两个来源：
+     ① 所有卡片级「面」统一玻璃材质（本块覆盖此前漏网的表面）；
+     ② 真·液态折射：内联 SVG feTurbulence+feDisplacementMap（见 body 开头
+        #kbLiquid）经 backdrop-filter: url() 让背后内容发生玻璃形变。
+        Chromium（Edge/Chrome）支持；Firefox/Safari 会整条丢弃该声明，
+        故先写无 url 的声明兜住基本模糊，再叠折射增强。零依赖、单文件。 */
+  .rc-row, .qcard, .pvcard, .kpi, .toast, .seg {
+    background: var(--glass);
+    background-image: var(--glass-sheen);
+    border-color: var(--glass-line);
+    box-shadow:
+      inset 0 1px 0 var(--glass-hi),
+      inset 0 -1px 0 var(--glass-lo),
+      0 6px 18px rgba(15, 35, 70, 0.06);
+  }
+  .rc-row:hover, .qcard:hover, .pvcard:hover { border-color: var(--border-2); }
+  /* 折射层只给「厚玻璃」：浮层（弹窗/命令面板/提示条）与常驻侧栏。
+     日志框保持终端实底——滚动文本上折射既费 GPU 又伤可读性。 */
+  .dialog, .cmdk, .toast {
+    backdrop-filter: blur(14px) saturate(1.15);
+    -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  }
+  .dialog, .cmdk, .toast {
+    backdrop-filter: blur(14px) saturate(1.15) url(#kbLiquid);
+    -webkit-backdrop-filter: blur(14px) saturate(1.15) url(#kbLiquid);
+  }
+  .side {
+    backdrop-filter: blur(10px) saturate(1.1) url(#kbLiquid);
+    -webkit-backdrop-filter: blur(10px) saturate(1.1) url(#kbLiquid);
+  }
+  /* 系统关透明 / 不支持 backdrop-filter：新玻璃面全部退回实底 */
+  @media (prefers-reduced-transparency: reduce) {
+    .rc-row, .qcard, .pvcard, .kpi, .toast, .seg { background: var(--surface); }
+    .dialog, .cmdk, .toast, .side {
+      background: var(--surface); -webkit-backdrop-filter: none; backdrop-filter: none;
+    }
+  }
+  @supports not (backdrop-filter: blur(1px)) {
+    .rc-row, .qcard, .pvcard, .kpi, .toast, .seg { background: var(--surface); }
+    .dialog, .cmdk, .toast, .side { background: var(--surface); }
+  }
+
+  /* ── R96 布局修正（2026-12-12 用户反馈「布局不对」）──────────────────
+     全局仪表区（动作按钮 / KPI 大卡 / 流水线环节）此前在每个页签顶部
+     都整屏重复，质量队列这类实质内容被压到半屏以下。改法：这些块只在
+     「今日关注」全量展示，其他页签只留一行状态 chips（.pills），
+     点开页签立即见实质内容。启动/停止流水线仍可从今日页或 Ctrl+K 命令
+     面板触达（cmdk 里有同名动作）。 */
+  body:not([data-tab="today"]) .actions,
+  body:not([data-tab="today"]) .kpis,
+  body:not([data-tab="today"]) #pipeTitle,
+  body:not([data-tab="today"]) #pipe { display: none; }
+  /* ── R96 玻璃增强 + 动效（2026-12-12 用户反馈「液态不明显、动效不够」）
+     排在样式表末尾靠源顺序覆盖 R86/R89。三件事：
+     ① 卡片级玻璃面透光率提高 + 真上 backdrop-filter——R86 只给卡片
+        「玻璃外观」，背后没有 blur，光域穿不过来，等于白雾；
+     ② 折射滤镜加强（scale 16→30）+ SMIL 慢速波动（见 body 开头 #kbLiquid）；
+     ③ 动效补课：切页淡入、卡片悬停浮起、角标弹入。 */
+  .rc-row, .qcard, .pvcard, .kpi, .toast, .seg, .card {
+    background: rgba(255, 255, 255, 0.60);
+    background-image: var(--glass-sheen);
+    -webkit-backdrop-filter: blur(16px) saturate(1.35);
+    backdrop-filter: blur(16px) saturate(1.35);
+  }
+  .kpi:hover, .qcard:hover, .pvcard:hover {
+    transform: translateY(-2px);
+    box-shadow: inset 0 1px 0 var(--glass-hi), 0 10px 26px rgba(15, 35, 70, 0.13);
+  }
+  .kpi, .qcard, .pvcard {
+    transition: transform .18s cubic-bezier(.2,.7,.3,1), box-shadow .18s ease,
+                border-color .18s ease;
+  }
+  /* 切页淡入：display none→block 会重启动画，无需 JS 配合 */
+  @keyframes viewIn {
+    from { opacity: 0; transform: translateY(7px); }
+    to   { opacity: 1; transform: none; }
+  }
+  .main > section[role="tabpanel"]:not([hidden]) {
+    animation: viewIn .26s cubic-bezier(.2,.7,.3,1);
+  }
+  /* 角标从空到有数字时弹入一下（:not(:empty) 首次命中即触发） */
+  @keyframes badgePop {
+    from { transform: scale(1.4); }
+    to   { transform: scale(1); }
+  }
+  .tab .count:not(:empty) { animation: badgePop .26s cubic-bezier(.2,.7,.3,1); }
+  @media (prefers-reduced-motion: reduce) {
+    .main > section[role="tabpanel"]:not([hidden]) { animation: none; }
+    .tab .count:not(:empty) { animation: none; }
+    .kpi, .qcard, .pvcard { transition: none; }
+    .kpi:hover, .qcard:hover, .pvcard:hover { transform: none; }
+  }
+  /* 系统关透明：玻璃增强块一并退回实底 */
+  @media (prefers-reduced-transparency: reduce) {
+    .rc-row, .qcard, .pvcard, .kpi, .toast, .seg, .card {
+      background: var(--surface);
+      -webkit-backdrop-filter: none; backdrop-filter: none;
+    }
+  }
+  @supports not (backdrop-filter: blur(1px)) {
+    .rc-row, .qcard, .pvcard, .kpi, .toast, .seg, .card {
+      background: var(--surface);
+      -webkit-backdrop-filter: none; backdrop-filter: none;
+    }
+  }
+
+  /* ── R99 桌面顶导航：源顺序修正（必须放最后）────────────────────────
+     上面 R80/R81 玻璃层给 .top/.side 的模糊与投影是全局规则，源顺序在本
+     媒体查询之后、同特异性后者胜——不补这一段，桌面的 .top 会重新变成
+     吸顶玻璃条，与吸顶导航叠两层。 */
+  @media (min-width: 1041px) {
+    .top {
+      position: static; z-index: auto;
+      background: none;
+      -webkit-backdrop-filter: none; backdrop-filter: none;
+      border-bottom: none;
+      box-shadow: none;
+    }
+    .side {
+      box-shadow:
+        inset 0 1px 0 var(--glass-hi),
+        inset 0 -1px 0 var(--glass-lo),
+        0 4px 16px rgba(15, 35, 70, 0.05);
+    }
+  }
+  /* 吸顶导航的退路：系统关透明 / 不支持 blur 时玻璃失效，若底色也透明，
+     内容会从导航底下「穿头」不可读——回退不透明底。 */
+  @media (min-width: 1041px) and (prefers-reduced-transparency: reduce) {
+    .side { background: var(--bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  }
+  @supports not (backdrop-filter: blur(1px)) {
+    @media (min-width: 1041px) { .side { background: var(--bg); } }
+  }
+
+  /* ══ R100（2026-12-12 用户拍板「全做」）：Obsidian 生态借鉴六件套 ══════
+     必须放在样式表最末：同特异性靠源顺序覆盖前面的浅色规则。
+     ① KPI 环形进度（Minimal cards）② callout 统一（AnuPpuccin）
+     ③ 暗色主题（Minimal light/dark schemes）④ 外观设置（Style Settings）
+     ⑤ 专注模式（Minimal focus mode）⑥ 关系图谱（graph view）。 */
+
+  /* ── ① KPI 环形进度 ── 覆盖率类指标右挂 SVG 环，队列类不挂 */
+  .kpi { display: flex; align-items: center; gap: var(--sp-3); }
+  .kpi .kpi-main { flex: 1; min-width: 0; }
+  .kpi .ring { flex: none; }
+  .kpi .ring.ok { color: var(--ok); }
+  .kpi .ring.warn { color: var(--warn); }
+
+  /* ── ② callout 统一：左边条四色。既有 .qnote（质量页疑点说明）与
+     .alert（告警行）直接并入同一视觉语言，标记不用改、只改皮。 */
+  .callout {
+    border-left: 3px solid var(--info);
+    background: color-mix(in srgb, var(--info) 7%, var(--surface));
+    border-radius: 8px; padding: 8px 12px; margin-top: 6px;
+    font-size: 12.5px; line-height: 1.55; color: var(--fg-dim);
+    word-break: break-word; white-space: pre-wrap;
+  }
+  .callout.warn {
+    border-left-color: var(--warn);
+    background: color-mix(in srgb, var(--warn) 8%, var(--surface));
+    color: var(--warn);
+  }
+  .callout.danger {
+    border-left-color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 7%, var(--surface));
+    color: var(--danger);
+  }
+  .callout.tip {
+    border-left-color: var(--ok);
+    background: color-mix(in srgb, var(--ok) 7%, var(--surface));
+    color: var(--fg-dim);
+  }
+  .qcard .qnote {
+    border-left: 3px solid var(--warn);
+    background: color-mix(in srgb, var(--warn) 8%, var(--surface));
+    border-radius: 8px;
+  }
+
+  /* ── ③ 暗色主题。单一定义挂在 html.theme-dark 上：JS 按设置项
+     （auto 跟随 prefers-color-scheme / light / dark）切换类，避免媒体
+     查询 + 类名两套定义漂移。全部前景色在暗底上重新校过对比度。 */
+  .theme-dark {
+    --bg:        #12161D;
+    --surface:   #1A2028;
+    --surface-2: #202833;
+    --surface-3: #283342;
+    --border:    #2C3644;
+    --border-2:  #3A4657;
+    --fg:        #E5EAF2;
+    --fg-dim:    #B7C2D4;
+    --muted:     #8A97AC;
+    --ok:        #4ADE80;
+    --ok-dim:    rgba(74, 222, 128, 0.12);
+    --warn:      #FBBF24;
+    --warn-dim:  rgba(251, 191, 36, 0.12);
+    --danger:    #F87171;
+    --danger-dim:rgba(248, 113, 113, 0.12);
+    --info:      #6C9EFF;
+    --info-dim:  rgba(108, 158, 255, 0.14);
+    --accent:    #6C9EFF;
+    --shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    --glass:      rgba(26, 32, 40, 0.72);
+    --glass-line: rgba(229, 234, 242, 0.10);
+    --glass-hi:   rgba(255, 255, 255, 0.10);
+    --glass-lo:   rgba(0, 0, 0, 0.28);
+    --glass-sheen: linear-gradient(180deg, rgba(255,255,255,.07), rgba(255,255,255,0) 46%);
+    color-scheme: dark;
+  }
+  html:not(.theme-dark) { color-scheme: light; }
+  .theme-dark body {
+    /* 三块彩色光域压暗：暗底上浅色版的 alpha 会发灰，减半重调 */
+    background:
+      radial-gradient(1100px 680px at 88% -12%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 62%),
+      radial-gradient(900px 620px at -8% 112%, rgba(251, 191, 36, 0.05), transparent 58%),
+      radial-gradient(760px 540px at 46% 48%, rgba(45, 212, 191, 0.05), transparent 60%),
+      var(--bg);
+  }
+  /* 浅色版里写死的白色高光在暗底会刺眼：逐个压暗 */
+  .theme-dark .top {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.35);
+  }
+  .theme-dark .dialog {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.12),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.40),
+      0 0 0 1px rgba(0, 0, 0, 0.30),
+      0 24px 60px rgba(0, 0, 0, 0.55);
+  }
+  .theme-dark .side {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.30),
+      0 4px 16px rgba(0, 0, 0, 0.35);
+  }
+  .theme-dark .tab[aria-selected="true"] {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  }
+  .theme-dark .qcard.sel { border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+  /* 日志框保持终端实底：暗色下它本来就是暗的，无需特殊处理 */
+
+  /* ── ④ 外观设置面板 ── 复用 .modal/.dialog/.seg，只补专属件 */
+  body.compact {
+    --sp-1: 3px; --sp-2: 6px; --sp-3: 9px; --sp-4: 12px; --sp-5: 18px; --sp-6: 24px;
+  }
+  body.no-motion *,
+  body.no-motion *::before,
+  body.no-motion *::after {
+    animation: none !important; transition: none !important;
+  }
+  .ap-row { display: flex; align-items: center; gap: var(--sp-3); margin-top: var(--sp-3); }
+  .ap-lb { flex: 0 0 56px; font-size: 13px; color: var(--fg-dim); }
+  .ap-swatches { display: inline-flex; gap: 8px; }
+  .ap-swatches .swatch {
+    width: 26px; height: 26px; border-radius: 50%;
+    border: 2px solid var(--border-2); background: var(--sw); cursor: pointer;
+  }
+  .ap-swatches .swatch[aria-pressed="true"] {
+    border-color: var(--fg); box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--fg);
+  }
+  /* 2026-12-13 触控目标：R99 紧凑覆盖 30px→40px（≤560 断点用 .icon-btn.gear-btn 抬到 44px） */
+  .gear-btn { width: 40px; height: 40px; }
+  .gear-btn svg { width: 16px; height: 16px; }
+
+  /* ── ⑤ 专注模式（Ctrl+Alt+F / 命令面板）：仪表区整块让位给队列内容 */
+  body.focus-mode .kpis,
+  body.focus-mode .actions,
+  body.focus-mode #pipeTitle,
+  body.focus-mode #pipe,
+  body.focus-mode .pills { display: none !important; }
+
+  /* ── ⑥ 关系图谱（二部图：主题左列 ↔ 卷右列）── */
+  .graph-wrap { width: 100%; overflow-x: auto; }
+  .graph-wrap svg { display: block; min-width: 560px; }
+  .graph-lb { font-size: 11px; fill: var(--muted); }
+  .graph-lb.t-r { text-anchor: end; }
+  .graph-link { fill: none; stroke: var(--accent); stroke-opacity: 0.28; }
+  .graph-link:hover { stroke-opacity: 0.75; }
+  .graph-node { cursor: default; }
+  .graph-node text { font-size: 11.5px; fill: var(--fg-dim); }
+  .graph-node circle.t { fill: var(--accent); fill-opacity: 0.85; }
+  .graph-node circle.b { fill: var(--muted); fill-opacity: 0.45; }
+  .graph-node:hover text { fill: var(--fg); }
+
+  /* ── 移动端浮动按钮（Things 借鉴）：窄屏才有，桌面隐藏 */
+  .float-btn {
+    display: none;
+    position: fixed; right: 14px;
+    bottom: calc(14px + env(safe-area-inset-bottom)); z-index: 45;
+    width: 44px; height: 44px; border-radius: 50%;
+    border: 1px solid var(--glass-line);
+    background: var(--glass); background-image: var(--glass-sheen);
+    -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+    color: var(--fg-dim); font-size: 18px; font-weight: 600;
+    box-shadow: 0 6px 18px rgba(15, 35, 70, 0.18);
+  }
+  @media (max-width: 1040px) { .float-btn { display: block; } }
 </style>
 </head>
 <body>
+<!-- R86/R96 液态折射滤镜：backdrop-filter: url(#kbLiquid) 引用本定义。
+     只被 CSS 引用，宽度 0 不占布局；改动 baseFrequency/scale 即调「液感」强度。
+     R96：scale 16→30（折射更明显），SMIL 让噪声场 22 秒缓慢呼吸——液面是
+     活的。prefers-reduced-motion 时由 JS 摘掉 <animate>（SMIL 不吃媒体查询）。 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<filter id="kbLiquid" x="-20%" y="-20%" width="140%" height="140%" color-interpolation-filters="sRGB">
+  <feTurbulence type="fractalNoise" baseFrequency="0.008 0.012" numOctaves="2" seed="7" result="n">
+    <animate attributeName="baseFrequency" dur="22s" repeatCount="indefinite"
+             values="0.008 0.012;0.012 0.008;0.008 0.012"/>
+  </feTurbulence>
+  <feGaussianBlur in="n" stdDeviation="2.5" result="nb"/>
+  <feDisplacementMap in="SourceGraphic" in2="nb" scale="30" xChannelSelector="R" yChannelSelector="G"/>
+</filter>
+</defs></svg>
+<a class="skip-link" href="#tabNav">跳到页签导航</a>
 <div class="shell">
-  <header class="top">
-    <div class="brand">
+  <aside class="side">
+    <div class="side-brand">
       <span class="dot" id="brandDot"></span>
-      <b>内容中台</b>
-      <span>本机控制台</span>
+      <div class="side-brand-t"><b>内容中台</b><span>本机控制台</span></div>
     </div>
+    <nav class="tabs" id="tabNav" role="tablist" aria-label="控制台页签">
+      <span class="tab-group" role="presentation">处置</span>
+      <button class="tab" role="tab" data-tab="today" aria-selected="true" aria-controls="view-today">今日关注<span class="count" id="tabTodayCount"></span></button>
+      <button class="tab" role="tab" data-tab="review" aria-selected="false" aria-controls="view-review">待复核<span class="count" id="tabReviewCount"></span></button>
+      <button class="tab" role="tab" data-tab="quality" aria-selected="false" aria-controls="view-quality">质量<span class="count" id="tabQualityCount"></span></button>
+      <button class="tab" role="tab" data-tab="dead" aria-selected="false" aria-controls="view-dead">死信<span class="count" id="tabDeadCount"></span></button>
+      <button class="tab" role="tab" data-tab="judge" aria-selected="false" aria-controls="view-judge">人工裁定</button>
+      <span class="tab-group" role="presentation">诊断</span>
+      <button class="tab" role="tab" data-tab="health" aria-selected="false" aria-controls="view-health">体检</button>
+      <button class="tab" role="tab" data-tab="timeline" aria-selected="false" aria-controls="view-timeline">时间线</button>
+      <button class="tab" role="tab" data-tab="alert" aria-selected="false" aria-controls="view-alert">告警<span class="count" id="tabAlertCount"></span></button>
+      <button class="tab" role="tab" data-tab="log" aria-selected="false" aria-controls="view-log">日志</button>
+      <button class="tab" role="tab" data-tab="ops" aria-selected="false" aria-controls="view-ops">运维</button>
+      <span class="tab-group" role="presentation">数据</span>
+      <button class="tab" role="tab" data-tab="overview" aria-selected="false" aria-controls="view-overview">概览</button>
+      <button class="tab" role="tab" data-tab="search" aria-selected="false" aria-controls="view-search">搜索</button>
+      <button class="tab" role="tab" data-tab="preview" aria-selected="false" aria-controls="view-preview">卷预览</button>
+      <button class="tab" role="tab" data-tab="reconcile" aria-selected="false" aria-controls="view-reconcile">ima 对账</button>
+    </nav>
+    <div class="side-foot"><kbd>Ctrl</kbd><kbd>K</kbd><span>快速跳转到任意页</span><a href="/gold" target="_blank" style="color:var(--accent);text-decoration:none">金标准盲标 ↗</a><button class="icon-btn gear-btn" id="btnAppearance" title="外观设置" aria-label="外观设置"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h0a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55h0a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v0a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/></svg></button></div>
+  </aside>
+  <div class="main">
+  <header class="top">
+    <div class="crumb" id="crumb">今日关注</div>
     <div class="top-right">
       <span class="fresh" id="freshInfo">连接中…</span>
+      <button class="icon-btn" id="btnPause" title="暂停自动刷新" aria-label="暂停自动刷新" aria-pressed="false">
+        <svg id="pauseIcon" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
+      </button>
       <button class="icon-btn" id="btnRefresh" title="立即刷新" aria-label="立即刷新">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6"/></svg>
       </button>
     </div>
   </header>
+  <!-- Obsidian 式页头（R80）：内容区大标题 + 一句话说明，由 switchTab 按
+       PAGE_HEAD 渲染。顶栏 crumb 保持面包屑职责，两处不重复。 -->
+  <div class="page-head">
+    <h1 id="pageHeadTitle">今日关注</h1>
+    <p id="pageHeadDesc">今天需要处置的事，按急缓分四档</p>
+  </div>
 
   <div class="stale" id="staleBar" role="status">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 8v5m0 4h.01M10.3 3.9 2.6 17a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
@@ -500,46 +1428,57 @@
       <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg><span>停止</span>
     </button>
     <button class="btn" data-act="sync">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6"/></svg><span>拉取收藏</span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6"/></svg><span>抖音收藏</span>
+    </button>
+    <button class="btn" data-act="bili">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16v12H4zM8 10v4m8-4v4"/></svg><span>B站收藏</span>
     </button>
   </div>
 
   <div class="kpis" id="kpis"></div>
+  <div class="platbar" id="platbar" aria-label="按平台统计"></div>
 
-  <div class="sec-title">流水线环节（数字＝该环节待办条数）</div>
+  <div class="sec-title" id="pipeTitle">流水线环节（数字＝该环节待办条数）</div>
   <div class="pipe" id="pipe"></div>
 
-  <nav class="tabs" role="tablist" aria-label="控制台页签">
-    <button class="tab" role="tab" data-tab="overview" aria-selected="true" aria-controls="view-overview">概览</button>
-    <button class="tab" role="tab" data-tab="search" aria-selected="false" aria-controls="view-search">搜索</button>
-    <button class="tab" role="tab" data-tab="quality" aria-selected="false" aria-controls="view-quality">质量<span class="count" id="tabQualityCount"></span></button>
-    <button class="tab" role="tab" data-tab="health" aria-selected="false" aria-controls="view-health">体检</button>
-    <button class="tab" role="tab" data-tab="review" aria-selected="false" aria-controls="view-review">待复核<span class="count" id="tabReviewCount"></span></button>
-    <button class="tab" role="tab" data-tab="log" aria-selected="false" aria-controls="view-log">日志</button>
-    <button class="tab" role="tab" data-tab="alert" aria-selected="false" aria-controls="view-alert">告警<span class="count" id="tabAlertCount"></span></button>
-    <button class="tab" role="tab" data-tab="dead" aria-selected="false" aria-controls="view-dead">死信<span class="count" id="tabDeadCount"></span></button>
-    <button class="tab" role="tab" data-tab="ops" aria-selected="false" aria-controls="view-ops">运维</button>
-    <button class="tab" role="tab" data-tab="preview" aria-selected="false" aria-controls="view-preview">卷预览</button>
-    <button class="tab" role="tab" data-tab="judge" aria-selected="false" aria-controls="view-judge">人工裁定</button>
-    <button class="tab" role="tab" data-tab="reconcile" aria-selected="false" aria-controls="view-reconcile">ima 对账</button>
-  </nav>
+  <!-- 今日关注（R35）：跨页签聚合待办，点条目跳回原页签处理 -->
+  <section id="view-today" role="tabpanel">
+    <div class="card">
+      <div class="card-h">
+        <h2>今天要处理什么</h2>
+        <span class="right" id="tdUpdated">加载中…</span>
+      </div>
+      <div class="hint" style="margin-bottom:12px">
+        按处置成本排序：红＝必须人看、黄＝扫一眼、绿＝确认可批量处理；无底色＝机器可批量跑但未验收（未抽检≠没问题）。点「去处理」跳过去。
+      </div>
+      <div id="tdBands"><div class="empty">加载中…</div></div>
+    </div>
+    <div class="card">
+      <div class="card-h"><h2>流水线状态</h2><span class="right" id="tdPipeTime"></span></div>
+      <div id="tdCoverage"><div class="empty">覆盖率加载中…</div></div>
+      <div id="tdPipe"><div class="empty">—</div></div>
+    </div>
+  </section>
 
   <!-- 概览 -->
-  <section id="view-overview" role="tabpanel" aria-labelledby="">
+  <section id="view-overview" role="tabpanel" hidden>
     <div class="sec-title">现在在做什么</div>
     <div class="card" id="nowBox"><div class="empty">加载中…</div></div>
 
-    <div class="sec-title">最近一小时速率</div>
-    <div class="card" id="ratesBox"><div class="empty">—</div></div>
+    <div class="sec-title">最近一小时速率 · 本机健康</div>
+    <div class="flow-2">
+      <div class="card" id="ratesBox"><div class="empty">—</div></div>
+      <div class="card" id="healthBox"><div class="empty">—</div></div>
+    </div>
 
-    <div class="sec-title">本机健康</div>
-    <div class="card" id="healthBox"><div class="empty">—</div></div>
+    <div class="sec-title">主题 ↔ 卷 关系图谱（半径＝条目数，线宽＝关联数）</div>
+    <div class="card" id="graphBox"><div class="empty">加载中…</div></div>
 
-    <div class="sec-title">最近结束的子任务</div>
-    <div class="card" id="doneBox"><div class="empty">—</div></div>
-
-    <div class="sec-title">每日接入记录</div>
-    <div class="card" id="eventsBox"><div class="empty">—</div></div>
+    <div class="sec-title">最近结束的子任务 · 每日接入记录</div>
+    <div class="flow-2">
+      <div class="card" id="doneBox"><div class="empty">—</div></div>
+      <div class="card" id="eventsBox"><div class="empty">—</div></div>
+    </div>
   </section>
 
   <!-- 搜索（Q77） -->
@@ -548,7 +1487,7 @@
       <input id="sq" class="input" type="search" placeholder="用自然语言搜：怎么让视频配音更有情绪 / 显卡选购 / 混音压缩" style="flex:1;min-width:260px" />
       <button class="btn" id="sqGo">搜索</button>
       <div class="spacer"></div>
-      <span class="hint">语义检索（向量）——标题里没有的词也能搜到</span>
+      <span class="hint">语义检索（向量），标题里没有的词也能搜到</span>
     </div>
     <div id="sqInfo" class="hint" style="padding:0 18px 8px"></div>
     <div id="sqList"><div class="empty">输入问题，按 Enter 搜索</div></div>
@@ -563,9 +1502,9 @@
         <button data-src="halluc" aria-pressed="false">转录核查<span class="c" id="cHalluc">0</span></button>
       </div>
       <div class="seg" id="rvTier" role="group" aria-label="按疑点档位筛选">
-        <button data-tier="C" aria-pressed="true" title="转录疑似幻觉 / 数字类疑点 / 摘要与原文主题不符——必须逐条判断">必须人看<span class="c" id="tC">0</span></button>
-        <button data-tier="B" aria-pressed="false" title="摘要有一处具体疑点，多数是同音错字——扫一眼就能放行">建议人看<span class="c" id="tB">0</span></button>
-        <button data-tier="A" aria-pressed="false" title="高置信度误判——可批量放行">可自动放行<span class="c" id="tA">0</span></button>
+        <button data-tier="C" aria-pressed="true" title="转录疑似幻觉、数字类疑点、摘要与原文主题不符。必须逐条判断">必须人看<span class="c" id="tC">0</span></button>
+        <button data-tier="B" aria-pressed="false" title="摘要有一处具体疑点，多数是同音错字。扫一眼就能放行">建议人看<span class="c" id="tB">0</span></button>
+        <button data-tier="A" aria-pressed="false" title="高置信度误判，可批量放行">可自动放行<span class="c" id="tA">0</span></button>
       </div>
       <div class="spacer"></div>
       <span class="hint"><kbd>j</kbd><kbd>k</kbd> 移动 · <kbd>1</kbd> 通过 · <kbd>2</kbd> 丢弃 · <kbd>x</kbd> 多选 · <kbd>Enter</kbd> 全文</span>
@@ -609,24 +1548,37 @@
   <section id="view-quality" role="tabpanel" hidden>
     <div class="toolbar">
       <div class="seg" id="qSeg" role="group" aria-label="按质量类别筛选">
-        <button data-cat="suspect" aria-pressed="true">摘要疑点<span class="c" id="qcSuspect">0</span></button>
-        <button data-cat="no_body" aria-pressed="false">无正文<span class="c" id="qcNobody">0</span></button>
-        <button data-cat="faith_empty" aria-pressed="false">未抽检<span class="c" id="qcEmpty">0</span></button>
-        <button data-cat="rewrite" aria-pressed="false">待重写<span class="c" id="qcRewrite">0</span></button>
+        <button data-cat="suspect" aria-pressed="true" title="必须人看，忠实度疑点需逐条判断">摘要疑点<span class="c" id="qcSuspect">0</span></button>
+        <button data-cat="rewrite" aria-pressed="false" title="机器可批量处理，已标记需重写的摘要">待重写<span class="c" id="qcRewrite">0</span></button>
+        <button data-cat="no_body" aria-pressed="false" title="机器可批量处理，证据到货但仍是 no_body">无正文<span class="c" id="qcNobody">0</span></button>
+        <button data-cat="faith_empty" aria-pressed="false" title="机器可批量抽检，ok 但尚无忠实度结论，非确认无问题">未抽检<span class="c" id="qcEmpty">0</span></button>
       </div>
       <input id="qSearch" class="input" type="search" placeholder="搜标题 / uid" style="flex:1;min-width:150px">
       <div class="spacer"></div>
       <button class="btn small" id="qRejudge" disabled>重判所选</button>
       <button class="btn small" id="qResum" disabled>重摘要所选</button>
+      <button class="btn small" id="qRewrite" disabled title="按纠错后正文重新生成摘要，保留条目记录">重写所选</button>
     </div>
     <div id="qInfo" class="hint" style="padding:0 18px 8px">
-      勾选条目后先「预览」（dry-run，不写库），确认输出再「执行」。一次最多 20 条。
+      每张卡片右侧有单条动作，也可勾选后批量处理。先「预览」（dry-run，不写库），确认输出再「执行」。一次最多 20 条。
     </div>
+    <div id="qLink" class="hint" style="padding:0 18px 8px"></div>
     <div id="qList"><div class="empty">加载中…</div></div>
     <div class="pager" id="qPager"></div>
   </section>
 
   <!-- 体检（2026-12-10 扩展）：selfcheck 结果 / 模型用量 / 趋势 -->
+  <!-- 时间线（2026-12-12）：借鉴 Temporal 三视图 + Dagster 资产健康徽章——
+       把散在心跳/告警/事件/趋势里的「时间态」合成一条可回看的诊断轴。 -->
+  <section id="view-timeline" role="tabpanel" hidden>
+    <div class="sec-title">最近运行 · 本轮 / 上轮 / 失败点（心跳轮次 + 告警合成）</div>
+    <div class="card" id="tlRecent"><div class="empty">加载中…</div></div>
+    <div class="sec-title">诊断时间轴 · 轮次与告警按时间倒序，点失败点看原文</div>
+    <div class="card" id="tlAxis"><div class="empty">—</div></div>
+    <div class="sec-title">近 30 天事件密度 · 告警 fail 叠加在趋势上</div>
+    <div class="card" id="tlTrend"><div class="empty">—</div></div>
+  </section>
+
   <section id="view-health" role="tabpanel" hidden>
     <div class="sec-title">体检 · selfcheck（收工时自动跑，双解释器各一遍）</div>
     <div class="card" id="scBox"><div class="empty">加载中…</div></div>
@@ -638,10 +1590,11 @@
 
   <!-- 运维（2026-12-10 扩展）：心跳 / 计划任务 / 备份 / 失效收藏 -->
   <section id="view-ops" role="tabpanel" hidden>
-    <div class="sec-title">流水线心跳 · 计划任务每 5 分钟拉起一轮</div>
-    <div class="card" id="hbBox"><div class="empty">加载中…</div></div>
-    <div class="sec-title">计划任务</div>
-    <div class="card" id="tasksBox"><div class="empty">—</div></div>
+    <div class="sec-title">流水线心跳 · 计划任务（每 5 分钟拉起一轮）</div>
+    <div class="flow-2">
+      <div class="card" id="hbBox"><div class="empty">加载中…</div></div>
+      <div class="card" id="tasksBox"><div class="empty">—</div></div>
+    </div>
     <div class="sec-title">备份</div>
     <div class="card" id="backupBox"><div class="empty">—</div></div>
     <div class="sec-title">失效收藏 · gone（加回收藏自动恢复，控制台不改此标记）</div>
@@ -677,7 +1630,21 @@
     <div id="rcBox"><div class="empty">加载中…</div></div>
   </section>
 
-  <div class="foot-note" id="footNote">本机控制台 · 127.0.0.1 · 不上云 · 数据 6 秒轮询</div>
+  </div>
+
+  <footer class="statusbar" role="status" aria-live="off">
+    <span class="dot" id="sbDot"></span>
+    <span id="sbState">连接中…</span>
+    <span class="sb-sep">·</span>
+    <span>快照 <b id="sbSnap">—</b></span>
+    <span class="sb-sep">·</span>
+    <span id="sbRound">轮次 —</span>
+    <span class="sb-sep">·</span>
+    <span>待办 <b id="sbTodo">—</b></span>
+    <span class="sb-spacer"></span>
+    <span id="footNote">数据 6 秒轮询</span>
+    <span class="sb-key" title="打开命令面板">Ctrl K</span>
+  </footer>
 </div>
 
 <div class="bulkbar" id="bulkBar">
@@ -688,6 +1655,14 @@
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
   </button>
 </div>
+
+<div class="cmdk" id="cmdk" hidden>
+  <div class="cmdk-box" role="dialog" aria-modal="true" aria-label="命令面板">
+    <input id="cmdkInput" type="text" placeholder="输入页签名或动作，回车执行" autocomplete="off" spellcheck="false">
+    <div class="cmdk-list" id="cmdkList" role="listbox"></div>
+  </div>
+</div>
+<div class="pvcard" id="pvCard" aria-hidden="true"></div>
 
 <div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
   <div class="dialog">
@@ -701,8 +1676,61 @@
 </div>
 <div class="toasts" id="toasts" aria-live="polite"></div>
 
+<!-- R100 外观设置面板（Style Settings 借鉴）：主题/强调色/密度/动效。
+     全部状态存 localStorage（每浏览器一份），不发请求不碰服务端。 -->
+<div class="modal" id="apPanel" role="dialog" aria-modal="true" aria-labelledby="apTitle">
+  <div class="dialog" tabindex="-1">
+    <h3 id="apTitle">外观设置</h3>
+    <div class="ap-row"><span class="ap-lb">主题</span>
+      <div class="seg" id="apTheme">
+        <button data-v="auto" aria-pressed="true">跟随系统</button>
+        <button data-v="light" aria-pressed="false">浅色</button>
+        <button data-v="dark" aria-pressed="false">深色</button>
+      </div>
+    </div>
+    <div class="ap-row"><span class="ap-lb">强调色</span>
+      <div class="ap-swatches" id="apAccent">
+        <button class="swatch" data-v="" style="--sw:#1D4ED8" title="默认蓝（恢复）" aria-label="默认蓝"></button>
+        <button class="swatch" data-v="#0F766E" style="--sw:#0F766E" title="青" aria-label="青"></button>
+        <button class="swatch" data-v="#7C3AED" style="--sw:#7C3AED" title="紫" aria-label="紫"></button>
+        <button class="swatch" data-v="#B45309" style="--sw:#B45309" title="琥珀" aria-label="琥珀"></button>
+        <button class="swatch" data-v="#15803D" style="--sw:#15803D" title="绿" aria-label="绿"></button>
+      </div>
+    </div>
+    <div class="ap-row"><span class="ap-lb">密度</span>
+      <div class="seg" id="apDensity">
+        <button data-v="cozy" aria-pressed="true">舒适</button>
+        <button data-v="compact" aria-pressed="false">紧凑</button>
+      </div>
+    </div>
+    <div class="ap-row"><span class="ap-lb">动效</span>
+      <div class="seg" id="apMotion">
+        <button data-v="on" aria-pressed="true">开</button>
+        <button data-v="off" aria-pressed="false">关</button>
+      </div>
+    </div>
+    <div class="foot"><button class="btn ghost" id="apClose">关闭</button></div>
+  </div>
+</div>
+<!-- R100 移动端浮动按钮（Things 借鉴）：窄屏才有，点按=回顶部，长按=刷新整页 -->
+<button class="float-btn" id="btnFloat" title="回顶部（长按刷新）" aria-label="回顶部">↑</button>
+
 <script>
 'use strict';
+
+/* file:// 直接打开本文件时，相对路径 /api/* 会解析成 file:///api/*，
+   且写操作的 __CONSOLE_TOKEN__ 由服务端注入——两者都会让页面报 Failed to fetch。
+   同理，若由别的源（如预览面板的代理端口）托管，/api/* 会打到错误 host，
+   服务端又没发 CORS 头，页面只看到「无法连接」却被误导去重启动服务。
+   统一判定「入口必须是 127.0.0.1:18888 或 localhost:18888」，否则跳回本机入口，
+   保留 #tab 深链。这样「服务活着但入口错」与「服务真挂了」不会混为一谈。 */
+const BAD_ORIGIN = location.protocol === 'file:'
+  || (location.hostname !== '127.0.0.1' && location.hostname !== 'localhost')
+  || (location.port && location.port !== '18888');
+if (BAD_ORIGIN) {
+  location.replace('http://127.0.0.1:18888/' + location.hash);
+  throw new Error('控制台须由本机服务 127.0.0.1:18888 提供，正在跳转');
+}
 
 /* ── 工具 ─────────────────────────────────────────────────────────────── */
 const $  = (s, r = document) => r.querySelector(s);
@@ -715,6 +1743,27 @@ function esc(s) {
 function num(n) {
   const v = Number(n);
   return Number.isFinite(v) ? v.toLocaleString('zh-CN') : '—';
+}
+
+/* 分页控件单源（R75）。此前待复核 / 质量 / 失效集合各写一套「上一页 + 第 X / Y 页 +
+   下一页」，按钮文案（带不带 ‹ ›）、文字类名、边界算法三处都不同，改每页条数时
+   漏改过其中一份。这里只统一「渲染」与「翻页算术」，各处仍各自决定怎么取数。
+   always=true 给待复核用：它单页时也要显示「共 N 条」，那是有用信息；
+   质量与失效集合的总数在别处已经显示过，再写一遍就是重复。 */
+function pagerHTML(page, pages, total, opts) {
+  const o = opts || {};
+  const p = Math.max(1, Number(page) || 1);
+  const all = Math.max(1, Number(pages) || 1);
+  if (all <= 1 && !o.always) return '';
+  const cnt = o.total === false ? '' : ` · 共 ${num(total)} 条`;
+  return `<button class="btn small ghost" data-page="prev" ${p <= 1 ? 'disabled' : ''}>上一页</button>`
+    + `<span class="info">第 ${p} / ${all} 页${cnt}</span>`
+    + `<button class="btn small ghost" data-page="next" ${p >= all ? 'disabled' : ''}>下一页</button>`;
+}
+function pagerTarget(dir, page, pages) {
+  const p = Math.max(1, Number(page) || 1);
+  const all = Math.max(1, Number(pages) || 1);
+  return dir === 'next' ? Math.min(all, p + 1) : Math.max(1, p - 1);
 }
 function bytes(n) {
   if (!Number.isFinite(Number(n))) return '—';
@@ -741,6 +1790,28 @@ function toast(msg, kind) {
   el.textContent = msg;
   $('#toasts').appendChild(el);
   setTimeout(() => el.remove(), 3800);
+}
+
+/* 失败态四分（借鉴 Grafana / evidence-dashboards 的「可见错误态」规范）：
+   网络不可达、HTTP 非 2xx、请求超时、JSON 解析失败，各有各的文案与灯色。
+   旧版无论哪种都报「无法连接 127.0.0.1:18888」，服务明明在跑、只是某接口
+   500 时也误导人去重启服务。返回 {kind,title,detail,tone}。 */
+function describeFetchError(e, path) {
+  const name = (e && e.name) || '';
+  const msg = String((e && e.message) || e || '');
+  if (name === 'AbortError' || /timeout|超时/i.test(msg)) {
+    return { kind: 'timeout', title: '请求超时', detail: `${path} 超过等待时间未响应。服务可能正忙，稍后自动重试`, tone: 'warn' };
+  }
+  const m = msg.match(/HTTP (\d{3})/);
+  if (m) {
+    const code = Number(m[1]);
+    const hint = code >= 500 ? '服务端内部错误，看「日志 / 告警」页' : (code === 404 ? '接口不存在，版本可能不匹配' : '请求被拒绝');
+    return { kind: 'http', title: `接口返回 HTTP ${code}`, detail: `${path} ${hint}`, tone: 'warn' };
+  }
+  if (e instanceof SyntaxError || /json|unexpected token/i.test(msg)) {
+    return { kind: 'parse', title: '返回内容不是 JSON', detail: `${path} 可能被代理改写或返回了错误页`, tone: 'warn' };
+  }
+  return { kind: 'network', title: '无法连接到本机服务', detail: '127.0.0.1:18888 没在监听。确认计划任务 DouyinKB_Console 已启动', tone: 'danger' };
 }
 
 async function getJSON(path, ms = 8000) {
@@ -779,7 +1850,12 @@ async function postJSON(path, body, ms = 20000) {
 /* ── 状态 ─────────────────────────────────────────────────────────────── */
 const S = {
   snap: null,
-  tab: 'overview',
+  tab: 'today',
+  // 暂停只在本次会话生效：刷新页面自动恢复自动刷新，避免长期暂停后数据静默过期。
+  paused: false,
+  // 告警原文的展开态：轮询重画后保留用户正在看的条目（与 review.open 同款模式）
+  alertOpen: new Set(),
+  coverageTotal: 0,
   review: {
     rows: [], total: 0, offset: 0, limit: 20, source: 'all',
     // Q69：疑点档位。默认 'C'（必须人看）——一千条同质的疑点没人看，
@@ -817,7 +1893,6 @@ function renderTop() {
   if (!snap) return;
   const h = snap.health || {};
   const c = snap.counts || {};
-  const daemon = !!h['守护在跑'];
   const ollama = !!h['ollama可达'];
   const disk = Number(h['磁盘剩余GB']);
   const diskTone = !Number.isFinite(disk) ? '' : disk < 20 ? 'danger' : disk < 60 ? 'warn' : 'ok';
@@ -828,38 +1903,75 @@ function renderTop() {
   const imgDate = h['图片最近到期日'] || '—';
   const imgTone = imgStale > 0 ? 'danger' : imgDue > 0 ? 'warn' : 'ok';
 
-  $('#brandDot').className = 'dot ' + (daemon ? 'ok pulse' : 'warn');
+  const ds = daemonState();
+  $('#brandDot').className = 'dot ' + ds.dot;
   $('#pills').innerHTML = [
-    `<span class="pill ${daemon ? 'ok' : 'warn'}"><span class="dot ${daemon ? 'ok pulse' : 'warn'}"></span>守护 <b>${daemon ? '在跑' : '已停'}</b></span>`,
+    `<span class="pill ${ds.tone}"><span class="dot ${ds.dot}"></span>守护 <b>${ds.text}</b></span>`,
     `<span class="pill ${ollama ? 'ok' : 'danger'}"><span class="dot ${ollama ? 'ok' : 'danger'}"></span>本地模型 <b>${ollama ? '可达' : '不可达'}</b></span>`,
     `<span class="pill ${diskTone}">磁盘剩余 <b>${Number.isFinite(disk) ? disk.toFixed(1) + ' GB' : '—'}</b></span>`,
     `<span class="pill ${imgTone}" title="图片直链最近到期 ${imgDate}；已过期 ${num(imgStale)} 张">图片到期 <b>${num(imgDue + imgStale)}</b></span>`,
     `<span class="pill">待复核 <b>${num(c['待复核'] || 0)}</b></span>`,
   ].join('');
 
+  // R100 KPI 环形进度（Minimal cards 借鉴）：覆盖率类指标（已转录/已摘要
+  // 相对条目总数）才有环，队列类（待复核/已剔除）没有分母、不加。
+  const kpiTotal = c['条目总数'] || 0;
+  const kpiRing = (v, tone) => {
+    if (!kpiTotal || !v) return '';
+    const pct = Math.min(100, Math.round(v / kpiTotal * 100));
+    const CIRC = (2 * Math.PI * 15.5).toFixed(1);
+    return `<svg class="ring ${tone}" viewBox="0 0 40 40" width="40" height="40" aria-hidden="true" role="img" aria-label="${pct}%">
+      <circle cx="20" cy="20" r="15.5" fill="none" stroke="var(--border)" stroke-width="4"/>
+      <circle cx="20" cy="20" r="15.5" fill="none" stroke="currentColor" stroke-width="4"
+        stroke-linecap="round" stroke-dasharray="${(2 * Math.PI * 15.5 * pct / 100).toFixed(1)} ${CIRC}"
+        transform="rotate(-90 20 20)"/>
+      <text x="20" y="21" text-anchor="middle" font-size="9" font-weight="600" fill="currentColor">${pct}%</text>
+    </svg>`;
+  };
   const kpis = [
-    ['已转录', c['已转录'] || 0, 'ok', '条有正文'],
-    ['已摘要', c['已摘要'] || 0, 'ok', '条索引卡片'],
-    ['待复核', c['待复核'] || 0, (c['待复核'] || 0) > 0 ? 'warn' : 'ok', '条需人工判断'],
-    ['已剔除', c['价值过滤剔除'] || 0, '', '条不进知识库'],
+    ['已转录', c['已转录'] || 0, 'ok', '条有正文', true],
+    ['已摘要', c['已摘要'] || 0, 'ok', '条索引卡片', true],
+    ['待复核', c['待复核'] || 0, (c['待复核'] || 0) > 0 ? 'warn' : 'ok', '条需人工判断', false],
+    ['已剔除', c['价值过滤剔除'] || 0, '', '条不进知识库', false],
   ];
-  $('#kpis').innerHTML = kpis.map(([k, v, tone, sub]) => `
-    <div class="kpi"><div class="k">${k}</div>
-      <div class="v ${tone}">${num(v)}</div><div class="sub">${sub}</div></div>`).join('');
+  $('#kpis').innerHTML = kpis.map(([k, v, tone, sub, hasRing]) => `
+    <div class="kpi"><div class="kpi-main">
+      <div class="k">${k}</div>
+      <div class="v ${tone}">${num(v)}</div><div class="sub">${sub}</div>
+    </div>${hasRing ? kpiRing(v, tone) : ''}</div>`).join('');
+
+  // 平台分布（2026-12-13）：快照 by_platform 按 platform 分组，新平台自动出现。
+  // 只展示总数≥1 的平台；抖音/B站给固定色点，其他平台用统一中性色点。
+  const platData = snap.by_platform || {};
+  const platKeys = Object.keys(platData).filter(p => (platData[p].总数 || 0) > 0);
+  $('#platbar').innerHTML = platKeys.map(p => {
+    const d = platData[p];
+    const label = p === 'douyin' ? '抖音' : p === 'bilibili' ? 'B站' : esc(p);
+    const dotCls = p === 'douyin' ? 'douyin' : p === 'bilibili' ? 'bilibili' : '';
+    return `<span class="plat" title="${label}：已转录 ${num(d.已转录)} · 已摘要 ${num(d.已摘要)}">
+      <span class="pdot ${dotCls}"></span>${label} <b>${num(d.总数)}</b>
+      <span>转录 ${num(d.已转录)} / 摘要 ${num(d.已摘要)}</span></span>`;
+  }).join('');
 
   const running = (snap.latest && snap.latest['进行中']) || [];
   const activeSteps = new Set(running.map(a => STEP_OF_SCRIPT[a.script]).filter(Boolean));
+  // 流水线轨道：有积压的节点才亮、才显数字；七个环节全 0 时右侧给一句总结，
+  // 不再让七块空盒子占掉五分之一屏高。标题里仍写「数字＝该环节待办条数」。
+  const pipeTotal = STEPS.reduce((a, [k]) => a + (Number(c[k]) || 0), 0);
   $('#pipe').innerHTML = STEPS.map(([key, label]) => {
-    const n = c[key] || 0;
-    const cls = ['step', n > 0 ? 'has' : 'zero', activeSteps.has(key) ? 'now' : ''].join(' ');
-    return `<div class="${cls}">
-      <div class="n">${esc(label)}<span class="now-tag dot pulse" style="width:5px;height:5px;background:currentColor"></span></div>
-      <div class="q">${num(n)}</div>
+    const n = Number(c[key]) || 0;
+    const cls = ['pipe-node', n > 0 ? 'has' : '', activeSteps.has(key) ? 'now' : ''].join(' ').trim();
+    return `<div class="${cls}" title="${esc(label)}：${n} 条待办">
+      <span class="pipe-dot"></span>
+      <span class="pipe-lb">${esc(label)}</span>
+      ${n > 0 ? `<b class="pipe-n">${num(n)}</b>` : ''}
     </div>`;
-  }).join('');
+  }).join('') + `<div class="pipe-sum${pipeTotal ? '' : ' clear'}">${
+    pipeTotal ? `共 ${num(pipeTotal)} 条待办` : '本轮无积压'}</div>`;
 
-  $('#tabReviewCount').textContent = num(c['待复核'] || 0);
-  $('#tabReviewCount').className = 'count' + ((c['待复核'] || 0) === 0 ? ' zero' : '');
+  // 待复核角标只由 loadToday（rv.counts.all）与 loadReview 写，快照这里不再写：
+  // 快照来自流水线日志、口径曾与复核队列不一致，两处同时写会互相覆盖，
+  // 用户点完队列仍看到旧数字（2026-12-12 实测 24 vs 13）。
 }
 
 function renderNow() {
@@ -870,11 +1982,14 @@ function renderNow() {
   const log = latest['流水线日志'] || [];
 
   if (!running.length) {
+    const ds = daemonState();
     $('#nowBox').innerHTML = `
       <div class="empty"><b>当前没有子任务在跑</b>
-      ${S.snap && S.snap.health && S.snap.health['守护在跑']
-        ? '守护在轮询，下一波任务很快开始。'
-        : '守护进程已退出。点上方「启动流水线」继续；若要处理完当日收藏，也可以先点「拉取收藏」。'}</div>
+      ${ds.text === '在跑'
+        ? '守护在轮询，下一波任务很快开始，不需要手动操作。'
+        : ds.fresh
+          ? '上一轮已结束。守护是批处理式：跑完即退，计划任务每 5 分钟再拉起，不需要手动操作。'
+          : '守护进程已停，快照也已过期。点上方「启动流水线」继续；若要处理当日收藏，也可以先点「拉取收藏」。'}</div>
       ${log.length ? `<pre class="tail">${esc(log.slice(-8).join('\n'))}</pre>` : ''}`;
   } else {
     $('#nowBox').innerHTML = running.map((a, i) => `
@@ -936,27 +2051,400 @@ async function loadSnap() {
     const snap = await getJSON('/api/progress', 10000);
     S.snap = snap;
     renderTop(); renderNow(); renderRates(); renderHealth();
+    // 「今日关注」底部那条流水线状态也吃 S.snap。启动时 loadSnap() 是异步的，
+    // loadToday() 紧跟着同步跑，那一刻 S.snap 还是 null，于是这里一直是
+    // 「进度快照尚未加载」；而本函数回来后又从不补渲染，除非切走再切回才恢复。
+    // 补这一行，让它在快照到达后立刻自己填上，并随 6 秒轮询保持新鲜。
+    // 同上：覆盖率进度条也吃 S.snap.counts，启动时同样跑在快照到达之前，
+    // 结果两条进度条永远停在「— / 3,424 · —」。快照一到就补算一次。
+    renderTodayPipe();
+    renderCoverage();
+    renderStatusbar();
     const at = new Date(snap.at);
     const age = isNaN(at) ? 0 : (Date.now() - at.getTime()) / 1000;
     $('#freshInfo').textContent = `更新于 ${clock(snap.at)}`;
     const stale = age > 120;
     $('#staleBar').classList.toggle('on', stale);
-    if (stale) $('#staleText').textContent = `进度数据已 ${Math.round(age / 60)} 分钟没更新——本机流水线可能已停，或进度上报进程没起来`;
+    if (stale) $('#staleText').textContent = `进度数据已 ${Math.round(age / 60)} 分钟没更新。本机流水线可能已停，或进度上报进程没起来`;
   } catch (e) {
-    $('#freshInfo').textContent = '无法连接到本机服务';
+    const d = describeFetchError(e, '/api/progress');
+    $('#freshInfo').textContent = d.title;
     $('#staleBar').classList.add('on');
-    $('#staleText').textContent = '无法连接 127.0.0.1:18888。确认 console.cmd 已启动，然后刷新页面。';
-    $('#brandDot').className = 'dot danger';
+    $('#staleText').textContent = `${d.title}：${d.detail}`;
+    $('#brandDot').className = 'dot ' + d.tone;
   }
 }
 
+/* ── 今日关注（R35）───────────────────────────────────────────────────
+   数据源全部复用既有接口，零新增服务端逻辑、零写操作。
+   聚合口径与对应页签完全一致：
+     复核 A/B/C  ← /api/review   tier_counts（C=必须人看，A=可放行）
+     质量 suspect/no_body/rewrite ← /api/quality counts
+     死信        ← /api/deadletter open
+     告警 fail   ← /api/alerts   status=fail
+   任一条目失败只降级该项为「—」，不让整页崩掉。 */
+/* R95 已读角标（2026-12-12 用户拍板）：进过对应页签就记「已读水位线」，
+   角标只在当前数比水位更高（有新增）时才显示；看过就不再挂着数字。
+   水线存 sessionStorage（按浏览器会话一份）：本次打开页面期间「已读
+   不显示」，关掉页面重开提醒会重新出现——若用 localStorage 永久记忆，
+   数量长期不变时角标会从此长眠（20:53 用户反馈「徽标只有点击才显示」
+   的诱因之一）。手机和电脑各自记各自的，不进服务端。
+   已知近似：处理掉旧的又来新的，角标显示的是合并后的当前总数。 */
+function readMark(k) {
+  try { return parseInt(sessionStorage.getItem('kbRead_' + k) || '0', 10) || 0; }
+  catch (e) { return 0; }
+}
+function markRead(k, v) {
+  /* 2026-12-12 全面检查修复：原来这里写 localStorage、readMark 读 sessionStorage，
+     写进去的水位永远读不到 → readMark 恒 0 → 有数就常显，R95 拍板的
+     「已读不显示」整条失效。统一 sessionStorage（会话级，与 readMark 同源）。 */
+  try { sessionStorage.setItem('kbRead_' + k, String(Math.max(v, readMark(k)))); }
+  catch (e) {}
+}
+function setBadge(el, k, cur) {
+  if (!el) return;
+  const show = cur > readMark(k);
+  el.textContent = show ? num(cur) : '';
+  el.className = 'count' + (show ? '' : ' zero');
+}
+
+async function loadToday() {
+  const box = $('#tdBands');
+  const safeGet = async (path, ms) => {
+    try { return await getJSON(path, ms); } catch (e) { return { __err: e.message }; }
+  };
+  const [rv, qa, dl, al, js] = await Promise.all([
+    safeGet('/api/review?limit=1&tier=C', 12000),
+    safeGet('/api/quality?cat=suspect&size=1', 12000),
+    safeGet('/api/deadletter', 12000),
+    loadAlertsQuiet(),
+    safeGet('/api/judge/stats', 12000),
+  ]);
+
+  const tc = rv.tier_counts || {};
+  const qc = qa.counts || {};
+  const n = (v) => (typeof v === 'number' ? v : 0);
+  // 复核角标唯一来源之一：与复核页 counts.all 同口径（进卷 + 疑点）。
+  // 此前 renderToday 用流水线快照的「待复核」，与复核队列口径不一致，
+  // 两处轮询互相覆盖 → 点完队列仍显示旧数。
+  // 注意顺序：n 必须先定义（此处曾把它写在 n 之前，TDZ 抛错导致整块
+  // loadToday 中断，角标与今日卡片全空）。
+  if (!rv.__err) {
+    const all = n(rv.counts && rv.counts.all);
+    setBadge($('#tabReviewCount'), 'review', all);
+  }
+  // 全库总量只从现有 judge/stats 取，不新增接口；取不到就不画进度条
+  S.coverageTotal = js.__err ? 0 : n(js.total);
+  const must = [
+    { label: '复核 · 必须人看', desc: '摘要/转录高置信疑点，需逐条判断', count: n(tc.C), tab: 'review' },
+    { label: '死信 · 待裁决', desc: '同步冲突，留旧数据或采新数据', count: n(dl.open), tab: 'dead' },
+    { label: '告警 · 失败', desc: '日志里的 Traceback / ERROR 硬信号', count: al.fail, tab: 'alert' },
+  ];
+  const should = [
+    { label: '复核 · 建议人看', desc: '多数是同音错字，扫一眼放行', count: n(tc.B), tab: 'review' },
+  ];
+  const auto = [
+    { label: '复核 · 可自动放行', desc: '高置信度误判，可批量处理', count: n(tc.A), tab: 'review' },
+    { label: '质量 · 待重写', desc: '机器可批量重写摘要', count: n(qc.rewrite), tab: 'quality' },
+    { label: '质量 · 无正文', desc: '证据到货，机器可批量重摘', count: n(qc.no_body), tab: 'quality' },
+  ];
+  // 未抽检「ok 但尚无忠实度结论」——只是没机器验过，不等于确认没问题。
+  // 单列一档，避免混进「可自动放行」造成误导（Label Studio 的锚定效应警告）。
+  const pending = [
+    { label: '质量 · 未抽检', desc: '机器可批量抽检；未验过≠确认无问题', count: n(qc.faith_empty), tab: 'quality' },
+  ];
+  const total = [...must, ...should, ...auto, ...pending].reduce((s, x) => s + x.count, 0);
+  // R95：今日页签角标同样走已读水位线；正在本页＝已读
+  if (S.tab === 'today') markRead('today', total);
+  setBadge($('#tabTodayCount'), 'today', total);
+  // 质量角标在这里也刷一份（boot 时质量页还没加载过）；正在质量页则由
+  // loadQuality 记已读，这里不覆盖
+  if (S.tab !== 'quality') {
+    setBadge($('#tabQualityCount'), 'quality', n(qc.suspect) + n(qc.rewrite));
+  }
+
+  const band = (items, tone) => items.map(x => `
+    <div class="td-band ${tone}${x.count ? '' : ' is-zero'}">
+      <div class="td-head"><span class="td-n">${x.count}</span><span class="td-t">${esc(x.label)}</span></div>
+      <div class="td-d">${esc(x.desc)}</div>
+      <button class="btn small ghost td-go" data-goto="${x.tab}" ${x.count ? '' : 'disabled'}>去处理</button>
+    </div>`).join('');
+
+  if (rv.__err && dl.__err && qa.__err && al.__err) {
+    box.innerHTML = `<div class="empty"><b>数据读取失败</b>${esc(rv.__err)}</div>`;
+    return;
+  }
+  // pending 档用中性色（无 .td-band 修饰），与「确认可放行」视觉区分
+  box.innerHTML = '<div class="td-grid">' +
+    band(must, 'must') + band(should, 'should') + band(auto, 'auto') + band(pending, '') +
+    '</div>' +
+    (total ? '' : '<div class="empty" style="padding:16px 0">当前没有待处理项</div>');
+  box.querySelectorAll('[data-goto]').forEach(b =>
+    b.addEventListener('click', () => switchTab(b.dataset.goto)));
+
+  const errs = [rv, qa, dl, js].filter(x => x.__err);
+  $('#tdUpdated').textContent = errs.length
+    ? `部分数据读取失败（${errs.length} 项），其余正常`
+    : `更新于 ${clock(new Date().toISOString())}`;
+  renderCoverage();
+  renderTodayPipe();
+}
+
+function renderCoverage() {
+  const el = $('#tdCoverage');
+  const total = Number(S.coverageTotal);
+  if (!el) return;
+  if (!Number.isFinite(total) || total <= 0) {
+    el.innerHTML = '<div class="hint">全库总量暂不可用，覆盖率不显示</div>';
+    return;
+  }
+  const c = (S.snap && S.snap.counts) || {};
+  const row = (label, done, tone) => {
+    const v = Number(done);
+    const ok = Number.isFinite(v);
+    const pct = ok ? Math.max(0, Math.min(100, Math.round(v / total * 100))) : 0;
+    return `<div class="cov-row"><span class="k">${esc(label)}</span>`
+      + `<span class="cov-meter"><i class="${tone}" style="width:${pct}%"></i></span>`
+      + `<span class="v">${ok ? num(v) : '—'} / ${num(total)} · ${ok ? pct + '%' : '—'}</span></div>`;
+  };
+  el.innerHTML = row('转录', c['已转录'], 'info') + row('摘要', c['已摘要'], 'ok');
+}
+
+async function loadAlertsQuiet() {
+  try {
+    const j = await getJSON('/api/alerts', 12000);
+    const rows = j.rows || [];
+    return { fail: rows.filter(r => r.status === 'fail').length };
+  } catch (e) { return { fail: 0, __err: e.message }; }
+}
+
+function renderTodayPipe() {
+  const snap = S.snap;
+  const el = $('#tdPipe');
+  $('#tdPipeTime').textContent = snap && snap.at ? `快照 ${clock(snap.at)}` : '—';
+  if (!snap) { el.innerHTML = '<div class="empty">进度快照尚未加载</div>'; return; }
+  const stale = snap.at && (Date.now() - new Date(snap.at).getTime()) > 120000;
+  // 求和必须走 snapPending()：num() 返回带千分位字符串，直接相加会拼出 "0000000"。
+  // 这两个口径只在这里和底部状态栏用，统一到 helper，避免两处算法漂移。
+  const pending = snapPending();
+  const now = snapNowLabel();
+  el.innerHTML = `
+    <div class="hb-line">
+      <span class="hb-light ${stale ? 'stale' : 'ok'}"></span>
+      <span>${stale ? '快照已过期。流水线可能已停' : '进度上报正常'}</span>
+      <span class="pill">当前 <b>${esc(now)}</b></span>
+      <span class="pill ${pending ? 'warn' : 'ok'}">待办合计 <b>${pending}</b></span>
+    </div>`;
+}
+
+/* ══ R73 借 Obsidian 的三件（2026-12-12）═══════════════════════════════
+   ① 悬停预览（Page preview）：元素自带 data-pv（JSON 字符串），悬停 260ms 浮出。
+      用属性存数据而不是全局注册表：innerHTML 重建后新数据自动随节点带走，
+      不会在长轮询下累积无效引用（这是 20 条一页、6 秒一刷时必须考虑的）。
+   ② 命令面板（Quick switcher）：Ctrl+K / Alt+K 唤出，输入即筛，↑↓ 选，回车执行。
+      14 个页签挤成一行是结构问题，命令面板绕开它，比继续压缩字号有效。
+   ③ 底部状态栏：见 renderStatusbar()，把守护状态、快照时间、待办收成一条。
+   三者都不发新请求，只用已加载的数据。 */
+
+const pvCard = $('#pvCard');
+let pvTimer = null, pvEl = null;
+
+function hidePreview() {
+  clearTimeout(pvTimer);
+  pvTimer = null;
+  pvCard.classList.remove('on');
+  pvEl = null;
+}
+function showPreview(el) {
+  let d = null;
+  try { d = JSON.parse(el.dataset.pv || 'null'); } catch (e) { return; }
+  if (!d || (!d.title && !d.body)) return;
+  pvCard.innerHTML =
+    (d.title ? `<div class="pv-t">${esc(d.title)}</div>` : '') +
+    (d.meta ? `<div class="pv-m">${esc(d.meta)}</div>` : '') +
+    (d.body ? `<div class="pv-b">${esc(d.body)}</div>` : '');
+  pvCard.classList.add('on');
+  // 先量再定位：offsetWidth 需要元素已渲染
+  const r = el.getBoundingClientRect();
+  const w = pvCard.offsetWidth, h = pvCard.offsetHeight;
+  let x = Math.max(10, Math.min(r.left, innerWidth - w - 10));
+  let y = r.bottom + 8;
+  if (y + h > innerHeight - 10) y = Math.max(10, r.top - h - 8);  // 下方放不下就翻到上方
+  pvCard.style.left = x + 'px';
+  pvCard.style.top = y + 'px';
+}
+document.addEventListener('mouseover', e => {
+  const t = e.target.closest && e.target.closest('[data-pv]');
+  if (!t || t === pvEl) return;      // 同一元素内部移动不重开计时器
+  clearTimeout(pvTimer);
+  pvCard.classList.remove('on');
+  pvEl = t;
+  pvTimer = setTimeout(() => showPreview(t), 260);
+});
+document.addEventListener('mouseout', e => {
+  const t = e.target.closest && e.target.closest('[data-pv]');
+  if (!t || t !== pvEl) return;
+  if (e.relatedTarget && t.contains(e.relatedTarget)) return;
+  hidePreview();
+});
+// 滚动或切页签时立即收起：浮层停在旧坐标会指向错误的内容
+window.addEventListener('scroll', hidePreview, { passive: true });
+
+/* ── 命令面板 ─────────────────────────────────────────────────────────── */
+const cmdkEl = $('#cmdk'), cmdkInput = $('#cmdkInput'), cmdkList = $('#cmdkList');
+let cmdkAll = [], cmdkShown = [], cmdkIdx = 0;
+
+function fuzzyHit(q, s) {
+  if (!q) return true;
+  q = q.toLowerCase(); s = String(s).toLowerCase();
+  let i = 0;
+  for (const ch of s) { if (ch === q[i]) i++; if (i === q.length) return true; }
+  return false;
+}
+
+function cmdkBuild() {
+  // 只取页签按钮的第一段文本：按钮里还嵌着 <span class="count"> 角标，
+  // 直接读 textContent 会得到「今日关注196」这种粘在一起的标签。
+  const labelOf = t => String((t.firstChild && t.firstChild.textContent) || t.textContent || '').trim();
+  const tabs = $$('.tab').map(t => ({
+    group: '页面',
+    label: labelOf(t),
+    hint: '#' + t.dataset.tab,
+    run: () => switchTab(t.dataset.tab),
+  }));
+  const acts = [
+    { group: '动作', label: '立即刷新', hint: '重拉当前页', run: () => $('#btnRefresh').click() },
+    { group: '动作', label: '暂停或恢复自动刷新', hint: '', run: () => $('#btnPause').click() },
+    { group: '动作', label: '启动流水线', hint: '会弹确认', run: () => runAction('start') },
+    { group: '动作', label: '停止流水线', hint: '会弹确认', run: () => runAction('stop') },
+    { group: '动作', label: '拉取收藏', hint: '会弹确认', run: () => runAction('sync') },
+    { group: '动作', label: '专注模式开关', hint: 'Ctrl+Alt+F', run: () => window.apToggleFocus && window.apToggleFocus() },
+    { group: '动作', label: '外观设置', hint: '主题/强调色/密度/动效', run: () => $('#btnAppearance').click() },
+  ];
+  return tabs.concat(acts);
+}
+
+function cmdkRender() {
+  const q = (cmdkInput.value || '').trim();
+  cmdkShown = cmdkAll.filter(c => fuzzyHit(q, c.label) || fuzzyHit(q, c.hint));
+  if (!cmdkShown.length) {
+    cmdkList.innerHTML = '<div class="cmdk-empty">没有匹配项</div>';
+    return;
+  }
+  cmdkIdx = Math.min(cmdkIdx, cmdkShown.length - 1);
+  cmdkList.innerHTML = cmdkShown.map((c, i) => `
+    <div class="cmdk-item" role="option" data-i="${i}" aria-selected="${i === cmdkIdx}">
+      <span>${esc(c.label)}</span>
+      <span class="g">${esc(c.group)}${c.hint ? ' · ' + esc(c.hint) : ''}</span>
+    </div>`).join('');
+  const sel = cmdkList.querySelector('[aria-selected="true"]');
+  if (sel) sel.scrollIntoView({ block: 'nearest' });
+}
+
+function cmdkOpen() {
+  cmdkAll = cmdkBuild();
+  cmdkIdx = 0;
+  cmdkInput.value = '';
+  cmdkEl.hidden = false;
+  cmdkRender();
+  cmdkInput.focus();
+}
+function cmdkClose() {
+  cmdkEl.hidden = true;
+  cmdkInput.value = '';
+}
+function cmdkGo(i) {
+  const c = cmdkShown[i];
+  if (!c) return;
+  cmdkClose();
+  // 页面切换用 silent=false（写 hash），动作直接跑
+  c.run();
+}
+
+cmdkInput.addEventListener('input', () => { cmdkIdx = 0; cmdkRender(); });
+cmdkInput.addEventListener('keydown', e => {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (!cmdkShown.length) return;
+    const d = e.key === 'ArrowDown' ? 1 : -1;
+    cmdkIdx = (cmdkIdx + d + cmdkShown.length) % cmdkShown.length;
+    cmdkRender();
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    cmdkGo(cmdkIdx);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    cmdkClose();
+  }
+});
+cmdkList.addEventListener('click', e => {
+  const it = e.target.closest('[data-i]');
+  if (it) cmdkGo(Number(it.dataset.i));
+});
+// 点遮罩关闭；点面板内部不关
+cmdkEl.addEventListener('mousedown', e => { if (e.target === cmdkEl) cmdkClose(); });
+
+document.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  // Ctrl+K 是浏览器的「搜索地址栏」以外的通用命令面板习惯；Alt+K 作备选，
+  // 因为部分浏览器把 Ctrl+K 抢去聚焦搜索框。
+  if ((e.ctrlKey || e.metaKey) && k === 'k' || (e.altKey && k === 'k')) {
+    e.preventDefault();
+    cmdkEl.hidden ? cmdkOpen() : cmdkClose();
+  }
+});
+
+/* ── 底部状态栏 ───────────────────────────────────────────────────────── */
+// 待办合计与「当前在跑什么」各只有一个出处：今日关注底部与状态栏共用这两个函数。
+// 以前这类求和散在两处，一改口径就会两处不一致。
+function snapCounts() {
+  const s = S.snap;
+  return (s && s.meta && s.meta.counts) || (s && s.counts) || {};
+}
+function snapPending() {
+  const c = snapCounts();
+  return STEPS.reduce((sum, [k]) => sum + (Number(c[k]) || 0), 0);
+}
+function snapNowLabel() {
+  const s = S.snap;
+  const running = (s && s.latest && s.latest['进行中']) || [];
+  return running.length
+    ? running.map(a => STEP_OF_SCRIPT[a.script]).filter(Boolean).join('、') || '有子任务在跑'
+    : '轮间空闲';
+}
+/* 守护进程是批处理式：跑完即退，计划任务每 5 分钟再拉起。
+   「进程不在」在快照新鲜时属于正常轮间，不是故障。
+   实测 2026-12-12 15:58 刚跑完一轮正常退出，页面却显示「守护 已停」——
+   这种文案会让人以为流水线坏了。返回 {text,tone,dot,fresh}，三处共用。 */
+function daemonState() {
+  const s = S.snap;
+  const alive = !!(s && s.health && s.health['守护在跑']);
+  if (alive) return { text: '在跑', tone: 'ok', dot: 'ok pulse', fresh: true };
+  const age = s && s.at ? (Date.now() - new Date(s.at).getTime()) / 1000 : Infinity;
+  if (age < 300) return { text: '轮间待拉起', tone: '', dot: 'ok', fresh: true };
+  return { text: '已停', tone: 'warn', dot: 'warn', fresh: false };
+}
+
+function renderStatusbar() {
+  const s = S.snap;
+  const ds = daemonState();
+  $('#sbDot').className = 'dot ' + (S.paused ? 'warn' : ds.dot.replace(' pulse', ''));
+  $('#sbState').textContent = S.paused ? '自动刷新已暂停' : '守护' + ds.text;
+  $('#sbSnap').textContent = s && s.at ? clock(s.at) : '—';
+  $('#sbRound').textContent = s ? `当前 ${snapNowLabel()}` : '当前 —';
+  $('#sbTodo').textContent = s ? String(snapPending()) : '—';
+}
+
+
 /* ── 动作 ─────────────────────────────────────────────────────────────── */
-const ACT_LABEL = { start: '启动流水线', stop: '停止流水线', sync: '拉取收藏' };
-const COOLDOWN = { start: 15, stop: 15, sync: 300 };
+const ACT_LABEL = { start: '启动流水线', stop: '停止流水线', sync: '抖音收藏', bili: 'B站收藏' };
+const COOLDOWN = { start: 15, stop: 15, sync: 300, bili: 600 };
 const cooldownUntil = {};
 
 function askDialog(title, body, okText, danger) {
   return new Promise(resolve => {
+    /* 2026-12-13 可访问性：记录打开前焦点，关闭时还原（配合全局 Tab 焦点陷阱） */
+    const prevFocus = document.activeElement;
     $('#modalTitle').textContent = title;
     $('#modalBody').textContent = body;
     const ok = $('#modalOk');
@@ -966,6 +2454,7 @@ function askDialog(title, body, okText, danger) {
     const close = v => {
       $('#modal').classList.remove('on');
       ok.onclick = null; $('#modalCancel').onclick = null;
+      if (prevFocus && typeof prevFocus.focus === 'function') prevFocus.focus();
       resolve(v);
     };
     ok.onclick = () => close(true);
@@ -1002,6 +2491,12 @@ async function runAction(act, btn) {
   if (act === 'sync') {
     const ok = await askDialog('现在拉取抖音收藏？',
       '会打开浏览器读取收藏列表（可能需要扫码）。若流水线正在跑，新条目会在下一波处理。',
+      '开始拉取');
+    if (!ok) return;
+  }
+  if (act === 'bili') {
+    const ok = await askDialog('现在拉取 B站 收藏？',
+      '复用已保存的登录凭证，约 15 分钟；凭证失效会提示重新扫码。门禁拒收和无字幕条目不会丢，分别记入清单。',
       '开始拉取');
     if (!ok) return;
   }
@@ -1042,7 +2537,11 @@ function rvCard(row, idx) {
         <div class="rv-title">${esc(row.title || '（无标题）')}</div>
         ${tags.join('')}
       </div>
-      <div class="rv-why${open ? ' open' : ''}" data-why="1" title="点击展开疑点全文">${esc(row.reason || '质检标记存疑')}</div>
+      <div class="rv-why${open ? ' open' : ''}" data-why="1" data-pv='${esc(JSON.stringify({
+        title: row.title || '（无标题）',
+        meta: `疑点全文 · 正文 ${Number(row.chars || 0)} 字`,
+        body: row.reason || '质检标记存疑',
+      }))}' title="悬停预览全文，点击展开">${esc(row.reason || '质检标记存疑')}</div>
       <div class="rv-meta">
         <span>正文 ${num(row.chars || 0)} 字</span>
         ${row.url ? `<a href="${esc(row.url)}" target="_blank" rel="noopener" style="color:var(--info);text-decoration:none">打开原视频 ↗</a>` : ''}
@@ -1051,7 +2550,7 @@ function rvCard(row, idx) {
         <div class="empty" style="padding:var(--sp-3) 0">${open ? '正在读取全文…' : ''}</div>
       </div>
       <div class="rv-acts">
-        <button class="btn ok small" data-do="keep">✓ 通过 · 回主卷</button>
+        <button class="btn ok small" data-do="keep">✓ 通过 · 入库</button>
         <button class="btn danger small" data-do="drop">✗ 丢弃 · 不入库</button>
         <button class="btn ghost small" data-do="toggle">${open ? '收起全文' : '查看全文'}</button>
       </div>
@@ -1072,11 +2571,27 @@ function renderReview() {
   $('#tB').textContent = num(tc.B || 0);
   $('#tA').textContent = num(tc.A || 0);
   $$('#rvTier button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.tier === R.tier)));
-  $('#tabReviewCount').textContent = num(R.counts.all);
+  // R95：正在看复核页＝已读，角标即时归零；之后只有新增才再显示
+  markRead('review', R.counts.all);
+  setBadge($('#tabReviewCount'), 'review', R.counts.all);
 
   if (!R.rows.length) {
-    list.innerHTML = `<div class="empty"><b>这个筛选下没有待处理条目</b>${
-      R.counts.all ? '换一个来源筛选看看。' : '全部处理完了。'}</div>`;
+    // 默认只看 C 档（必须人看）。C 档清空但 B/A 还有时，必须明说「还有多少、
+    // 去哪看」——否则角标挂着总数、列表却是空的，用户会以为「点完了没生效」
+    // （2026-12-12 实测：24 条里 C 档 14 条点完，B 档 10 条仍挂着）。
+    const TIER_CN = { C: '必须人看', B: '建议人看', A: '可自动放行' };
+    const other = ['C', 'B', 'A']
+      .filter(k => k !== R.tier)
+      .map(k => [k, Number((R.tierCounts || {})[k] || 0)])
+      .filter(([, v]) => v > 0);
+    let body;
+    if (!R.counts.all) body = '全部处理完了。';
+    else if (other.length) {
+      body = `还有 ${other.map(([k, v]) => `${TIER_CN[k]} ${num(v)} 条`).join('、')}未处理。`;
+    } else body = '换一个来源筛选看看。';
+    const jumps = other.map(([k, v]) =>
+      `<button class="btn small" data-jump-tier="${k}">去看${TIER_CN[k]} ${num(v)} 条</button>`).join('');
+    list.innerHTML = `<div class="empty"><b>${other.length ? '这一档已清空' : '这个筛选下没有待处理条目'}</b>${esc(body)}${jumps ? `<div style="margin-top:10px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap">${jumps}</div>` : ''}</div>`;
   } else {
     list.innerHTML = R.rows.map((r, i) => rvCard(r, i)).join('');
     // 已展开的条目重新挂详情
@@ -1085,10 +2600,7 @@ function renderReview() {
 
   const pages = Math.max(1, Math.ceil(R.total / R.limit));
   const page = Math.floor(R.offset / R.limit) + 1;
-  $('#rvPager').innerHTML = `
-    <button class="btn ghost small" data-page="prev" ${page <= 1 ? 'disabled' : ''}>‹ 上一页</button>
-    <span class="info">第 ${page} / ${pages} 页 · 共 ${num(R.total)} 条</span>
-    <button class="btn ghost small" data-page="next" ${page >= pages ? 'disabled' : ''}>下一页 ›</button>`;
+  $('#rvPager').innerHTML = pagerHTML(page, pages, R.total, { always: true });
   updateBulkBar();
 }
 
@@ -1192,7 +2704,7 @@ async function decideMany(decision) {
   const ok = await askDialog(
     `${decision === 'keep' ? '通过' : '丢弃'} ${uids.length} 条？`,
     decision === 'keep'
-      ? '这些条目会清除质检疑点标记并回到主卷。适合「确认是 ASR 同音误判」的批量处理。'
+      ? '这些条目会清除质检疑点标记；原本在弃权卷（review/hold）的会挪回主卷（core/keep）。素材卷条目维持素材层、只清疑点。适合「确认是 ASR 同音误判」的批量处理。'
       : '这些条目会从知识库与后续重建中完全排除。适合「确认是低价值/错误内容」的批量处理。',
     decision === 'keep' ? '全部通过' : '全部丢弃', decision === 'drop');
   if (!ok) return;
@@ -1214,6 +2726,13 @@ function afterDecision(uids) {
   if (left === 0 && S.review.offset > 0) S.review.offset = Math.max(0, S.review.offset - S.review.limit);
   loadReview(false);
   loadSnap();
+  // 裁定已经写进库，其他页签的数字也得当场对齐（2026-12-12）。
+  // 它们同源（REVIEW_PENDING_JOINED_WHERE），但都各自缓存：快照 8 秒、
+  // 今日关注与质量页 30 秒轮询。只刷复核页的话，用户会看到「这边清掉了，
+  // 角标和今日关注还挂着」，误以为没写进去。loadToday 内部重算角标 +
+  // 今日卡片，成本是 5 个只读请求，一次点击完全可以承担。
+  loadToday();
+  if (S.tab === 'quality') loadQuality(false);
 }
 
 function updateBulkBar() {
@@ -1255,18 +2774,62 @@ async function loadLogText(force) {
 }
 
 /* ── 告警 ─────────────────────────────────────────────────────────────── */
+// 展开态的 key 必须跟行内容走，不能用数组下标：新告警会插到最前，下标会错位。
+function alertKey(a) {
+  return [a.created_at || '', a.tech || '', a.message || ''].join('|').slice(0, 240);
+}
+
 async function loadAlerts() {
   try {
     const { rows } = await getJSON('/api/alerts', 15000);
     S.alerts = rows || [];
-    $('#tabAlertCount').textContent = S.alerts.length || '';
-    $('#tabAlertCount').className = 'count' + (S.alerts.length ? '' : ' zero');
+    const liveKeys = new Set(S.alerts.map(alertKey));
+    [...S.alertOpen].forEach(k => { if (!liveKeys.has(k)) S.alertOpen.delete(k); });
+    if (S.tab === 'alert') markRead('alert', S.alerts.length);
+    setBadge($('#tabAlertCount'), 'alert', S.alerts.length);
+    const one = a => {
+      // 时间：行内自带时间才显示；无时间戳的标「历史记录」，不再拿文件
+      // 修改时间冒充「刚刚」（服务端 time_unknown 标记）。
+      const when = a.time_unknown ? '历史记录' :
+        esc(String(a.created_at || '').slice(5, 16).replace('T', ' ')) || '时间未知';
+      // 人话优先，没匹配到规则才回退原文；原文一律收进折叠区。
+      const plain = a.plain || '（此条暂无白话说明，展开可看原始日志）';
+      const key = alertKey(a);
+      const wasOpen = S.alertOpen.has(key) ? ' open' : '';
+      const raw = `<details class="raw"${wasOpen} data-alert-key="${esc(key)}"><summary>查看原始日志</summary><code>${esc(a.message)}</code></details>`;
+      return `<div class="alert ${a.status === 'fail' ? 'fail' : ''}">
+        <span class="t">${when}</span>
+        <div style="min-width:0"><div class="m">${esc(plain)}</div>
+          <div class="src">${esc(a.tech || '')}</div>${raw}</div>
+      </div>`;
+    };
+    // 按日历日分「今天 / 更早」两组。用户原话：「12-07 的旧错看起来像刚刚」——
+    // 一条时间轴平铺时，十几天前的失败和刚发生的事在视觉上等重。
+    // 分组后旧账自己退到下面，不用再靠时间戳去分辨。
+    const isToday = a => {
+      if (!a.created_at) return false;
+      const d = new Date(a.created_at);
+      if (isNaN(d)) return false;
+      const n = new Date();
+      return d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth()
+        && d.getDate() === n.getDate();
+    };
+    const todays = S.alerts.filter(isToday);
+    const olds = S.alerts.filter(a => !isToday(a));
+    const grp = (title, arr) => arr.length
+      ? `<div class="alert-grp">${esc(title)} · ${arr.length} 条</div>${arr.map(one).join('')}`
+      : '';
     $('#alertList').innerHTML = S.alerts.length
-      ? S.alerts.map(a => `<div class="alert ${a.status === 'fail' ? 'fail' : ''}">
-          <span class="t">${esc(String(a.created_at || '').slice(5, 16).replace('T', ' '))}</span>
-          <div><div class="m">${esc(a.message)}</div><div class="src">${esc(a.tech || '')}</div></div>
-        </div>`).join('')
+      ? grp('今天', todays) + grp('更早', olds)
       : '<div class="empty"><b>没有硬告警</b>日志里没有 ERROR / Traceback / 守护退出记录。常态的「单条下载失败」不算告警。</div>';
+    // 原生 toggle 事件在状态变完后触发；重画时按 key 恢复 open，用户正在看的原文不再被轮询收起。
+    $$('#alertList details.raw').forEach(d => {
+      d.addEventListener('toggle', () => {
+        const k = d.dataset.alertKey;
+        if (!k) return;
+        if (d.open) S.alertOpen.add(k); else S.alertOpen.delete(k);
+      });
+    });
   } catch (e) {
     $('#alertList').innerHTML = `<div class="err">告警读取失败：${esc(e.message)}</div>`;
   }
@@ -1276,8 +2839,11 @@ async function loadAlerts() {
 async function loadDeadletter() {
   try {
     const { rows, open } = await getJSON('/api/deadletter', 10000);
-    $('#tabDeadCount').textContent = open || '';
-    $('#tabDeadCount').className = 'count' + (open ? '' : ' zero');
+    /* 2026-12-13（R107 建议项采纳）：死信角标接入已读水位线，与今日/复核/质量角标
+       同一套 setBadge/markRead 机制——正在死信页＝已读；处理完再来新死信，角标重现。
+       原实现直写 textContent，永远常显，风格与其余页签不一致。 */
+    if (S.tab === 'dead') markRead('dead', open || 0);
+    setBadge($('#tabDeadCount'), 'dead', open || 0);
     $('#deadList').innerHTML = (rows && rows.length)
       ? rows.map(d => `
         <div class="card" style="margin-bottom:10px">
@@ -1327,65 +2893,109 @@ async function loadQuality(reset) {
     const j = await getJSON('/api/quality?' + p, 15000);
     Q.rows = j.rows || []; Q.total = j.total || 0; Q.pages = j.pages || 1;
     Q.counts = j.counts || {};
-    // 页签角标：疑点 + 待重写是需要人看的
+    // 页签角标：疑点 + 待重写是需要人看的；正在看本页＝已读（R95）
     const attention = (Q.counts.suspect || 0) + (Q.counts.rewrite || 0);
-    const tabEl = $('#tabQualityCount');
-    tabEl.textContent = num(attention);
-    tabEl.className = 'count' + (attention === 0 ? ' zero' : '');
+    markRead('quality', attention);
+    setBadge($('#tabQualityCount'), 'quality', attention);
     $('#qcSuspect').textContent = num(Q.counts.suspect || 0);
     $('#qcNobody').textContent = num(Q.counts.no_body || 0);
     $('#qcEmpty').textContent = num(Q.counts.faith_empty || 0);
     $('#qcRewrite').textContent = num(Q.counts.rewrite || 0);
+    // 两页的口径关系必须写在页面上（2026-12-12）。质量页「摘要疑点」只数
+    // 摘要忠实度，复核页还包括转录幻觉，两个数字天然不等——不说明的话，
+    // 用户会当成「不同步」。数字现取自 /api/review 的 counts，与复核页同源，
+    // 不在这里再算一遍 SQL。
+    getJSON('/api/review?limit=1', 8000).then(rv => {
+      const c = rv.counts || {};
+      $('#qLink').innerHTML = `复核页合计 <b>${num(c.all || 0)}</b> 条疑点：`
+        + `摘要忠实度 <b>${num(c.faith || 0)}</b>，转录幻觉 <b>${num(c.halluc || 0)}</b>。`
+        + '本页「摘要疑点」只统计前一类，两处同源，裁定后同时下降。';
+    }).catch(() => { $('#qLink').textContent = ''; });
     if (!Q.rows.length) {
       box.innerHTML = '<div class="empty">这一类当前是空的 👍</div>';
       $('#qPager').innerHTML = '';
+      $('#qInfo').textContent = Q.q
+        ? '没有匹配的条目，清掉搜索词看看。'
+        : '这一类当前没有待处理条目。';
       return;
     }
+    // 整类都是已失效 / 已排除时，动作按钮会全部禁用，必须在页头说明原因，
+    // 否则用户只会看到一排点不动的按钮（实测待重写 2 条都属此列）。
+    const allDead = Q.rows.every(r =>
+      (r.gone_at && String(r.gone_at).trim()) || r.decision_layer === 'excluded');
+    $('#qInfo').textContent = allDead
+      ? '这一类当前只有已失效 / 已排除的条目：重写、重摘都不会进卷，恢复收藏或改回可投递层级后才有意义。'
+      : '每张卡片已标出「建议」动作（蓝色徽标 + 实心按钮）：待重写→重写，疑点/未抽检→先重判（判实违才转重写），无正文→暂不处理。点击按钮先预览（dry-run，不写库），确认后执行；也可勾选批量。一次最多 20 条。';
     box.innerHTML = Q.rows.map((r, i) => {
       const sel = Q.selected.has(r.uid);
       const layer = (r.decision_layer || '') + '/' + (r.decision_status || '');
-      const gone = (r.gone_at && String(r.gone_at).trim()) ? ' · 已失效' : '';
+      const goneFlag = r.gone_at && String(r.gone_at).trim();
+      const excluded = r.decision_layer === 'excluded';
+      // 失效 / 已排除的条目重写或重摘都不进卷，动作按钮禁用并说明原因，
+      // 避免用户批量点了半天、卷里什么都没变。
+      const dead = Boolean(goneFlag || excluded);
+      const why = goneFlag
+        ? '已失效（取消收藏），处理后不会进卷'
+        : excluded ? '已排除（不进卷），处理后不会进卷' : '';
+      const dis = dead ? ' disabled' : '';
+      const dt = dead ? ' title="这条不会进卷，处理了也看不到"' : '';
+      // R94：建议动作由服务端 _quality_suggest 统一计算，前端只渲染不另算
+      const SUG = { rejudge: '重判', rewrite: '重写', resummarize: '重摘' };
+      const sug = r.suggest || '';
+      const sugBtn = sug ? `<div class="qsug">建议：${SUG[sug] || sug}</div>` : '';
+      const btnCls = a => a === sug ? 'btn small primary' : 'btn small ghost';
+      const nbNote = (!sug && !dead && r.status === 'no_body')
+        ? '<div class="qnote">⚑ 无正文（缺证据）：重摘无从写起，等证据到货后由后台机制自动转正重摘</div>' : '';
       return `<div class="qcard${sel ? ' sel' : ''}" data-uid="${esc(r.uid)}">
         <div style="display:flex;gap:9px;align-items:flex-start">
           <input class="box" type="checkbox" ${sel ? 'checked' : ''} data-pick="1" aria-label="选择这条">
           <div style="flex:1;min-width:0">
             <div class="qt">${esc(r.title || '（无标题）')}</div>
             <div class="qmeta">
-              <span>${esc(r.native_id)}</span><span>${esc(layer)}${gone}</span>
+              <span>${esc(r.native_id)}</span><span>${esc(layer)}${goneFlag ? ' · 已失效' : ''}</span>
               <span>${esc(r.media_kind || '')}</span>
               <span>摘要 ${num(r.summary_len || 0)} 字 · ${esc(r.status || '')}/faith=${esc(r.faith_status || '(空)')}</span>
             </div>
+            ${why ? `<div class="qnote">⚑ ${esc(why)}</div>` : ''}
+            ${nbNote}
             ${r.faith_note ? `<div class="qnote">⚑ ${esc(String(r.faith_note).slice(0, 220))}</div>` : ''}
-            ${r.summary_head ? `<div class="qsum">${esc(r.summary_head)}${(r.summary_len || 0) > 220 ? '…' : ''}</div>` : ''}
+            ${r.summary_head ? `<div class="qsum">${esc(r.summary_head)}</div>` : ''}
+          </div>
+          <div class="qacts">
+            ${sugBtn}
+            <button class="${btnCls('rejudge')}" data-qact="rejudge" data-uid="${esc(r.uid)}"${dis}${dt}>重判</button>
+            <button class="${btnCls('rewrite')}" data-qact="rewrite" data-uid="${esc(r.uid)}"${dis}${dt}>重写</button>
+            <button class="${btnCls('resummarize')}" data-qact="resummarize" data-uid="${esc(r.uid)}"${dis}${dt}>重摘</button>
           </div>
         </div>
       </div>`;
     }).join('');
-    const pg = $('#qPager');
-    pg.innerHTML = '';
-    if (Q.pages > 1) {
-      pg.innerHTML =
-        `<button class="btn small ghost" data-page="prev" ${Q.page <= 1 ? 'disabled' : ''}>上一页</button>` +
-        `<span class="hint">第 ${Q.page} / ${Q.pages} 页 · 共 ${num(Q.total)} 条</span>` +
-        `<button class="btn small ghost" data-page="next" ${Q.page >= Q.pages ? 'disabled' : ''}>下一页</button>`;
-    }
+    $('#qPager').innerHTML = pagerHTML(Q.page, Q.pages, Q.total);
   } catch (e) {
     box.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
   }
 }
 
 function qUpdateBulk() {
-  const n = S.quality.sel.size;
-  $('#qRejudge').disabled = n === 0;
-  $('#qResum').disabled = n === 0;
-  $('#qRejudge').textContent = n ? `重判所选（${n}）` : '重判所选';
-  $('#qResum').textContent = n ? `重摘要所选（${n}）` : '重摘要所选';
+  // 集合字段是 selected（不是 sel）：此前这里把字段名少写四步，
+  // 勾选任何条目都会抛 TypeError → 三个批量按钮永远 disabled，
+  // 表现为「质量页点了没反应、找不到重写按钮」（2026-12-12 实测）。
+  const n = S.quality.selected.size;
+  const set = (sel, base) => {
+    const el = $(sel);
+    el.disabled = n === 0;
+    el.textContent = n ? `${base}（${n}）` : base;
+  };
+  set('#qRejudge', '重判所选');
+  set('#qResum', '重摘要所选');
+  set('#qRewrite', '重写所选');
 }
 
-async function qualityAction(action) {
-  const uids = [...S.quality.sel];
+async function qualityAction(action, pickUids) {
+  const uids = pickUids && pickUids.length ? pickUids.slice() : [...S.quality.selected];
   if (!uids.length) { toast('先勾选条目', 'warn'); return; }
-  const label = action === 'rejudge' ? '忠实度重判' : '重摘要';
+  const LABELS = { rejudge: '忠实度重判', resummarize: '重摘要', rewrite: '重写' };
+  const label = LABELS[action] || action;
   toast(`${label} · 先跑 dry-run 预览…`);
   let dry;
   try {
@@ -1400,7 +3010,7 @@ async function qualityAction(action) {
   const tail = preview.length > 1200 ? '…' + preview.slice(-1200) : preview;
   const ok = await askDialog(
     `${label} · dry-run 预览（${uids.length} 条，尚未写库）`,
-    tail + '\n\n——确认执行？', '执行', action === 'resummarize');
+    tail + '\n\n确认执行？', '执行', action !== 'rejudge');
   if (!ok) return;
   try {
     const apply = await postJSON('/api/quality/action',
@@ -1490,6 +3100,98 @@ async function loadHealth() {
   }
 }
 
+/* ── 诊断时间线（2026-12-12）─────────────────────────────────────────
+   借鉴 Temporal 三视图（Compact/Timeline/Full History）+ Dagster 资产健康徽章：
+   把散在心跳/告警/事件里的「时间态」合成一条可回看的轴。
+   只调既有只读接口（heartbeat/alerts/events/trend），零新增服务端、零写库。 */
+function tlTime(iso) {
+  const x = new Date(iso);
+  return isNaN(x) ? String(iso || '').slice(0, 16) : clock(iso) + ' · ' +
+    String(x.getMonth() + 1).padStart(2, '0') + '-' + String(x.getDate()).padStart(2, '0');
+}
+function tlStageSum(stages) {
+  return Object.values(stages || {}).reduce((a, b) => a + (Number(b) || 0), 0);
+}
+async function loadTimeline() {
+  const recent = $('#tlRecent'), axis = $('#tlAxis'), trendBox = $('#tlTrend');
+  let hb = { rounds: [] }, al = { rows: [] }, ev = { rows: [] }, tr = { rows: [] };
+  const errs = [];
+  try { hb = await getJSON('/api/heartbeat', 15000); } catch (e) { errs.push('心跳 ' + e.message); }
+  try { al = await getJSON('/api/alerts', 15000); } catch (e) { errs.push('告警 ' + e.message); }
+  try { ev = await getJSON('/api/events', 15000); } catch (e) { errs.push('事件 ' + e.message); }
+  try { tr = await getJSON('/api/trend?days=30', 15000); } catch (e) { errs.push('趋势 ' + e.message); }
+
+  // ① 最近运行：本轮/上轮带徽章，失败点单列——回答「现在跑没跑、上次啥时候出事」
+  const rounds = (hb.rounds || []).slice().sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  const fails = (al.rows || []).filter(r => r.status === 'fail')
+    .slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+  const age = hb.last_age_s;
+  let h = `<div class="hb-line"><span class="hb-light ${age >= 0 && age < 900 ? 'ok' : 'stale'}"></span>
+    <b>${age >= 0 ? '最近一轮 ' + esc(ago(age)) : '尚无轮次记录'}</b>
+    <span class="run-age">心跳 ${num(rounds.length)} 轮</span></div>`;
+  rounds.slice(0, 2).forEach((r, i) => {
+    const sum = tlStageSum(r.stages);
+    h += `<div class="tl-row"><span class="tl-dot ${sum ? 'warn' : 'ok'}"></span>
+      <div class="tl-body"><b>第 ${num(r.round)} 轮</b>
+        <span class="tl-tag ${i === 0 ? 'now' : 'prev'}">${i === 0 ? '本轮' : '上轮'}</span>
+        <div class="tl-msg">待办合计 ${num(sum)} 条${sum ? ' · 有未处理环节' : ' · 全环节清空'}</div></div>
+      <span class="tl-time">${esc(tlTime(r.at))}</span></div>`;
+  });
+  if (fails.length) {
+    h += `<div class="sec-title" style="margin-top:10px">失败点 · 最近 ${num(Math.min(fails.length, 3))} 条</div>`;
+    fails.slice(0, 3).forEach(r => {
+      h += `<div class="tl-row"><span class="tl-dot fail"></span>
+        <div class="tl-body"><b>失败告警</b><span class="tl-tag">${esc(r.tech || 'log')}</span>
+          <details class="tech"><summary>${esc(String(r.message || '').slice(0, 60))}</summary>
+            <pre>${esc(r.message)}</pre></details></div>
+        <span class="tl-time">${esc(tlTime(r.created_at))}</span></div>`;
+    });
+  } else {
+    h += `<div class="tl-row"><span class="tl-dot ok"></span><div class="tl-body">
+      <div class="tl-msg">告警里没有 fail 记录</div></div></div>`;
+  }
+  recent.innerHTML = h;
+
+  // ② 诊断时间轴：轮次(fail 用告警状态标红) + 告警 + 关键事件，按时间倒序
+  const items = [];
+  rounds.slice(0, 12).forEach(r => items.push({
+    at: r.at, dot: tlStageSum(r.stages) ? 'warn' : 'ok',
+    title: '流水线第 ' + num(r.round) + ' 轮',
+    msg: '环节待办 ' + num(tlStageSum(r.stages)) + ' 条', tag: '心跳',
+  }));
+  (al.rows || []).slice(0, 12).forEach(r => items.push({
+    at: r.created_at, dot: r.status === 'fail' ? 'fail' : 'warn',
+    title: r.status === 'fail' ? '失败告警' : '告警',
+    msg: String(r.message || ''), tag: r.tech || '告警',
+  }));
+  (ev.rows || []).filter(r => r.status === 'ok').slice(0, 8).forEach(r => items.push({
+    at: r.created_at, dot: 'info', title: String(r.message || r.kind || '事件').slice(0, 50),
+    msg: '', tag: r.kind || '事件',
+  }));
+  items.sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  axis.innerHTML = items.length
+    ? items.slice(0, 24).map(x => `<div class="tl-row"><span class="tl-dot ${x.dot}"></span>
+        <div class="tl-body"><b>${esc(x.title)}</b><span class="tl-tag">${esc(x.tag)}</span>
+          ${x.msg ? `<div class="tl-msg">${esc(x.msg.slice(0, 160))}</div>` : ''}</div>
+        <span class="tl-time">${esc(tlTime(x.at))}</span></div>`).join('')
+    : '<div class="empty">时间轴暂无数据</div>';
+
+  // ③ 趋势叠加 fail 密度：按天数告警 fail，标在趋势下方（不篡改原 trendSVG 口径）
+  const failByDay = {};
+  (al.rows || []).forEach(r => {
+    if (r.status !== 'fail') return;
+    const d = String(r.created_at || '').slice(0, 10);
+    if (d) failByDay[d] = (failByDay[d] || 0) + 1;
+  });
+  const failRow = (tr.rows || []).map(r => ({ ...r, fail: failByDay[r.day] || 0 }));
+  trendBox.innerHTML = trendSVG(failRow) +
+    `<div class="trend-legend"><span>告警 fail：最近30天 ${num(Object.values(failByDay).reduce((a, b) => a + b, 0))} 次</span></div>`;
+
+  if (errs.length === 4) {
+    recent.innerHTML = `<div class="empty"><b>时间线数据读取失败</b>${esc(errs.join('；'))}</div>`;
+  }
+}
+
 /* ── 运维 ── */
 async function loadOps() {
   // 心跳
@@ -1567,34 +3269,68 @@ async function loadOps() {
         <span class="run-name" style="color:var(--fg-dim);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.title || r.native_id)}</span>
         <span class="run-age">${esc((r.gone_at || '').slice(0, 10))} · ${esc(r.keep_status || '')}</span>
       </div>`).join('') || '<div class="empty">没有记录</div>'}
-      <div class="pager" id="gonePager">
-        ${G.pages > 1 ? `<button class="btn small ghost" data-page="prev" ${G.page <= 1 ? 'disabled' : ''}>上一页</button>
-        <span class="hint">第 ${G.page} / ${G.pages} 页</span>
-        <button class="btn small ghost" data-page="next" ${G.page >= G.pages ? 'disabled' : ''}>下一页</button>` : ''}
-      </div>`;
+      <div class="pager" id="gonePager">${pagerHTML(G.page, G.pages, 0, { total: false })}</div>`;
   } catch (e) {
     $('#goneBox').innerHTML = `<div class="empty">失效收藏读取失败：${esc(e.message)}</div>`;
   }
 }
 
 /* ── 页签与事件 ───────────────────────────────────────────────────────── */
-const ALL_TABS = ['overview', 'quality', 'health', 'review', 'log', 'alert',
-                  'dead', 'ops', 'preview', 'judge', 'reconcile'];
+// search 曾在按钮里存在却漏进清单——点「搜索」时 view-search 的 hidden 不会被清掉，
+// 页面空白（2026-12-12 实测）。清单必须与页签按钮一一对应。
+const ALL_TABS = ['today', 'overview', 'search', 'quality', 'health', 'timeline',
+                  'review', 'log', 'alert', 'dead', 'ops', 'preview', 'judge', 'reconcile'];
+
+/* Obsidian 式页头文案（R80）：标题与侧栏页签名一致，说明一句话讲清
+   这页是干嘛的。新增页签时必须在这里补一行，否则页头显示上一页的内容。 */
+const PAGE_HEAD = {
+  today:     ['今日关注', '今天需要处置的事，按急缓分四档'],
+  review:    ['待复核', '机器拿不准的条目，等你一句话定去留'],
+  quality:   ['质量', '摘要与转录的质检队列，可单条或批量处理'],
+  dead:      ['死信', '处理失败被搁置的条目，可人工排查或放行'],
+  judge:     ['人工裁定', '找回、排除或改分类，改动全部留台账'],
+  health:    ['体检', '全库规则自检，全部通过才可信'],
+  timeline:  ['时间线', '入库以来的加工事件流水'],
+  log:       ['日志', '流水线最新一轮的原始输出'],
+  alert:     ['告警', '守护发现的异常与自动恢复记录'],
+  ops:       ['运维', '重建、备份、投递这些手动开关'],
+  overview:  ['卷总览', '全部卷的规模与构成'],
+  search:    ['搜索', '全库全文检索，回车跳转第一条'],
+  preview:   ['卷预览', '知识库交付后的最终样子（只读）'],
+  reconcile: ['ima 对账', '库内台账与 ima 云端实际的差集'],
+};
+
+function renderPageHead(tab) {
+  const hit = PAGE_HEAD[tab] || [tab, ''];
+  $('#pageHeadTitle').textContent = hit[0];
+  $('#pageHeadDesc').textContent = hit[1] || '';
+}
 
 function switchTab(tab, silent) {
   S.tab = tab;
+  // R96：body 挂当前页签，CSS 据此折叠全局仪表区（仅今日全量展示）
+  document.body.dataset.tab = tab;
+  hidePreview();   // 切页签时收起悬停浮层：它按旧行坐标定位，留着会指向新页面的错内容
   if (!silent) history.replaceState(null, '', '#' + tab);
   $$('.tab').forEach(t => t.setAttribute('aria-selected', String(t.dataset.tab === tab)));
+  // 顶栏标题跟随当前页签（品牌块已搬进侧栏）。取 firstChild 文本节点，
+  // 不能取 textContent——那会把 <span class="count"> 的角标一起拼成「今日关注196」。
+  const curTab = $$('.tab').find(t => t.dataset.tab === tab);
+  if (curTab) $('#crumb').textContent = (curTab.firstChild.textContent || '').trim();
+  renderPageHead(tab);
   ALL_TABS.forEach(k => {
     $('#view-' + k).hidden = k !== tab;
   });
+  if (tab === 'today') loadToday();
   if (tab === 'review') loadReview(true);
   if (tab === 'log') { loadLogs(); loadLogText(true); }
   if (tab === 'alert') loadAlerts();
   if (tab === 'dead') loadDeadletter();
   if (tab === 'quality') loadQuality(true);
   if (tab === 'health') loadHealth();
+  if (tab === 'timeline') loadTimeline();
   if (tab === 'ops') loadOps();
+  if (tab === 'overview') loadGraph();  // R100 关系图谱：切到才拉，聚合查询毫秒级
   // R33：iframe 懒加载——切到才加载，避免 18888 首屏同时拉两个大页面
   if (tab === 'preview' || tab === 'judge') {
     const f = $('#view-' + tab + ' iframe');
@@ -1604,6 +3340,23 @@ function switchTab(tab, silent) {
 }
 
 $$('.tab').forEach(t => t.addEventListener('click', () => switchTab(t.dataset.tab)));
+/* 2026-12-13 可访问性（R107 建议项）：tablist 方向键导航——←/↑ 前一个、→/↓ 后一个、
+   Home/End 首尾，移动焦点并激活（自动激活模式，控制台页签切换无破坏性，符合惯例）。
+   R99 换行布局下按 DOM 序移动，与视觉行序一致；循环首尾衔接。 */
+$('#tabNav').addEventListener('keydown', ev => {
+  const tabs = $$('.tab', $('#tabNav'));
+  const i = tabs.indexOf(document.activeElement);
+  if (i < 0) return;
+  let j = null;
+  if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') j = (i + 1) % tabs.length;
+  else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') j = (i - 1 + tabs.length) % tabs.length;
+  else if (ev.key === 'Home') j = 0;
+  else if (ev.key === 'End') j = tabs.length - 1;
+  if (j === null) return;
+  ev.preventDefault();
+  tabs[j].focus();
+  switchTab(tabs[j].dataset.tab);
+});
 window.addEventListener('hashchange', () => {
   const t = (location.hash || '').replace('#', '');
   if (ALL_TABS.includes(t) && t !== S.tab) switchTab(t, true);
@@ -1655,6 +3408,26 @@ $('#btnRefresh').addEventListener('click', () => {
   if (S.tab === 'log') loadLogText(true);
 });
 
+/* 暂停自动刷新（Grafana 惯例）：只拦定时轮询与可见性触发，
+   手动「立即刷新」照常可用。状态不落 localStorage——刷新即恢复，
+   避免长期暂停后数据静默过期而人没察觉。 */
+const PAUSE_ICON = '<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>';
+const PLAY_ICON = '<path d="M8 5v14l11-7z"/>';
+function renderPause() {
+  const b = $('#btnPause');
+  b.setAttribute('aria-pressed', String(S.paused));
+  b.title = S.paused ? '恢复自动刷新' : '暂停自动刷新';
+  b.setAttribute('aria-label', b.title);
+  $('#pauseIcon').innerHTML = S.paused ? PLAY_ICON : PAUSE_ICON;
+  $('#footNote').textContent = S.paused ? '自动刷新已暂停' : '不上云 · 6 秒轮询';
+  renderStatusbar();
+}
+$('#btnPause').addEventListener('click', () => {
+  S.paused = !S.paused;
+  renderPause();
+  toast(S.paused ? '自动刷新已暂停；点「立即刷新」仍可取数' : '自动刷新已恢复', 'ok');
+});
+
 // Q77 搜索
 $('#sqGo').addEventListener('click', doSearch);
 $('#sq').addEventListener('keydown', ev => { if (ev.key === 'Enter') doSearch(); });
@@ -1682,14 +3455,25 @@ $('#rvPager').addEventListener('click', ev => {
   const b = ev.target.closest('button[data-page]');
   if (!b || b.disabled) return;
   const R = S.review;
-  R.offset = b.dataset.page === 'next'
-    ? R.offset + R.limit
-    : Math.max(0, R.offset - R.limit);
+  // 待复核用 offset 分页，其余两处用页码；边界算术统一走 pagerTarget，
+  // 这里只把目标页码换算回 offset（同一份「第 X / Y 页」口径）。
+  const pages = Math.max(1, Math.ceil(R.total / R.limit));
+  const cur = Math.floor(R.offset / R.limit) + 1;
+  R.offset = (pagerTarget(b.dataset.page, cur, pages) - 1) * R.limit;
   R.focus = 0;
   loadReview(false);
 });
 
 $('#rvList').addEventListener('click', ev => {
+  // 空列表里的「去看建议人看 / 可自动放行」：不在 .rv 卡片内，先处理。
+  const jump = ev.target.closest('[data-jump-tier]');
+  if (jump) {
+    S.review.tier = jump.dataset.jumpTier;
+    S.review.offset = 0;
+    S.review.selected.clear();
+    loadReview(true);
+    return;
+  }
   const card = ev.target.closest('.rv');
   if (!card) return;
   const uid = card.dataset.uid;
@@ -1789,6 +3573,9 @@ $('#qSeg').addEventListener('click', ev => {
     x.setAttribute('aria-pressed', String(x === b)));
   S.quality.selected.clear();
   qUpdateBulk();
+  // 切分类后列表会整体换掉：把视线带回列表开头，否则停在上一类的
+  // 滚动位置，看起来像「点了没反应」。
+  $('#qList').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   loadQuality(true);
 });
 let qSearchTimer = null;
@@ -1803,30 +3590,39 @@ $('#qSearch').addEventListener('input', ev => {
 });
 $('#qList').addEventListener('click', ev => {
   const card = ev.target.closest('.qcard');
-  if (!card || !ev.target.matches('[data-pick]')) return;
+  if (!card) return;
+  const act = ev.target.closest('[data-qact]');
+  if (act) {
+    qualityAction(act.dataset.qact, [act.dataset.uid]);
+    return;
+  }
+  const box = $('[data-pick]', card);
+  if (!box) return;
+  // 整行可勾选：点卡片空白处等同于点复选框（Obsidian 文件列表的习惯）。
+  // 点复选框本身时用浏览器已算好的 checked，点其它位置则取反。
+  box.checked = ev.target === box ? box.checked : !box.checked;
   const uid = card.dataset.uid;
-  if (ev.target.checked) S.quality.selected.add(uid);
+  if (box.checked) S.quality.selected.add(uid);
   else S.quality.selected.delete(uid);
-  card.classList.toggle('sel', ev.target.checked);
+  card.classList.toggle('sel', box.checked);
   qUpdateBulk();
 });
 $('#qPager').addEventListener('click', ev => {
   const b = ev.target.closest('button[data-page]');
   if (!b || b.disabled) return;
   const Q = S.quality;
-  Q.page = b.dataset.page === 'next' ? Math.min(Q.pages, Q.page + 1)
-                                     : Math.max(1, Q.page - 1);
+  Q.page = pagerTarget(b.dataset.page, Q.page, Q.pages);
   loadQuality(false);
 });
 $('#qRejudge').addEventListener('click', () => qualityAction('rejudge'));
 $('#qResum').addEventListener('click', () => qualityAction('resummarize'));
+$('#qRewrite').addEventListener('click', () => qualityAction('rewrite'));
 
 $('#goneBox').addEventListener('click', ev => {
   const b = ev.target.closest('button[data-page]');
   if (!b || b.disabled) return;
   const G = S.gone;
-  G.page = b.dataset.page === 'next' ? Math.min(G.pages, G.page + 1)
-                                     : Math.max(1, G.page - 1);
+  G.page = pagerTarget(b.dataset.page, G.page, G.pages);
   loadOps();
 });
 $('#goneBox').addEventListener('input', ev => {
@@ -1839,7 +3635,25 @@ $('#goneBox').addEventListener('input', ev => {
   }, 400);
 });
 
+/* 2026-12-13 可访问性（R107 建议项）：模态焦点陷阱——对话框打开时 Tab/Shift+Tab
+   循环限制在 dialog 内部，不再漏到背景内容。#modal 与 #apPanel 共用同一逻辑。 */
+function dialogFocusables(dlg) {
+  return $$('a[href], button:not([disabled]), input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]', dlg)
+    .filter(el => el.offsetWidth > 0 || el.offsetHeight > 0);
+}
+
 document.addEventListener('keydown', ev => {
+  if (ev.key === 'Tab') {
+    const dlg = document.querySelector('.modal.on .dialog');
+    if (dlg) {
+      const els = dialogFocusables(dlg);
+      if (!els.length) { ev.preventDefault(); return; }
+      const i = els.indexOf(document.activeElement);
+      if (ev.shiftKey && i <= 0) { ev.preventDefault(); els[els.length - 1].focus(); }
+      else if (!ev.shiftKey && (i === els.length - 1 || i < 0)) { ev.preventDefault(); els[0].focus(); }
+    }
+    return;
+  }
   if (ev.key === 'Escape') {
     if ($('#modal').classList.contains('on')) { $('#modalCancel').click(); return; }
     if (S.review.selected.size) { $('#bulkClear').click(); }
@@ -1848,37 +3662,239 @@ document.addEventListener('keydown', ev => {
 
 /* ── 轮询 ─────────────────────────────────────────────────────────────── */
 let logTimer = setInterval(() => {
-  if (document.hidden) return;
+  if (document.hidden || S.paused) return;
   if (S.tab === 'log' && S.logFollow) loadLogText(false);
 }, 5000);
 
-setInterval(() => { if (!document.hidden) loadSnap(); }, 6000);
-// 新页签 30 秒轮询：质量/体检/运维的数据都来自库与日志，30 秒足够
+setInterval(() => { if (!document.hidden && !S.paused) loadSnap(); }, 6000);
+// 新页签 30 秒轮询：质量/体检/运维/告警的数据都来自库与日志，30 秒足够
 setInterval(() => {
-  if (document.hidden) return;
+  if (document.hidden || S.paused) return;
+  if (S.tab === 'today') loadToday();
   if (S.tab === 'quality') loadQuality(false);
   if (S.tab === 'health') loadHealth();
+  if (S.tab === 'timeline') loadTimeline();
   if (S.tab === 'ops') loadOps();
+  // 告警页也要实时：日志里新的 ERROR / Traceback 会在 30 秒内自动出现，
+  // 不用手动点刷新（用户 12-12 明确要求「信息自动同步到控制台实时显示」）。
+  if (S.tab === 'alert') loadAlerts();
 }, 30000);
-// 「重判/重摘要」执行后 60 秒自动刷一次质量页，让人不用手动点刷新
-setInterval(() => {
-  if (!document.hidden && S.tab === 'quality') loadQuality(false);
-}, 60000);
+/* 2026-12-12 全面检查：原「重判/重摘要后 60 秒自动刷一次质量页」的
+   interval 已删——上面的 30 秒轮询本来就覆盖质量页，60 秒那次永远冗余，
+   白打一次 /api/quality。 */
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) {
+  if (!document.hidden && !S.paused) {
     loadSnap();
     if (S.tab === 'log' && S.logFollow) loadLogText(false);
   }
 });
 
 /* ── 启动 ─────────────────────────────────────────────────────────────── */
-$('#footNote').textContent = `本机控制台 · 127.0.0.1:${location.port || 18888} · 不上云 · 数据 6 秒轮询`;
+renderPause();
 loadSnap();
 loadEvents();
 loadAlerts();
 // 支持 #review / #log / #alert 直接落地到对应页签（收藏成书签后不用每次点）
 const bootTab = (location.hash || '').replace('#', '');
 if (ALL_TABS.includes(bootTab)) switchTab(bootTab, true);
+// 无 hash 时 S.tab 已是 today，不会触发 switchTab，显式拉一次今日关注数据
+else {
+  // R96：无 hash 落地也要挂 body 标记，否则全局仪表区首屏被 CSS 隐藏
+  document.body.dataset.tab = 'today';
+  loadToday();
+}
+// R95 修正（20:53 用户反馈「徽标只有点击才显示」）：hash 落地到非 today
+// 页签时上面走 switchTab 分支，loadToday 不执行 → 复核/质量/今日角标
+// 全空、点谁谁才出现。启动时无条件刷一次今日数据，角标就有了。
+if (bootTab && bootTab !== 'today') loadToday();
+
+/* ── iOS 镜面高光跟随：只写两个 CSS 变量，不碰业务数据/接口 ── */
+(function () {
+  if (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    // R96：SMIL 动画不吃 prefers-reduced-motion 媒体查询，只能 JS 摘除
+    document.querySelectorAll('#kbLiquid animate').forEach(a => a.remove());
+    return;
+  }
+  const top = document.querySelector('.top');
+  if (!top) return;
+  let raf = 0;
+  top.addEventListener('pointermove', ev => {
+    if (raf) return;  // rAF 节流：一帧最多一次布局读取
+    raf = requestAnimationFrame(() => {
+      const r = top.getBoundingClientRect();
+      const x = Math.max(0, Math.min(100, (ev.clientX - r.left) / r.width * 100));
+      const y = Math.max(0, Math.min(100, (ev.clientY - r.top) / r.height * 100));
+      top.style.setProperty('--lg-mx', x.toFixed(1) + '%');
+      top.style.setProperty('--lg-my', y.toFixed(1) + '%');
+      raf = 0;
+    });
+  });
+  top.addEventListener('pointerleave', () => {
+    top.style.setProperty('--lg-mx', '50%');
+    top.style.setProperty('--lg-my', '0%');
+  });
+})();
+
+/* ── R100 外观设置（Style Settings 借鉴）：主题/强调色/密度/动效/专注 ──
+   全部状态存 localStorage（kbAppearance，每浏览器一份），不发请求。
+   主题用 html.theme-dark 单一定义（见样式表 R100 段），JS 统一挂类，
+   auto 档跟随 prefers-color-scheme 并监听变化实时切换。 */
+const AP_KEY = 'kbAppearance';
+const AP = Object.assign(
+  { theme: 'auto', accent: '', density: 'cozy', motion: 'on', focus: false },
+  (() => { try { return JSON.parse(localStorage.getItem(AP_KEY) || '{}'); } catch (e) { return {}; } })()
+);
+function apThemeApply() {
+  const dark = AP.theme === 'dark' ||
+    (AP.theme === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.classList.toggle('theme-dark', dark);
+}
+function apApply() {
+  apThemeApply();
+  const root = document.documentElement;
+  // 强调色同时换 --accent 与 --info：主按钮/链接/选中态一起跟着走，
+  // 语义状态色（ok/warn/danger）不动。
+  if (AP.accent) {
+    root.style.setProperty('--accent', AP.accent);
+    root.style.setProperty('--info', AP.accent);
+  } else {
+    root.style.removeProperty('--accent');
+    root.style.removeProperty('--info');
+  }
+  document.body.classList.toggle('compact', AP.density === 'compact');
+  document.body.classList.toggle('no-motion', AP.motion === 'off');
+  document.body.classList.toggle('focus-mode', !!AP.focus);
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', apThemeApply);
+apApply();
+
+(function () {
+  const panel = $('#apPanel');
+  if (!panel) return;
+  const save = () => { try { localStorage.setItem(AP_KEY, JSON.stringify(AP)); } catch (e) {} };
+  const syncUI = () => {
+    [['#apTheme', 'theme'], ['#apDensity', 'density'], ['#apMotion', 'motion']].forEach(([id, k]) => {
+      $$(id + ' button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === AP[k])));
+    });
+    $$('#apAccent .swatch').forEach(b =>
+      b.setAttribute('aria-pressed', String((b.dataset.v || '') === (AP.accent || ''))));
+  };
+  /* 2026-12-13 可访问性：打开时记录焦点，三条关闭路径统一还原（配合全局 Tab 焦点陷阱） */
+  let apPrevFocus = null;
+  const apClosePanel = () => {
+    panel.classList.remove('on');
+    if (apPrevFocus && typeof apPrevFocus.focus === 'function') apPrevFocus.focus();
+    apPrevFocus = null;
+  };
+  $('#btnAppearance').addEventListener('click', () => {
+    apPrevFocus = document.activeElement;
+    panel.classList.add('on'); syncUI(); $('.dialog', panel).focus();
+  });
+  $('#apClose').addEventListener('click', apClosePanel);
+  panel.addEventListener('click', e => { if (e.target === panel) apClosePanel(); });
+  document.addEventListener('keydown', e => {
+    // Esc 关面板：与主对话框（#modal）行为一致
+    if (e.key === 'Escape' && panel.classList.contains('on')) apClosePanel();
+  });
+  [['#apTheme', 'theme'], ['#apDensity', 'density'], ['#apMotion', 'motion']].forEach(([id, k]) => {
+    $(id).addEventListener('click', e => {
+      const b = e.target.closest('button[data-v]');
+      if (!b) return;
+      AP[k] = b.dataset.v;
+      save(); apApply(); syncUI();
+    });
+  });
+  $('#apAccent').addEventListener('click', e => {
+    const b = e.target.closest('.swatch');
+    if (!b) return;
+    AP.accent = b.dataset.v || '';
+    save(); apApply(); syncUI();
+  });
+  // 专注模式：命令面板与 Ctrl+Alt+F 共用同一开关
+  window.apToggleFocus = () => {
+    AP.focus = !AP.focus;
+    save(); apApply();
+    toast(AP.focus ? '专注模式：仪表区已隐藏（Ctrl+Alt+F 切回）' : '已退出专注模式');
+  };
+  document.addEventListener('keydown', e => {
+    if (e.ctrlKey && e.altKey && (e.key === 'f' || e.key === 'F')) {
+      e.preventDefault();
+      window.apToggleFocus();
+    }
+  });
+})();
+
+/* ── R100 关系图谱（Obsidian graph 借鉴）：主题 ↔ 卷 二部图 ──
+   纯 SVG、确定性布局（左列主题按条目数排序、右列卷、中间贝塞尔连边），
+   不引 D3——零依赖硬约束。线宽/半径都按权重开方，避免大节点吃掉小节点。 */
+async function loadGraph() {
+  const box = $('#graphBox');
+  if (!box) return;
+  try {
+    const d = await getJSON('/api/graph', 10000);
+    let topics = d.topics || [], buckets = d.buckets || [], links = (d.links || []).slice();
+    if (!topics.length) { box.innerHTML = '<div class="empty">还没有主题数据</div>'; return; }
+    // 右列最多 20 个卷：小卷（长尾）合并成一行「其他卷」，图谱高度可控
+    const MAX_B = 20;
+    if (buckets.length > MAX_B) {
+      const rest = buckets.slice(MAX_B);
+      const restNames = new Set(rest.map(b => b.name));
+      const merged = { name: `其他卷（${rest.length} 个）`, count: rest.reduce((s, b) => s + b.count, 0) };
+      buckets = buckets.slice(0, MAX_B).concat([merged]);
+      links = links.map(l => restNames.has(l.bucket)
+        ? { topic: l.topic, bucket: merged.name, weight: l.weight } : l);
+      // 同一主题的多条「其他卷」边合一条
+      const acc = {};
+      links = links.filter(l => {
+        if (l.bucket !== merged.name) return true;
+        acc[l.topic] = (acc[l.topic] || 0) + l.weight;
+        return false;
+      }).concat(Object.entries(acc).map(([t, w]) => ({ topic: t, bucket: merged.name, weight: w })));
+    }
+    const W = Math.min(1200, Math.max(620, box.clientWidth - 36));
+    const H = Math.max(340, Math.max(topics.length, buckets.length) * 32 + 44);
+    const colT = 168, colB = W - 168, mid = W / 2;
+    const yOf = (i, n) => 34 + i * ((H - 68) / Math.max(n - 1, 1));
+    const yT = {}, yB = {};
+    topics.forEach((t, i) => { yT[t.name] = yOf(i, topics.length); });
+    buckets.forEach((b, i) => { yB[b.name] = yOf(i, buckets.length); });
+    const maxT = Math.max(...topics.map(t => t.count), 1);
+    const maxB = Math.max(...buckets.map(b => b.count), 1);
+    const maxW = Math.max(...links.map(l => l.weight), 1);
+    const rT = n => 6 + Math.sqrt(n / maxT) * 16;
+    const rB = n => 5 + Math.sqrt(n / maxB) * 13;
+    const sw = w => (0.8 + Math.sqrt(w / maxW) * 4.6).toFixed(1);
+    const edge = l => {
+      const y1 = yT[l.topic], y2 = yB[l.bucket];
+      return `M ${colT} ${y1.toFixed(1)} C ${mid} ${y1.toFixed(1)}, ${mid} ${y2.toFixed(1)}, ${colB} ${y2.toFixed(1)}`;
+    };
+    box.innerHTML = `<div class="graph-wrap"><svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="主题与卷的关系图谱">
+      ${links.map(l => `<path class="graph-link" d="${edge(l)}" stroke-width="${sw(l.weight)}"><title>${esc(l.topic)} ↔ ${esc(l.bucket)}：${l.weight} 条</title></path>`).join('')}
+      ${topics.map(t => `<g class="graph-node" transform="translate(${colT},${yT[t.name].toFixed(1)})"><circle class="t" r="${rT(t.count).toFixed(1)}"><title>${esc(t.name)}：${t.count} 条</title></circle><text x="${(rT(t.count) + 6).toFixed(1)}" dy="4">${esc(t.name)}（${t.count}）</text></g>`).join('')}
+      ${buckets.map(b => `<g class="graph-node" transform="translate(${colB},${yB[b.name].toFixed(1)})"><circle class="b" r="${rB(b.count).toFixed(1)}"><title>${esc(b.name)}：${b.count} 条</title></circle><text class="t-r" x="${-(rB(b.count) + 6).toFixed(1)}" dy="4">${esc(b.name)}（${b.count}）</text></g>`).join('')}
+    </svg></div>`;
+  } catch (e) {
+    box.innerHTML = `<div class="err">图谱数据加载失败：${esc(e.message)}</div>`;
+  }
+}
+
+/* ── R100 移动端浮动按钮（Things 借鉴）：点按回顶部，长按刷新 ── */
+(function () {
+  const b = $('#btnFloat');
+  if (!b) return;
+  let timer = null, longFired = false;
+  b.addEventListener('pointerdown', () => {
+    longFired = false;
+    timer = setTimeout(() => { longFired = true; $('#btnRefresh').click(); }, 600);
+  });
+  const clear = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  b.addEventListener('pointerup', () => {
+    clear();
+    if (longFired) return;
+    window.scrollTo({ top: 0, behavior: document.body.classList.contains('no-motion') ? 'auto' : 'smooth' });
+  });
+  b.addEventListener('pointerleave', clear);
+})();
 </script>
 </body>
 </html>

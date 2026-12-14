@@ -6,23 +6,23 @@
 <title>抖音知识库管家</title>
 <style>
   :root {
-    --bg: #0F172A;
-    --card: rgba(27, 35, 54, 0.82);
-    --fg: #F8FAFC;
-    --muted: #94A3B8;
-    --border: rgba(255, 255, 255, 0.12);
-    --ok: #22C55E;
-    --ok-bg: rgba(34, 197, 94, 0.14);
-    --fail: #EF4444;
-    --fail-bg: rgba(239, 68, 68, 0.14);
-    --warn: #F59E0B;
-    --warn-bg: rgba(245, 158, 11, 0.14);
+    --bg: #F5F7FA;
+    --card: rgba(255, 255, 255, 0.85);
+    --fg: #1B2434;
+    --muted: #64748F;
+    --border: rgba(27, 36, 52, 0.12);
+    --ok: #15803D;
+    --ok-bg: rgba(21, 128, 61, 0.10);
+    --fail: #DC2626;
+    --fail-bg: rgba(220, 38, 38, 0.09);
+    --warn: #B45309;
+    --warn-bg: rgba(180, 83, 9, 0.10);
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body {
     background:
-      radial-gradient(1100px 500px at 80% -10%, rgba(34, 197, 94, 0.10), transparent 60%),
-      radial-gradient(900px 420px at -10% 30%, rgba(59, 130, 246, 0.10), transparent 55%),
+      radial-gradient(1100px 500px at 80% -10%, rgba(21, 128, 61, 0.05), transparent 60%),
+      radial-gradient(900px 420px at -10% 30%, rgba(29, 78, 216, 0.05), transparent 55%),
       var(--bg);
     color: var(--fg);
     font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
@@ -76,7 +76,7 @@
   .new-titles { margin-top: 10px; border-top: 1px dashed var(--border); padding-top: 10px; }
   .new-titles .cap { font-size: 12px; color: var(--ok); font-weight: 600; margin-bottom: 6px; }
   .new-titles li {
-    list-style: none; font-size: 13px; color: #CBD5E1; line-height: 1.5;
+    list-style: none; font-size: 13px; color: #46536B; line-height: 1.5;
     padding: 4px 0 4px 14px; position: relative;
   }
   .new-titles li::before {
@@ -120,7 +120,7 @@
     border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; line-height: 1.5;
   }
   .review-card .rv-label { font-size: 11px; color: var(--muted); letter-spacing: 1px; margin: 8px 0 3px; }
-  .review-card .rv-text { font-size: 13px; color: #CBD5E1; line-height: 1.55; }
+  .review-card .rv-text { font-size: 13px; color: #46536B; line-height: 1.55; }
   .review-card details { margin-top: 8px; }
   .review-card details summary { font-size: 12px; color: var(--muted); cursor: pointer; min-height: 26px; }
   .rv-actions { display: flex; gap: 10px; margin-top: 14px; }
@@ -129,7 +129,7 @@
     font-weight: 600; cursor: pointer; min-height: 44px; color: #fff;
   }
   .rv-btn:disabled { opacity: 0.5; cursor: default; }
-  .rv-keep { background: #16A34A; }
+  .rv-keep { background: #15803D; }
   .rv-drop { background: #DC2626; }
   .rv-done { font-size: 12px; color: var(--muted); margin-top: 10px; }
   .rv-empty { text-align: center; color: var(--muted); font-size: 14px; padding: 24px 0; }
@@ -137,7 +137,7 @@
     border-radius: 8px; padding: 8px; white-space: pre-wrap; word-break: break-word;
     max-height: 260px; overflow: auto; line-height: 1.6; }
   /* 纠错后文本用浅色底，和原文区分开，方便左右对照看数字 */
-  .rv-detail-hl { color: #DCE7F5; background: rgba(59,130,246,0.10); }
+  .rv-detail-hl { color: #1D4ED8; background: rgba(29,78,216,0.08); }
   .rv-cmp { display: grid; grid-template-columns: 1fr; gap: 10px; }
   @media (min-width: 560px) { .rv-cmp { grid-template-columns: 1fr 1fr; } }
   .rv-cmp-col { min-width: 0; }

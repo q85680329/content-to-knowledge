@@ -55,6 +55,14 @@ def recompute_machine_volumes(uids: list[str]) -> dict[str, str]:
     rows = {r["uid"]: dict(r) for r in con.execute(
         f"select uid, native_id, title, media_kind, note_path, ocr_text from items "
         f"where uid in ({ph})", uids)}
+    # R37：extra_tags 必须取 summaries.tags（生产 build_kb.load_content 同款口径），
+    # 不能传空串。否则「靠摘要模型标签兜底」的条目会假判不出——85/86 行比对
+    # 时会把生产已正确归卷的条目误报成分类器错误。
+    # 与 load_content 一致：只认 status=ok 且转录 ok 且正文非空的摘要。
+    summaries = {r["uid"]: dict(r) for r in con.execute(
+        "select s.uid, s.tags, s.status, t.status as t_status, t.chars, t.text "
+        "from summaries s join transcripts t on t.uid = s.uid "
+        f"where s.uid in ({ph})", uids)}
     con.close()
     out: dict[str, str] = {}
     for uid in uids:
@@ -63,7 +71,12 @@ def recompute_machine_volumes(uids: list[str]) -> dict[str, str]:
         note = Path(r["note_path"]) if r.get("note_path") else None
         desc = _read_desc(note) if note else ""
         tags = _extract_tags(title, desc or title)
-        extra = model_tags("", r.get("media_kind") or "")  # tags 源走 note_path 之外的兜底
+        s = summaries.get(uid) or {}
+        tag_src = (s.get("tags") or "") if (
+            s.get("status") == "ok" and s.get("t_status") == "ok"
+            and (s.get("chars") or 0) > 0 and (s.get("text") or "").strip()
+        ) else ""
+        extra = model_tags(tag_src, r.get("media_kind") or "")
         cls = classify_item_with_fallback(
             title, desc=desc or title, tags=tags, extra_tags=extra,
             media_kind=r.get("media_kind") or "", uid=uid)

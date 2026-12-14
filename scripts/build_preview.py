@@ -298,21 +298,35 @@ def md_to_html(text: str) -> str:
 
 
 # ---------------------------------------------------------------- 样式
+# R82（2026-12-12）：预览主题单源进生成器——此前 R75 只在服务端响应层
+# 注入 :root，index 与卷页布局仍是旧一套（仅配色对齐）。现在 token 直接
+# 钉在这里，值逐项对齐 admin-panel/console.html 的 :root（那边是唯一
+# 事实源，本处只允许抄值不允许另起一套；selfcheck Q173 守卫对齐）。
 CSS = """
 :root{
-  --bg:#0f1115; --panel:#171a21; --panel2:#1e222b; --fg:#e6e8ec;
-  --muted:#9aa3b2; --line:#2a2f3a; --accent:#5b9cff; --warn:#ffb020;
+  --bg:#F5F7FA; --panel:#FFFFFF; --panel2:#EEF2F7; --fg:#1B2434;
+  --muted:#64748F; --line:#D9E0EB; --accent:#1D4ED8; --warn:#B45309;
+  /* R89 浅色主题（值与 admin-panel/console.html :root 同源同值） */
+  --glass:rgba(255,255,255,.72);
+  --glass-line:rgba(27,36,52,.10);
+  --glass-hi:rgba(255,255,255,.85);
+  --glass-lo:rgba(27,36,52,.06);
+  --glass-sheen:linear-gradient(180deg,rgba(255,255,255,.55),rgba(255,255,255,0) 46%);
 }
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);
+body{margin:0;background:
+  radial-gradient(1100px 680px at 88% -12%, rgba(29,78,216,.035), transparent 62%),
+  radial-gradient(900px 620px at -8% 112%, rgba(27,36,52,.02), transparent 58%),
+  var(--bg);
+  background-attachment:fixed;color:var(--fg);
   font:14px/1.65 "PingFang SC","Microsoft YaHei",-apple-system,sans-serif}
 .doc{background:var(--panel);border:1px solid var(--line);border-radius:10px;
   padding:8px 30px 30px;max-width:980px;margin:0 auto}
 .doc h1{font-size:25px;margin:22px 0 12px}
 .doc h2{font-size:19px;margin:26px 0 10px;padding-bottom:6px;
   border-bottom:1px solid var(--line)}
-.doc h3{font-size:16px;margin:22px 0 8px;color:#cfd6e4}
-.doc h4{font-size:14px;margin:16px 0 6px;color:#b9c2d2}
+.doc h3{font-size:16px;margin:22px 0 8px;color:#2A3650}
+.doc h4{font-size:14px;margin:16px 0 6px;color:#46536B}
 .doc p{margin:8px 0}
 .doc table{border-collapse:collapse;margin:10px 0;font-size:13px;width:100%}
 .doc td{border:1px solid var(--line);padding:5px 9px;vertical-align:top}
@@ -320,16 +334,16 @@ body{margin:0;background:var(--bg);color:var(--fg);
 .doc ul{margin:8px 0;padding-left:22px}
 .doc li{margin:3px 0}
 .doc blockquote{margin:10px 0;padding:8px 14px;border-left:3px solid var(--accent);
-  background:var(--panel2);border-radius:0 7px 7px 0;color:#c6cede}
-.doc code{background:#0c0e13;padding:1px 5px;border-radius:4px;
+  background:var(--panel2);border-radius:0 7px 7px 0;color:#46536B}
+.doc code{background:#EDF1F7;color:#1B2434;padding:1px 5px;border-radius:4px;
   font-family:ui-monospace,Consolas,monospace;font-size:12.5px}
-.doc pre{background:#0c0e13;padding:12px 14px;border-radius:8px;overflow:auto}
+.doc pre{background:#0E1626;color:#DCE4F2;padding:12px 14px;border-radius:8px;overflow:auto}
 .doc pre code{background:none;padding:0}
 .doc img{max-width:100%;border-radius:8px;margin:8px 0}
 .doc hr{border:0;border-top:1px solid var(--line);margin:22px 0}
 .doc a{color:var(--accent)}
 .doc .img-fail{border:1px dashed var(--warn);border-radius:8px;padding:14px;
-  margin:8px 0;color:var(--warn);font-size:12.5px;background:#201c12}
+  margin:8px 0;color:var(--warn);font-size:12.5px;background:rgba(180,83,9,.08)}
 /* R35：表格单独包一层可横向滚动的容器。窄屏上两列元信息表 / 工具表
    会被压成一列竖条，长 URL 更会把整页撑出屏幕；包一层后表格可以横滚，
    文字与列结构一个字都不改（预览仍如实反映 ima 的内容）。 */
@@ -688,33 +702,48 @@ def build() -> int:
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>抖音知识库 · 本地预览</title><style>{CSS}
-header{{position:sticky;top:0;z-index:10;background:rgba(23,26,33,.96);
-  border-bottom:1px solid var(--line);padding:14px 20px}}
-h1{{margin:0 0 6px;font-size:18px}}
+/* R82：布局语言对齐 admin-panel/console.html（R80 D 案 + R81 B 档）——
+   顶栏=唯一 blur 面；目录=玻璃面板（sheen + 边缘受光 + 内高光，零 blur）；
+   页头大标题立在最上（Obsidian note header 思路）。色值已由 {CSS} 的
+   :root 对齐主控制台，这里只做材质与布局。 */
+header{{position:sticky;top:0;z-index:10;background:rgba(255,255,255,.72);
+  -webkit-backdrop-filter:blur(14px) saturate(1.1);
+  backdrop-filter:blur(14px) saturate(1.1);
+  border-bottom:1px solid rgba(27,36,52,.10);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.9),inset 0 -1px 0 rgba(27,36,52,.08);
+  padding:14px 20px}}
+h1{{margin:0 0 6px;font-size:21px;font-weight:700;letter-spacing:.2px;line-height:1.3}}
 .meta{{color:var(--muted);font-size:12px}}
 body{{display:flex;flex-direction:column;height:100vh;height:100dvh;overflow:hidden}}
 header{{flex:0 0 auto;max-height:46vh;overflow:auto}}
-main{{display:grid;grid-template-columns:340px 1fr;flex:1 1 auto;min-height:0}}
+main{{display:grid;grid-template-columns:340px 1fr;flex:1 1 auto;min-height:0;gap:0 12px;padding:12px}}
 #pane{{min-height:0;overflow:auto;-webkit-overflow-scrolling:touch}}
-aside{{border-right:1px solid var(--line);padding:16px;overflow:auto}}
+aside{{border:1px solid var(--glass-line);border-radius:16px;
+  background:var(--glass);
+  background-image:var(--glass-sheen);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.9),inset 0 -1px 0 var(--glass-lo),
+    0 8px 24px rgba(15,35,70,.08);
+  padding:16px;overflow:auto}}
 aside h2{{font-size:13px;color:var(--muted);margin:16px 0 8px}}
 .grp{{margin-bottom:10px}}
 .grp b{{display:block;font-size:12px;color:var(--warn);margin-bottom:4px}}
 .links a{{display:inline-flex;align-items:center;min-height:30px;
   margin:2px 4px 2px 0;padding:5px 9px;
-  background:var(--panel2);border:1px solid var(--line);border-radius:6px;
-  color:var(--fg);text-decoration:none;font-size:12px}}
+  background:rgba(27,36,52,.035);border:1px solid var(--glass-line);
+  border-radius:8px;color:var(--fg);text-decoration:none;font-size:12px}}
 .links a:hover{{border-color:var(--accent);color:var(--accent)}}
-.links a.cur{{border-color:var(--accent);background:#1b2a45}}
+.links a.cur{{border-color:var(--accent);color:var(--fg);
+  background:linear-gradient(180deg,rgba(29,78,216,.12),rgba(29,78,216,.05));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.7)}}
 iframe{{width:100%;height:100%;min-height:0;border:0;background:var(--bg);
   padding:18px 22px;display:block}}
 .empty{{color:var(--muted);padding:60px 0;text-align:center}}
-.qgrp{{border-left:3px solid #b04a4a;padding-left:8px}}
-.qtag{{color:#ff8a8a;font-size:11px;margin-left:6px}}
-.links a.q{{border-color:#b04a4a;background:#2a1c1c;color:#ffb0b0}}
+.qgrp{{border-left:3px solid #DC2626;padding-left:8px}}
+.qtag{{color:#DC2626;font-size:11px;margin-left:6px}}
+.links a.q{{border-color:#DC2626;background:rgba(220,38,38,.08);color:#DC2626}}
 .sub{{color:var(--muted);font-size:11px;margin-top:3px}}
 #q{{width:100%;padding:6px 9px;background:var(--panel2);color:var(--fg);
-  border:1px solid var(--line);border-radius:6px;font-size:12px;outline:none}}
+  border:1px solid var(--glass-line);border-radius:8px;font-size:12px;outline:none}}
 #q:focus{{border-color:var(--accent)}}
 .hint{{color:var(--muted);font-size:11px;margin:5px 0 10px}}
 .stats{{margin-top:9px;padding-top:9px;border-top:1px solid var(--line);
@@ -722,25 +751,35 @@ iframe{{width:100%;height:100%;min-height:0;border:0;background:var(--bg);
 .stats b{{color:var(--warn);font-weight:600}}
 .stats .sep{{color:var(--line)}}
 #toggle,#openNew{{display:none}}
-.abstain{{margin:9px 0 2px;padding:8px 11px;border:1px solid #6b572b;
-  border-radius:7px;background:#241f12;color:#ffd07a;font-size:12px;line-height:1.75;
+.abstain{{margin:9px 0 2px;padding:8px 11px;border:1px solid rgba(180,83,9,.45);
+  border-radius:7px;background:rgba(180,83,9,.10);color:#B45309;font-size:12px;line-height:1.75;
   overflow-wrap:anywhere}}
-.abstain b{{color:#ffe1a8}}
+.abstain b{{color:#92400E}}
 details.grpfold{{margin-bottom:10px}}
 details.grpfold>summary{{cursor:pointer;font-size:12px;color:var(--warn);
-  padding:7px 9px;background:var(--panel2);border:1px solid var(--line);
-  border-radius:6px;list-style:none}}
+  padding:7px 9px;background:rgba(27,36,52,.035);
+  border:1px solid var(--glass-line);
+  border-radius:8px;list-style:none}}
 details.grpfold>summary::-webkit-details-marker{{display:none}}
 details.grpfold>summary::before{{content:"▸ ";color:var(--muted)}}
 details.grpfold[open]>summary::before{{content:"▾ "}}
+/* 系统级关透明 / 浏览器不支持 blur：顶栏退回不透明，功能不受影响
+   （与主控制台 R80 兜底同款）。 */
+@media (prefers-reduced-transparency: reduce){{
+  header{{background:var(--bg);-webkit-backdrop-filter:none;backdrop-filter:none}}
+}}
+@supports not (backdrop-filter: blur(1px)) {{
+  header{{background:var(--bg)}}
+}}
 /* R35 手机：整页可滚、目录与内容上下排列、iframe 给足高度；
    触控目标 ≥40px；长文本一律允许换行，不再被 100vh + overflow:hidden 裁掉。 */
 @media (max-width:760px){{
   body{{display:block;height:auto;min-height:100dvh;overflow:auto}}
-  header{{position:static;max-height:none;padding:10px 12px}}
-  main{{display:block;height:auto}}
-  aside{{border-right:0;border-bottom:1px solid var(--line);padding:12px;
-    max-height:34vh;overflow:auto}}
+  header{{position:static;max-height:none;padding:10px 12px;
+    -webkit-backdrop-filter:none;backdrop-filter:none;background:var(--bg)}}
+  main{{display:block;height:auto;padding:8px;gap:0}}
+  aside{{position:static;max-height:34vh;margin:0 0 8px;border-radius:12px;
+    padding:12px;overflow:auto}}
   aside.collapsed{{display:none}}
   #pane{{height:auto;min-height:0;overflow:visible}}
   iframe{{height:78vh;min-height:60vh;padding:8px 10px}}
@@ -752,8 +791,8 @@ details.grpfold[open]>summary::before{{content:"▾ "}}
     padding:8px 14px;font-size:13px;margin-top:8px}}
   #openNew{{display:inline-flex;align-items:center;min-height:40px;
     padding:8px 14px;font-size:13px;margin:8px 0 0 8px;
-    color:var(--accent);text-decoration:none;border:1px solid var(--line);
-    border-radius:6px;background:var(--panel2)}}
+    color:var(--accent);text-decoration:none;border:1px solid var(--glass-line);
+    border-radius:8px;background:var(--panel2)}}
 }}
 </style></head><body>
 <header>

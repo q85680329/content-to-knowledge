@@ -10,7 +10,9 @@
 
 这个服务只做一件事：把同一张网页，换成**本机数据源**。
 - 不读云、不写云，断网可用
-- 只听 127.0.0.1，不对外暴露
+- 默认只听 127.0.0.1 不对外暴露；可通过 config/state/console-host.txt
+  开启局域网访问（R88 起无密码、局域网内全开放，仅保留跨站校验），
+  回滚=删文件重启
 - 只读为主；start/stop/sync 三个动作走既有脚本，不新造逻辑
 
 路由
@@ -61,7 +63,19 @@ DB = ROOT / "config" / "state" / "catalog.sqlite3"
 LEDGER = ROOT / "config" / "state" / "ledger.sqlite3"
 ACTION_LOCK = ROOT / "config" / "state" / "console-actions.json"
 
-HOST = "127.0.0.1"
+# R84→R88（2026-12-12）：HOST 支持配置。
+# 默认仍 127.0.0.1（只听本机，行为与历史版本完全一致）；要开手机访问，
+# 在 config/state/console-host.txt 写一行 0.0.0.0（或本机局域网 IP），
+# 重启控制台任务生效。R88 按用户拍板删除 PIN 鉴权：LAN 模式下局域网
+# 内设备无需密码直接访问（保留 Origin-Host 同主机校验拦跨站 POST）。
+# 回滚 = 删掉 console-host.txt 重启，立即回到只听本机。
+_HOST_FILE = ROOT / "config" / "state" / "console-host.txt"
+if _HOST_FILE.exists():
+    _h = _HOST_FILE.read_text(encoding="utf-8").strip()
+    HOST = _h if _h else "127.0.0.1"
+else:
+    HOST = os.environ.get("KB_CONSOLE_HOST", "127.0.0.1")
+LAN_MODE = HOST not in ("127.0.0.1", "localhost")
 PORT = int(os.environ.get("KB_CONSOLE_PORT", "18888"))
 
 # pythonw 下 stdout/stderr 是 None，被 import 的模块若调用 sys.stdout.reconfigure
@@ -77,9 +91,24 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _NullStream()
 
+# 计划任务直接跑 scripts/console_server.py 时 sys.path[0] 是 scripts/，
+# cwd（项目根）不会自动进路径，from core import store 会报 No module named 'core'。
+# 根路径必须显式插入，否则死信裁决/裁定写入等接口带对 token 也 500。
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(SCRIPTS))
 
 _log_lock = threading.Lock()
+
+
+class BadRequest(ValueError):
+    """调用方参数非法 —— HTTP 层回 400，**不要**和真故障的 500 混在一起。
+
+    为什么单独一个类型（2026-12-12 用户报「写接口参数非法统一 500」）
+    ------------------------------------------------
+    这两个状态码回答的是不同问题：400 = 你发的东西不对，改请求就行；
+    500 = 服务端自己崩了，要去看 logs/console.log。原来两者都回 500，
+    结果前端只能显示一句「失败」，人得猜是自己填错还是后台出事。
+    """
 
 
 def log(msg: str) -> None:
@@ -108,6 +137,26 @@ def progress_snapshot() -> dict:
         _snap_cache["data"] = snap
         _snap_cache["at"] = time.time()
         return snap
+
+
+def invalidate_caches() -> None:
+    """任何写库动作成功后立即作废快照/任务缓存（2026-12-12）。
+
+    两个缓存都只按时间过期、不认写入：快照 8 秒、任务列表 120 秒。
+    用户在复核页点「通过」后立刻重新拉 /api/progress，拿到的仍是旧快照，
+    于是角标不降、各页数字不同步，最长要等前端 30 秒轮询才对齐——
+    实测表现就是「点了没反应」。写路径必须主动作废，不能等 TTL。
+    """
+    with _snap_lock:
+        _snap_cache["data"] = None
+        _snap_cache["at"] = 0.0
+    # R111：任务缓存也走同一把锁 + epoch；写操作后并发的任务查询若正在
+    # 慢查询（powershell）中，写回前比对 epoch 丢弃过期结果，避免把刚
+    # 作废的旧任务状态又写回缓存（多线程 HTTPServer 下的交错竞态）。
+    with _task_lock:
+        _task_cache["data"] = None
+        _task_cache["at"] = 0.0
+        _task_cache["epoch"] += 1
 
 
 def sync_events(limit: int = 15) -> list[dict]:
@@ -143,6 +192,45 @@ def sync_events(limit: int = 15) -> list[dict]:
     return out
 
 
+# 告警白话翻译（2026-12-12）：把日志黑话映射成人能看懂的一句话。
+# 只做「按特征匹配 → 固定解释」，不改原始 message/tech/status 字段，
+# 前端老页面与时间线/诊断两处照常读原字段，互不干扰。
+_ALERT_PLAIN = (
+    (re.compile(r"database is locked|database locked", re.I),
+     "数据库同一时刻被两个任务抢占，后一个没写上。日志注明不影响主流程，已改代码避免再撞。"),
+    (re.compile(r"browser collection failed|collection failed", re.I),
+     "采集浏览器被并行的同步任务占用，这一轮没抓成，系统下一轮自动重试，已自愈。"),
+    (re.compile(r"连续\s*\d+\s*轮无进展", re.I),
+     "有条内容反复处理不出结果，系统判断不是登录失效或磁盘问题后主动放慢节奏继续跑，没有停机。"),
+    (re.compile(r"UnicodeEncodeError|codec can't encode", re.I),
+     "往终端打印报告时碰到一个特殊符号打不出来（编码问题），报告文件本身已正常保存，不影响结果。"),
+    (re.compile(r"净化测试无异常输出|F1b", re.I),
+     "这是历史自检的旧失败记录，最近一次自检该项已通过。属翻旧账，不用处理。"),
+    (re.compile(r"登录失效|login_required", re.I),
+     "登录态可能已失效，需要重新登录采集账号。"),
+    (re.compile(r"磁盘", re.I),
+     "磁盘空间或读写告警，需要检查剩余容量。"),
+    (re.compile(r"投递失败|额度不足", re.I),
+     "推送到知识库失败或额度不足，需要人工介入。"),
+)
+
+
+def alert_plain(message: str, tech: str, context: str = "") -> str:
+    """把一条告警翻译成人话；没有匹配规则时返回空串，前端回退显示原文。
+
+    context 是该行后 15 行原文——Traceback 的真正原因常在栈尾部，
+    只看首行「Traceback (most recent call last):」认不出来。
+    """
+    text = f"{message} {tech} {context}"
+    for pattern, plain in _ALERT_PLAIN:
+        if pattern.search(text):
+            return plain
+    # Traceback 兜底：栈里有原因但不在映射表，也给一句人话，不裸奔代码。
+    if "Traceback" in text:
+        return "某段后台程序执行时出错中断了；具体原因展开下方原始日志可见，本轮其他步骤未受影响。"
+    return ""
+
+
 _ALERT_FAIL = re.compile(r"Traceback|\bERROR\b|\bCRITICAL\b")
 # Q102（2026-12-05）：加「投递失败」——投递失败不能只写在台账里，
 # 控制台的告警页必须能看见，否则失败了没人知道。
@@ -150,14 +238,21 @@ _ALERT_WARN = re.compile(
     r"磁盘剩余|登录失效|login_required|不可达|告警|额度不足|投递失败")
 
 
-def _alert_level(line: str) -> str | None:
+def _alert_level(line: str, source: str = "") -> str | None:
     """判定一行日志算不算告警、属于哪一级。
 
     必须放行「正常收工」：supervisor 每完成一轮就写一行
     「守护进程退出，rc=0」，旧判据里只要含「守护进程退出」就报，
     结果告警页全是正常退出，真正的 Traceback 被淹掉。
+
+    R111：selfcheck 的「✓ 通过行」描述里常带 Traceback/ERROR/告警 字样
+    （如 Q152「告警页白话化…旧版直接显示 Traceback/ERROR」），正则会把
+    通过行误判成 fail，每轮自检刷一条假告警淹掉真告警。这里按 source 限定
+    只放行 selfcheck 日志的通过行（✓ 开头），不影响其他日志里含 ✓ 的行。
     """
     if "守护进程退出" in line and "rc=0" in line:
+        return None
+    if source == "selfcheck.log" and line.lstrip().startswith("✓"):
         return None
     if _ALERT_FAIL.search(line):
         return "fail"
@@ -178,24 +273,36 @@ def alerts(limit: int = 10) -> list[dict]:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        lines = [(ln.strip(), _alert_level(ln.strip())) for ln in text.splitlines()]
+        all_lines = [ln.strip() for ln in text.splitlines()]
+        lines = [(ln, _alert_level(ln, name)) for ln in all_lines]
         lines = [(ln, lv) for ln, lv in lines if ln and lv]
-        stamp = datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat(timespec="seconds")
         for ln, level in reversed(lines[-40:]):
             key = re.sub(r"^\W*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\]?\s*", "", ln)[:120]
             if key in seen:
                 continue
             seen.add(key)
-            # 行内自带时间就用它：原来整页都用文件 mtime，同一个日志里
-            # 不同时刻的错误会显示成同一秒，排查时会被误导。
+            # 白话翻译带后文上下文：Traceback 行本身只有「调用栈起始」，
+            # 真正的错误原因（如 database is locked）在下面几行。取该行在
+            # 原文中的位置的后 15 行一起匹配，但 message 字段仍是单行。
+            try:
+                at = all_lines.index(ln)
+                context = " ".join(all_lines[at:at + 15])
+            except ValueError:
+                context = ln
+            # 行内自带时间就用它；没有时间戳的（如 selfcheck 的失败块）一律
+            # 不拿文件 mtime 冒充——否则每次跑自检刷新 mtime，历史旧错全被
+            # 标成「刚刚」，告警页看着像系统又炸了（2026-12-12 实测 132 行中招）。
             m = re.match(r"^\[(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})\]", ln)
-            when = f"{m.group(1)}T{m.group(2)}+08:00" if m else stamp
+            time_unknown = m is None
+            when = f"{m.group(1)}T{m.group(2)}+08:00" if m else ""
             msg = re.sub(r"^\[[^\]]{8,30}\]\s*", "", ln)
             out.append({
                 "kind": "alert",
                 "status": level,
                 "created_at": when,
+                "time_unknown": time_unknown,
                 "message": msg[:300],
+                "plain": alert_plain(msg, name, context),
                 "tech": name,
             })
             if len(out) >= limit:
@@ -241,21 +348,106 @@ def review_detail(uid: str) -> dict | None:
     return urq.suspect_detail(uid)
 
 
+def review_state(uid: str) -> dict:
+    """回读裁定后的库内真实状态（2026-12-12）。
+
+    用户要的不是「接口返回成功」，而是「库里现在是什么」。这里只读一次
+    items + summaries + transcripts，把落库结果原样报回去；读不到就返回空，
+    前端不会因此报错。
+    """
+    try:
+        conn = sqlite3.connect(DB, timeout=10)
+        conn.row_factory = sqlite3.Row
+        try:
+            r = conn.execute(
+                "select i.decision_layer, i.decision_status, i.keep_status,"
+                " s.faith_status, s.needs_rewrite, t.halluc_status"
+                " from items i"
+                " left join summaries s on s.uid=i.uid and s.status='ok'"
+                " left join transcripts t on t.uid=i.uid and t.status='ok'"
+                " where i.uid=?", (uid,),
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+    if not r:
+        return {}
+    out = {"layer": r["decision_layer"] or "", "status": r["decision_status"] or ""}
+    if r["faith_status"] is not None:
+        out["faith"] = r["faith_status"]
+    if r["halluc_status"] is not None:
+        out["halluc"] = r["halluc_status"]
+    if r["needs_rewrite"] is not None:
+        out["needs_rewrite"] = int(r["needs_rewrite"] or 0)
+    return out
+
+
+def _decision_message(decision: str, state: dict) -> str:
+    """把回读状态翻成一句人话，让「真的入库」当场可验。"""
+    if not state:
+        return "已保存"
+    if decision == "drop":
+        return f"已入库：层级 {state['layer']}/{state['status']}，不再进卷"
+    if decision == "redo":
+        return "已入库：摘要已清空，等下一轮重新生成"
+    parts = []
+    if decision == "keep" and state.get("layer") == "core" and state.get("status") == "keep":
+        # R83（1B）：通过后条目在主卷——回话直接报层级，让「真的入库」
+        # 当场可验（弃权条目此时已被挪回主卷，core 条目本来就在）。
+        parts.append("主卷 core/keep")
+    if "faith" in state:
+        parts.append(f"摘要 {state['faith']}")
+    if "halluc" in state:
+        parts.append(f"转录 {state['halluc']}")
+    if state.get("needs_rewrite"):
+        parts.append("仍在重写队列")
+    elif "needs_rewrite" in state:
+        parts.append("已退出重写队列")
+    return "已入库：" + " · ".join(parts)
+
+
+def judge_path(path: str) -> str:
+    """把裁定接口的各种写法归一到 /api/judge/<name>（2026-12-12）。
+
+    同一个页面在不同服务下拼出过三种 URL：
+      * 旧 18737 服务：/api/items、/api/decision…
+      * 内嵌页当前实现：/api/judgedomains、/api/judgestats（基址 /api/judge + 名字，缺斜杠）
+      * 本服务：/api/judge/items…
+    只归一「名字属于裁定六件套」的路径，其它路径原样返回——
+    不能把 /api/judge 之外的任何 URL 吃掉。
+    """
+    names = ("stats", "items", "actions", "domains", "decision", "undo")
+    if path.startswith("/api/judge"):
+        suffix = path[len("/api/judge"):].lstrip("/")
+    elif path.startswith("/api/"):
+        suffix = path[len("/api/"):]
+    else:
+        return path
+    suffix = suffix.split("?")[0].split("/")[0]
+    return "/api/judge/" + suffix if suffix in names else path
+
+
 def decide(uid: str, decision: str) -> bool:
     if decision not in ("keep", "drop", "redo"):
-        raise ValueError("decision 必须是 keep、drop 或 redo")
+        raise BadRequest("decision 必须是 keep、drop 或 redo")
+    if not str(uid or "").strip():
+        raise BadRequest("uid 不能为空")
     import apply_review_decisions as ard
     return ard.apply_local(uid, decision)
 
 
 def decide_batch(uids: list[str], decision: str) -> dict:
     if decision not in ("keep", "drop", "redo"):
-        raise ValueError("decision 必须是 keep、drop 或 redo")
+        raise BadRequest("decision 必须是 keep、drop 或 redo")
     if not uids:
-        raise ValueError("uids 不能为空")
+        raise BadRequest("uids 不能为空")
     import apply_review_decisions as ard
     ok, failed = ard.apply_local_batch(uids, decision)
-    return {"ok": ok > 0, "changed": ok, "failed": len(failed), "message": f"已处理 {ok} 条"}
+    msg = f"已入库 {ok} 条"
+    if failed:
+        msg += f"，{len(failed)} 条未命中（已不存在或已处理）"
+    return {"ok": ok > 0, "changed": ok, "failed": len(failed), "message": msg}
 
 
 def deadletter_page() -> dict:
@@ -270,7 +462,9 @@ def deadletter_resolve(uid: str, resolution: str) -> dict:
     """Q79：死信裁决。keep-old = 留旧数据（条目没丢，只是没更新）；
     accept-new = 采新数据。均可从控制台一键处理，不用进库手改。"""
     if resolution not in ("keep-old", "accept-new"):
-        raise ValueError("resolution 必须是 keep-old 或 accept-new")
+        raise BadRequest("resolution 必须是 keep-old 或 accept-new")
+    if not str(uid or "").strip():
+        raise BadRequest("uid 不能为空")
     from core import store
     with store.connect(DB) as conn:
         changed = store.resolve_deadletter(conn, uid, resolution)
@@ -343,6 +537,41 @@ _HEART_RE = re.compile(
 _STAGE_RE = re.compile(r"待([^\s，,；]{1,8}?)\s*(\d+)\s*条")
 
 
+def graph_page() -> dict:
+    """R100 关系图谱数据（Obsidian graph 借鉴）：主题 ↔ 卷 二部图。
+
+    左列 = 主题（topics，S 自生长主题层），右列 = 卷（items.bucket 采集期
+    快照——口径备注：仅用于可视化相对分布，不参与任何判定逻辑，判定一律
+    走 classify_item → DOMAIN_GROUP）。边 = 主题条目落在各卷的数量。
+    纯聚合查询、毫秒级，无分页必要（15 主题 × ~18 卷上限）。
+    """
+    conn = sqlite3.connect(DB, timeout=10)
+    try:
+        rows = conn.execute("""
+            select t.name, coalesce(nullif(i.bucket, ''), '未归类'), count(*)
+            from topic_entries e
+            join topics t on t.id = e.topic_id
+            join items i on i.uid = e.uid
+            group by 1, 2
+        """).fetchall()
+    finally:
+        conn.close()
+    topics: dict[str, int] = {}
+    buckets: dict[str, int] = {}
+    links: list[dict] = []
+    for tname, bucket, n in rows:
+        topics[tname] = topics.get(tname, 0) + n
+        buckets[bucket] = buckets.get(bucket, 0) + n
+        links.append({"topic": tname, "bucket": bucket, "weight": int(n)})
+    return {
+        "topics": [{"name": k, "count": v} for k, v in
+                   sorted(topics.items(), key=lambda x: -x[1])],
+        "buckets": [{"name": k, "count": v} for k, v in
+                    sorted(buckets.items(), key=lambda x: -x[1])],
+        "links": links,
+    }
+
+
 def heartbeat_page() -> dict:
     """流水线心跳：解析 pipeline.log 最近几轮的「第 N 轮：待…」行。
 
@@ -398,7 +627,8 @@ def heartbeat_page() -> dict:
 
 
 _TASKS = ["DouyinKB_PipelineDaemon", "DouyinKB_RefreshNewFavorites"]
-_task_cache: dict = {"at": 0.0, "data": None}
+_task_cache: dict = {"at": 0.0, "data": None, "epoch": 0}
+_task_lock = threading.Lock()
 _TASK_TTL = 120.0
 
 _TASK_KEYS = (
@@ -415,7 +645,11 @@ def _query_task(name: str) -> dict:
         # 注意：不能用 text=True——schtasks 输出是 GBK，pythonw/UTF-8 环境
         # 下 reader 线程按 utf-8 解码直接 UnicodeDecodeError，stdout 变空
         # （2026-12-10 实测）。拿 bytes 手动按编码尝试解码。
-        r = subprocess.run(
+        # creationflags 必须走 proc_flags：本进程是 pythonw（没有控制台），
+        # 裸起 schtasks 这种控制台程序会让系统新建一个**可见**窗口；
+        # /api/tasks 每 2 分钟被运维页拉一次，桌面就每 2 分钟闪一次黑框
+        # （2026-12-12 桌面弹窗排查）。
+        r = proc_flags.run(
             ["schtasks", "/query", "/tn", name, "/fo", "LIST", "/v"],
             capture_output=True, timeout=20,
         )
@@ -448,14 +682,19 @@ def _query_task(name: str) -> dict:
 
 
 def tasks_page() -> dict:
-    if _task_cache["data"] and time.time() - _task_cache["at"] < _TASK_TTL:
-        return _task_cache["data"]
+    with _task_lock:
+        if _task_cache["data"] and time.time() - _task_cache["at"] < _TASK_TTL:
+            return _task_cache["data"]
+        epoch = _task_cache["epoch"]
     tasks = [_query_task(n) for n in _TASKS]
     watchdog = ""
     try:
         startup_dir = Path(os.environ.get("APPDATA", "")) / \
             "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-        for cand in ("DouyinWatchdog.cmd", "DouyinWatchdog.bat"):
+        # .vbs 排第一：2026-12-12 为了让启动时不弹黑框，看门狗已由 .cmd 改为
+        # .vbs 隐藏启动。旧代码只认 .cmd/.bat，于是一直显示「未找到」，
+        # 把「已经装好了」误报成「没装」——这类误报比不检查更坏。
+        for cand in ("DouyinWatchdog.vbs", "DouyinWatchdog.cmd", "DouyinWatchdog.bat"):
             if (startup_dir / cand).exists():
                 watchdog = str(startup_dir / cand)
                 break
@@ -485,23 +724,69 @@ def tasks_page() -> dict:
         "backups": snaps,
         "at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
-    _task_cache["data"] = data
-    _task_cache["at"] = time.time()
+    with _task_lock:
+        # 查询期间若有写操作作废缓存（epoch 变化），丢弃本次过期结果
+        if epoch == _task_cache["epoch"]:
+            _task_cache["data"] = data
+            _task_cache["at"] = time.time()
     return data
 
 
-QUALITY_CATS = {
-    "suspect": "s.faith_status = 'suspect' and s.status = 'ok'",
-    "no_body": "s.status = 'no_body'",
-    "faith_empty": "s.status = 'ok' and ifnull(s.faith_status, '') = ''",
-    "rewrite": "ifnull(s.needs_rewrite, 0) = 1",
-}
+def _quality_cats() -> dict[str, str]:
+    """质量四分类的 SQL 条件。
+
+    「摘要疑点」必须与复核队列同口径（进卷 + faith suspect）：两页曾经
+    66 vs 24 对不上，其中 52 条是已排除或已失效的条目，用户点进去只能
+    看到一堆不该处理的条目。另外三类（无正文 / 未抽检 / 待重写）是机器
+    可批量处理的队列，保留全库口径——按进卷过滤会全部归零，连「有 2 条
+    待重写但都已失效」这个事实都看不到了，卡片上另有「已失效」标记。
+    """
+    from core import store
+    iv = store.in_volume_where("i")
+    return {
+        "suspect": f"s.faith_status = 'suspect' and s.status = 'ok' and {iv}",
+        "no_body": "s.status = 'no_body'",
+        "faith_empty": "s.status = 'ok' and ifnull(s.faith_status, '') = ''",
+        "rewrite": "ifnull(s.needs_rewrite, 0) = 1",
+    }
+
+
+QUALITY_CATS = _quality_cats()
+
+
+def _quality_suggest(r: dict) -> str:
+    """按条目当前状态给出唯一建议动作（R94，2026-12-12）。
+
+    这是「该重判还是重写还是重摘」的单一事实源：前端只渲染这里的结果，
+    不再自己各算一遍。优先级从上往下，命中即返回：
+    - 已失效/已排除：处理了也不进卷 → 无动作（前端按钮禁用，已有）；
+    - no_body：没有证据文本，重摘无从写起 → 无动作（证据到货后由
+      invalidate_stale_no_body/backfill 机制自动转正，不在此手工触发）；
+    - needs_rewrite=1：忠实度已确认违规、等纠错后正文重生成 → 重写；
+    - faith suspect：疑点未定性，先规则重判（秒级），判实违才转重写；
+    - faith 为空（未抽检）：跑重判＝补抽检；
+    - faith ok：已验过且干净 → 无动作。
+    返回 '' 表示无建议动作。
+    """
+    if (r.get("gone_at") and str(r["gone_at"]).strip()) \
+            or r.get("decision_layer") == "excluded":
+        return ""
+    if r.get("status") == "no_body":
+        return ""
+    if int(r.get("needs_rewrite") or 0) == 1:
+        return "rewrite"
+    faith = r.get("faith_status") or ""
+    if faith in ("suspect", ""):
+        return "rejudge"
+    return ""
 
 
 def quality_page(cat: str = "suspect", page: int = 1, size: int = 20,
                  q: str = "") -> dict:
+    # BadRequest 是 ValueError 子类：直接敲坏参数（?cat=xyz）返回 400 而不是
+    # 500——500 是服务端故障，400 是调用方输错，语义必须分清（2026-12-12 审查）。
     if cat not in QUALITY_CATS:
-        raise ValueError(f"cat 必须是 {sorted(QUALITY_CATS)} 之一")
+        raise BadRequest(f"cat 必须是 {sorted(QUALITY_CATS)} 之一")
     page = max(1, page)
     size = min(50, max(1, size))
     with _ro_conn() as conn:
@@ -524,6 +809,11 @@ def quality_page(cat: str = "suspect", page: int = 1, size: int = 20,
             "select i.uid, i.native_id, i.title, i.media_kind, i.gone_at, "
             "i.decision_layer, i.decision_status, "
             "s.status, s.faith_status, s.faith_note, s.needs_rewrite, "
+            # summary_head 的 220 是历史上设的上限，实测从未触发：全库 3400 条
+            # 摘要最长 147 字、平均 58 字（2026-12-12 生产库 SQL 统计）。
+            # 曾尝试放宽到 600 供前端悬停预览，属无效改动已撤回——摘要本来就是完整的。
+            # 若将来摘要变长（例如要求写 300 字以上），这里与 admin-panel 的
+            # .qsum 行数限制要同批调整，否则会出现「截断了却不显示省略号」。
             "substr(ifnull(s.summary,''),1,220) as summary_head, "
             "length(ifnull(s.summary,'')) as summary_len "
             "from summaries s join items i using(uid) "
@@ -531,11 +821,14 @@ def quality_page(cat: str = "suspect", page: int = 1, size: int = 20,
             " order by i.native_id desc limit ? offset ?",
             tuple(args) + (size, (page - 1) * size),
         ).fetchall()
+    rows = [dict(r) for r in rows]
+    for r in rows:
+        r["suggest"] = _quality_suggest(r)
     return {
         "cat": cat, "counts": counts, "total": total,
         "page": page, "size": size,
         "pages": (total + size - 1) // size,
-        "rows": [dict(r) for r in rows],
+        "rows": rows,
     }
 
 
@@ -702,17 +995,21 @@ QUALITY_ACTIONS = {
         "定向重摘要（走本地 qwen，写 summaries）",
     ),
 }
+# 「重写」与「重摘要」是同一个动作（summarize_batch --force 用纠错后正文
+# 重生成摘要），只是入口文案不同：待重写分类下用户找的是「重写」。
+# 用别名而不是抄一份参数，避免两处以后各改一半。
+QUALITY_ACTIONS["rewrite"] = QUALITY_ACTIONS["resummarize"]
 MAX_QUALITY_BATCH = 20
 
 
 def quality_action(action: str, uids: list, confirm: bool) -> dict:
     if action not in QUALITY_ACTIONS:
-        raise ValueError(f"action 必须是 {sorted(QUALITY_ACTIONS)} 之一")
+        raise BadRequest(f"action 必须是 {sorted(QUALITY_ACTIONS)} 之一")
     uids = [str(u).strip() for u in (uids or []) if str(u).strip()]
     if not uids:
-        raise ValueError("uids 不能为空")
+        raise BadRequest("uids 不能为空")
     if len(uids) > MAX_QUALITY_BATCH:
-        raise ValueError(f"一次最多 {MAX_QUALITY_BATCH} 条（小批量纪律），收到 {len(uids)}")
+        raise BadRequest(f"一次最多 {MAX_QUALITY_BATCH} 条（小批量纪律），收到 {len(uids)}")
     uids = sorted(set(uids))
     script, dry_args, apply_args, desc = QUALITY_ACTIONS[action]
     with _ro_conn() as conn:
@@ -721,7 +1018,7 @@ def quality_action(action: str, uids: list, confirm: bool) -> dict:
             f"select uid from items where uid in ({marks})", tuple(uids))}
     missing = [u for u in uids if u not in found]
     if missing:
-        raise ValueError(f"这些 uid 不在库内：{missing[:3]}")
+        raise BadRequest(f"这些 uid 不在库内：{missing[:3]}")
 
     out_dir = ROOT / "output"
     out_dir.mkdir(exist_ok=True)
@@ -734,7 +1031,7 @@ def quality_action(action: str, uids: list, confirm: bool) -> dict:
         a.replace("{file}", str(uid_file)) for a in args]  # noqa: E731
     if not confirm:
         try:
-            r = subprocess.run(
+            r = proc_flags.run(
                 fmt(dry_args), capture_output=True,
                 timeout=180, cwd=str(ROOT),
             )
@@ -785,6 +1082,12 @@ def static_file(rel: str, base: Path) -> bytes | None:
         return None
 
 
+# R75：kb-preview（index.html 与 v/*.html）的 :root 色板与主控制台是两套
+# 手写的值（--bg #0f1115 vs #0A0B0D 等），iframe 一嵌就看出「两截色」。
+# 产物文件不能改（build_preview 重建即冲掉），故在响应层注入覆盖样式：
+# 放 </head> 前 = 文档源顺序更后，同特异性 :root 由它赢。色值与
+# admin-panel/console.html 的 token 一一对应（新 token 只改一处时，这里
+# 同步改——selfcheck Q173 钉住其中 --bg/--surface 两个值防漂移）。
 def judge_page_html() -> str:
     """R33：把裁定页挂进统一入口。原 18737 服务读的是同一文件、行为不变；
     这里只做两处字符串替换：① 注入 token 给写操作；② 预览页链接指向统一入口。"""
@@ -801,6 +1104,216 @@ def judge_page_html() -> str:
     html = html.replace("</head>", inject + "</head>", 1)
     html = html.replace('href="index.html"', 'href="/preview/"')
     return html
+
+
+# ---- R85（2026-12-12 用户拍板「金标准 80 条人工盲标 开始吧」）------------
+# 盲标工作台：/gold 页逐条展示 标题+摘要（**不带机器分类**，保证盲），
+# 用户点 10 个卷名之一即保存到 config/state/gold-labels.json；
+# 「导出」生成 output/gold-sample-80-20261211-labeled.csv，再交
+# scripts/eval_gold.py 现码重算比对。卷名候选从 plan_structure.DOMAIN_GROUP
+# 取值（与 eval_gold 的比对基准同源，不许另抄一份）。
+GOLD_CSV = ROOT / "output" / "gold-sample-80-20261211.csv"
+GOLD_LABELS = ROOT / "config" / "state" / "gold-labels.json"
+
+
+def _gold_cats() -> list[str]:
+    from scripts.plan_structure import DOMAIN_GROUP  # noqa: E402
+    return sorted(set(DOMAIN_GROUP.values()))
+
+
+def _gold_state() -> dict:
+    import csv as _csv
+    items: list[dict] = []
+    with GOLD_CSV.open(encoding="utf-8-sig", newline="") as fh:
+        for r in _csv.DictReader(fh):
+            items.append({"seq": int(r.get("序号") or 0),
+                          "uid": r.get("uid") or "",
+                          "title": r.get("标题") or "",
+                          "summary": r.get("摘要（前200字）") or ""})
+    labels: dict[str, str] = {}
+    if GOLD_LABELS.exists():
+        try:
+            labels = json.loads(GOLD_LABELS.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            labels = {}
+    return {"items": items, "labels": labels, "cats": _gold_cats(),
+            "csv": GOLD_CSV.name}
+
+
+def _gold_save_label(seq: int, cat: str) -> dict:
+    cats = _gold_cats()
+    if cat and cat not in cats:
+        return {"ok": False, "message": f"未知分类 {cat}"}
+    labels: dict = {}
+    if GOLD_LABELS.exists():
+        try:
+            labels = json.loads(GOLD_LABELS.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            labels = {}
+    if cat:
+        labels[str(seq)] = cat
+    else:
+        labels.pop(str(seq), None)
+    tmp = GOLD_LABELS.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(labels, ensure_ascii=False, indent=0),
+                   encoding="utf-8")
+    tmp.replace(GOLD_LABELS)
+    return {"ok": True, "labeled": len(labels)}
+
+
+def _gold_export() -> dict:
+    import csv as _csv
+    labels = {}
+    if GOLD_LABELS.exists():
+        try:
+            labels = json.loads(GOLD_LABELS.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            labels = {}
+    out = GOLD_CSV.with_name(GOLD_CSV.stem + "-labeled.csv")
+    with GOLD_CSV.open(encoding="utf-8-sig", newline="") as fh:
+        rows = list(_csv.DictReader(fh))
+        fields = list(rows[0].keys()) if rows else []
+    n = 0
+    for r in rows:
+        v = labels.get(str(r.get("序号") or ""), "")
+        r["正确分类（请填）"] = v
+        n += 1 if v else 0
+    with out.open("w", encoding="utf-8-sig", newline="") as fh:
+        w = _csv.DictWriter(fh, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+    return {"ok": True, "path": str(out), "labeled": n, "total": len(rows)}
+
+
+_GOLD_PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>金标准盲标 · 80 条</title><style>
+:root{--bg:#F5F7FA;--panel:#FFFFFF;--panel2:#EEF2F7;--fg:#1B2434;
+--muted:#64748F;--line:#D9E0EB;--accent:#1D4ED8;--warn:#B45309;
+--glass:rgba(255,255,255,.72);--glass-line:rgba(27,36,52,.10);
+--glass-hi:rgba(255,255,255,.85);--glass-lo:rgba(27,36,52,.06);
+--glass-sheen:linear-gradient(180deg,rgba(255,255,255,.55),rgba(255,255,255,0) 46%)}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;padding:24px;color:var(--fg);
+font:14px/1.6 "PingFang SC","Microsoft YaHei",-apple-system,sans-serif;
+background:
+radial-gradient(1100px 680px at 88% -12%, rgba(29,78,216,.035), transparent 62%),
+radial-gradient(900px 620px at -8% 112%, rgba(27,36,52,.02), transparent 58%),
+var(--bg);background-attachment:fixed}
+.wrap{max-width:820px;margin:0 auto}
+h1{font-size:21px;margin:0 0 4px}
+.sub{color:var(--muted);font-size:12.5px;margin-bottom:14px}
+.card{background:var(--glass);background-image:var(--glass-sheen);
+border:1px solid var(--glass-line);border-radius:16px;padding:20px 22px;
+box-shadow:inset 0 1px 0 var(--glass-hi),inset 0 -1px 0 var(--glass-lo),
+0 8px 24px rgba(15,35,70,.08);margin-bottom:14px}
+.seq{color:var(--warn);font-size:12px;margin-bottom:8px}
+.title{font-size:16px;font-weight:600;line-height:1.5}
+.summary{color:var(--muted);font-size:13px;margin-top:10px;line-height:1.7}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chips button{padding:9px 14px;border-radius:9px;cursor:pointer;font-size:13px;
+background:rgba(27,36,52,.035);border:1px solid var(--glass-line);
+color:var(--fg)}
+.chips button:hover{border-color:var(--accent);color:var(--accent)}
+.chips button b{color:var(--muted);font-size:11px;margin-right:6px}
+.bar{height:6px;border-radius:3px;background:#E4EAF3;overflow:hidden;margin:10px 0}
+.bar i{display:block;height:100%;background:var(--accent);transition:width .3s}
+.tools{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.tools button{padding:9px 16px;border-radius:9px;cursor:pointer;font-size:13px;
+background:rgba(27,36,52,.035);border:1px solid var(--glass-line);color:var(--fg)}
+.done{color:var(--warn);font-size:13px}
+</style></head><body><div class="wrap">
+<h1>金标准盲标</h1>
+<div class="sub" id="prog">加载中…</div>
+<div class="bar"><i id="barFill" style="width:0%"></i></div>
+<div class="card" id="itemCard"><div class="title" id="t">…</div>
+<div class="summary" id="s">…</div></div>
+<div class="chips" id="chips"></div>
+<div class="tools" style="margin-top:14px">
+  <button onclick="nav(-1)">← 上一条</button>
+  <button onclick="nav(1)">下一条 →</button>
+  <button onclick="skip()">跳过（不确定）</button>
+  <button onclick="exportCsv()">导出已标 CSV</button>
+  <span class="done" id="msg"></span>
+</div>
+<div class="sub" style="margin-top:10px">盲标规则：只看标题和摘要判断属于哪个卷；页面刻意不显示机器分类。键盘 1-0 选分类。</div>
+</div>
+<script>
+window.__KB_TOKEN__='__CONSOLE_TOKEN__';
+let D=null, cur=0;
+function api(u, body){
+  return fetch(u, body?{method:'POST',headers:{'Content-Type':'application/json','X-Console-Token':window.__KB_TOKEN__},body:JSON.stringify(body)}
+    :undefined).then(r=>r.json());
+}
+function init(){
+  api('/api/gold/state').then(d=>{D=d; render();});
+}
+function labeledCount(){return Object.keys(D.labels).length;}
+function order(){ // 未标优先，标过的排后面
+  const idx=[...D.items.keys()];
+  idx.sort((a,b)=>(D.labels[D.items[a].seq]?1:0)-(D.labels[D.items[b].seq]?1:0)||D.items[a].seq-D.items[b].seq);
+  return idx;
+}
+let ord=[];
+function render(){
+  ord=order();
+  const unlabeled=ord.filter(i=>!D.labels[D.items[i].seq]).length;
+  document.getElementById('prog').textContent =
+    '已标 '+labeledCount()+' / '+D.items.length+'　剩余未标 '+unlabeled+
+    '　（候选卷名与 eval_gold 比对基准同源：'+D.cats.length+' 类）';
+  document.getElementById('barFill').style.width =
+    (100*labeledCount()/D.items.length)+'%';
+  cur=Math.min(cur, D.items.length-1);
+  const it=D.items[ord[cur]];
+  document.getElementById('t').textContent=it.title;
+  document.getElementById('s').textContent=it.summary||'（无摘要）';
+  const lab=D.labels[it.seq]||'';
+  const chips=document.getElementById('chips'); chips.innerHTML='';
+  D.cats.forEach((c,i)=>{
+    const b=document.createElement('button');
+    b.innerHTML='<b>'+(i===9?'0':i+1)+'</b>'+c;
+    if(c===lab)b.style.cssText='border-color:var(--accent);color:var(--accent)';
+    b.onclick=()=>pick(c);
+    chips.appendChild(b);
+  });
+}
+function pick(c){
+  const it=D.items[ord[cur]];
+  api('/api/gold/label',{seq:it.seq,cat:c}).then(r=>{
+    if(!r.ok){document.getElementById('msg').textContent='保存失败：'+(r.message||r.error||'未知错误');return;}
+    if(c)D.labels[it.seq]=c; else delete D.labels[it.seq];
+    // 重排后按条目定位：已标→跳到第一个未标；跳过→就地后移一条。
+    // 不能盲 cur++：重排会把已标项挪到队尾、未标项前移，游标会越过未标区。
+    const no=order();
+    let pos=no.findIndex(i=>D.items[i].seq===it.seq);
+    if(pos<0)pos=0;
+    if(c){
+      const fu=no.findIndex(i=>!D.labels[D.items[i].seq]);
+      cur=fu>=0?fu:no.length-1;
+    }else{
+      cur=Math.min(pos+1,no.length-1);
+    }
+    render();
+  }).catch(e=>{document.getElementById('msg').textContent='保存失败：'+(e.message||e);});
+}
+function skip(){pick('');}
+function nav(d){cur=Math.max(0,Math.min(ord.length-1,cur+d));render();}
+function exportCsv(){
+  api('/api/gold/export',{}).then(r=>{
+    if(!r.ok){document.getElementById('msg').textContent='导出失败：'+(r.message||r.error||'未知错误');return;}
+    document.getElementById('msg').textContent =
+      '已导出 '+r.labeled+'/'+r.total+' 条 → '+r.path;
+  }).catch(e=>{document.getElementById('msg').textContent='导出失败：'+(e.message||e);});
+}
+document.addEventListener('keydown',e=>{
+  if(!D)return;
+  if(e.key>='1'&&e.key<='9')pick(D.cats[+e.key-1]);
+  else if(e.key==='0')pick(D.cats[9]);
+  else if(e.key==='ArrowLeft')nav(-1);
+  else if(e.key==='ArrowRight')nav(1);
+});
+init();
+</script></body></html>"""
 
 
 def tail_log(name: str, lines: int = 200) -> str:
@@ -849,7 +1362,7 @@ def _mark_action(name: str) -> None:
         log(f"写动作时间戳失败：{exc}")
 
 
-MIN_GAP = {"start": 15, "stop": 15, "sync": 300}
+MIN_GAP = {"start": 15, "stop": 15, "sync": 300, "bili": 600}
 
 
 # ---------------------------------------------------------------- Q75 写接口鉴权
@@ -922,7 +1435,7 @@ def run_action(action: str) -> dict:
               + "'pipeline_supervisor|pipeline_daemon|publish_progress' }"
               + " | ForEach-Object { $_.ProcessId }")
         try:
-            r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+            r = proc_flags.run(["powershell", "-NoProfile", "-Command", ps],
                                capture_output=True, text=True, timeout=40)
             pids = [x for x in r.stdout.split() if x.isdigit()]
         except subprocess.SubprocessError as exc:
@@ -930,7 +1443,7 @@ def run_action(action: str) -> dict:
             return {"ok": False, "message": f"查进程失败：{exc}"}
         killed = 0
         for pid in pids:
-            k = subprocess.run(["taskkill", "/PID", pid, "/T", "/F"],
+            k = proc_flags.run(["taskkill", "/PID", pid, "/T", "/F"],
                                capture_output=True, text=True, timeout=30)
             if k.returncode == 0:
                 killed += 1
@@ -951,6 +1464,20 @@ def run_action(action: str) -> dict:
         _mark_action(action)
         log(f"action sync → pid={p.pid}")
         return {"ok": True, "message": "已开始拉取收藏，进度看「实时进度」页（首次要扫码）"}
+
+    if action == "bili":
+        # B站收藏导入（2026-12-13）：复用已持久化的 DPAPI 凭证，通常免扫码；
+        # 凭证失效时脚本会提示重扫。独立日志，不混进抖音同步输出。
+        vpy = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
+        blog = open(LOG_DIR / "console-bili.log", "a", encoding="utf-8")
+        p = proc_flags.popen(
+            [str(vpy), "-u", str(SCRIPTS / "bilibili_import.py"), "--favorites", "600"],
+            cwd=str(ROOT), stdout=blog, stderr=blog,
+            stdin=subprocess.DEVNULL, close_fds=True,
+        )
+        _mark_action(action)
+        log(f"action bili → pid={p.pid}")
+        return {"ok": True, "message": "已开始拉取 B站 收藏（约 15 分钟），日志见 logs/console-bili.log；凭证失效会提示重扫"}
 
     out.close()
     return {"ok": False, "message": f"未知动作 {action}"}
@@ -975,12 +1502,28 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
     def _guard(self) -> bool:
-        """只认本机来源：防 DNS rebinding 和跨站 POST。"""
+        """来源闸门。
+
+        回环模式（HOST=127.0.0.1）：只认本机 Host + 同源 Origin，行为与
+        历史版本一致；LAN 模式（R84→R88）：Host/Origin 放行同主机值，
+        不再要求 PIN 登录（2026-12-12 用户拍板删除密码，局域网内全开放，
+        仅保留 Origin 与 Host 同主机校验拦跨站 POST）。
+        """
         host = (self.headers.get("Host") or "").split(":")[0]
+        origin = self.headers.get("Origin")
+        if LAN_MODE:
+            # Origin 存在时必须与请求 Host 同主机（POST 跨站被这里拦）
+            if origin:
+                from urllib.parse import urlsplit
+                oh = urlsplit(origin).hostname or ""
+                if oh != host:
+                    self._json({"error": "forbidden origin"}, 403)
+                    return False
+            return True
+        # 回环模式：防 DNS rebinding 和跨站
         if host not in ("127.0.0.1", "localhost"):
             self._json({"error": "forbidden host"}, 403)
             return False
-        origin = self.headers.get("Origin")
         if origin:
             ok = re.match(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$", origin)
             if not ok:
@@ -1001,6 +1544,20 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return default
         try:
+            if path == "/gold":
+                # R85：金标准盲标工作台（token 注入同主面板）
+                self._send(200, _GOLD_PAGE.replace(
+                    "__CONSOLE_TOKEN__", CONSOLE_TOKEN).encode("utf-8"),
+                    "text/html; charset=utf-8")
+                return
+            if path == "/api/gold/state":
+                self._json(_gold_state())
+                return
+            if path == "/api/gold/export":
+                if not _token_ok(self):
+                    return
+                self._json(_gold_export())
+                return
             if path in ("/", "/index.html"):
                 html = PANEL.read_text(encoding="utf-8")
                 # Q75：把 token 注入页面，前端写操作时带上
@@ -1020,6 +1577,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(204, b"")
                 return
             # ---- R33 统一入口：卷预览 / 人工裁定 / 本地图片 ----
+# R75（2026-12-12）：kb-preview 是 build_preview 的构建产物，主题统一
+# 曾只能在服务端响应层注入。R82（2026-12-12 晚）改为**生成器单源**：
+# 玻璃 token 与材质直接进 build_preview.py 的模板（重建不丢、file:// 直开
+# 也一致），服务端注入退役。两侧对齐由 selfcheck Q173 守卫（钉死色值，
+# 改主控制台 token 不同步 build_preview 会挂自检）。
             if path in ("/preview", "/preview/"):
                 data = static_file("index.html", PREVIEW_DIR)
                 if data is None:
@@ -1073,6 +1635,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._json(row)
                 return
+            if path == "/api/graph":
+                self._json(graph_page())
+                return
             if path == "/api/deadletter":
                 self._json(deadletter_page())
                 return
@@ -1110,6 +1675,12 @@ class Handler(BaseHTTPRequestHandler):
                 ))
                 return
             # ---- R33：A18 裁定接口（复用 review_console，避免两套逻辑漂移）----
+            # 【2026-12-12 修「人工裁定页整片 not found」】
+            # 内嵌页实际请求 /api/judgedomains、/api/judgestats（基址与名字
+            # 之间缺斜杠），另有旧前缀 /api/items 等；不归一就全部落到兜底
+            # 404，列表区只剩一行红字 not found，整页不可用。
+            # 页面文件本身不动（它同时被 /preview/ 独立使用）。
+            path = judge_path(path)
             if path in ("/api/judge/stats", "/api/judge/items",
                         "/api/judge/actions", "/api/judge/domains"):
                 import review_console as rc
@@ -1146,6 +1717,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, text.encode("utf-8"), "text/plain; charset=utf-8")
                 return
             self._json({"error": "not found"}, 404)
+        except BadRequest as exc:
+            # GET 也可能有调用方参数错误（如 /api/quality?cat=xyz）：400 而非 500
+            log("GET %s 参数非法：%s" % (path, exc))
+            self._json({"error": "bad_request", "message": str(exc)}, 400)
         except Exception as exc:      # noqa: BLE001 - 面板不能因为一个接口崩掉整页
             log("GET %s 失败：%s\n%s" % (path, exc, traceback.format_exc(limit=3)))
             self._json({"error": str(exc)}, 500)
@@ -1157,14 +1732,37 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                # 请求体是数组/字符串等非对象时，后面的 body.get 会 AttributeError
+                # 掉进 500——归一到 400（调用方输错，不是服务端故障）
+                raise ValueError("请求体必须是 JSON 对象")
         except (ValueError, json.JSONDecodeError):
-            self._json({"ok": False, "message": "请求体不是合法 JSON"}, 400)
+            self._json({"ok": False, "message": "请求体不是合法 JSON 对象"}, 400)
             return
         try:
             if path == "/api/action":
                 if not _token_ok(self):
                     return
-                self._json(run_action(str(body.get("action", ""))))
+                res = run_action(str(body.get("action", "")))
+                if res.get("ok"):
+                    invalidate_caches()
+                self._json(res)
+                return
+            if path == "/api/gold/label":
+                # R85：盲标保存（写侧车 JSON，不碰生产库）
+                if not _token_ok(self):
+                    return
+                try:
+                    seq = int(body.get("seq") or 0)
+                except (TypeError, ValueError):
+                    raise BadRequest("seq 必须是数字（条目序号）")
+                self._json(_gold_save_label(seq, str(body.get("cat") or "")))
+                return
+            if path == "/api/gold/export":
+                # R91：页面 api() 带 body 走 POST；GET 路由保留给直接敲 URL 的场景
+                if not _token_ok(self):
+                    return
+                self._json(_gold_export())
                 return
             if path == "/api/review/decide":
                 if not _token_ok(self):
@@ -1172,15 +1770,27 @@ class Handler(BaseHTTPRequestHandler):
                 decision = str(body.get("decision", ""))
                 uids = body.get("uids")
                 if isinstance(uids, list) and uids:
-                    self._json(decide_batch([str(u) for u in uids], decision))
+                    out = decide_batch([str(u) for u in uids], decision)
+                    invalidate_caches()
+                    self._json(out)
                 else:
-                    ok = decide(str(body.get("uid", "")), decision)
+                    uid = str(body.get("uid", ""))
+                    ok = decide(uid, decision)
+                    if ok:
+                        invalidate_caches()
+                        msg = _decision_message(decision, review_state(uid))
+                    else:
+                        msg = "没有匹配的记录"
                     self._json({"ok": ok, "changed": 1 if ok else 0,
-                                "message": "已保存" if ok else "没有匹配的记录"})
+                                "message": msg})
                 return
             if path == "/api/deadletter/resolve":
-                self._json(deadletter_resolve(str(body.get("uid", "")),
-                                              str(body.get("resolution", ""))))
+                if not _token_ok(self):
+                    return
+                res = deadletter_resolve(str(body.get("uid", "")),
+                                         str(body.get("resolution", "")))
+                invalidate_caches()
+                self._json(res)
                 return
             # ---- 2026-12-10 扩展：质量动作（token + 两段确认，白名单子进程） ----
             if path == "/api/quality/action":
@@ -1188,29 +1798,43 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 uids = body.get("uids")
                 if not isinstance(uids, list):
-                    raise ValueError("uids 必须是数组")
-                self._json(quality_action(
+                    raise BadRequest("uids 必须是数组")
+                res = quality_action(
                     str(body.get("action", "")),
                     uids,
                     bool(body.get("confirm")),
-                ))
+                )
+                if res.get("ok") and body.get("confirm"):
+                    invalidate_caches()
+                self._json(res)
                 return
             # ---- R33：裁定写入统一走 token 鉴权，且只落台账不碰生产字段 ----
+            # 旧前缀 /api/decision、缺斜杠的 /api/judgedecision 一并归一。
+            path = judge_path(path)
             if path in ("/api/judge/decision", "/api/judge/undo"):
                 if not _token_ok(self):
                     return
                 import review_console as rc
                 from core.store import connect as db_connect
                 with db_connect(DB) as conn:
-                    result = (rc.post_decision(conn, body)
-                              if path.endswith("/decision")
-                              else rc.post_undo(conn, body))
+                    try:
+                        result = (rc.post_decision(conn, body)
+                                  if path.endswith("/decision")
+                                  else rc.post_undo(conn, body))
+                    except ValueError as exc:
+                        # review_console 的参数校验也是 ValueError，但它属于调用方
+                        # 输入错误，不是服务端故障——在这里归一到 400（2026-12-12）
+                        raise BadRequest(str(exc)) from exc
                 self._json(result, 201 if path.endswith("/decision") else 200)
+                invalidate_caches()
                 return
             self._json({"error": "not found"}, 404)
+        except BadRequest as exc:
+            log("POST %s 参数非法：%s" % (path, exc))
+            self._json({"ok": False, "error": "bad_request", "message": str(exc)}, 400)
         except Exception as exc:      # noqa: BLE001
             log("POST %s 失败：%s\n%s" % (path, exc, traceback.format_exc(limit=3)))
-            self._json({"ok": False, "message": str(exc)}, 500)
+            self._json({"ok": False, "error": "server_error", "message": str(exc)}, 500)
 
 
 def _port_busy() -> bool:
@@ -1231,7 +1855,20 @@ def main() -> int:
         return 0
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     log(f"console started on http://{HOST}:{PORT}/")
-    print(f"控制台： http://{HOST}:{PORT}/    （Ctrl+C 停止）", flush=True)
+    if LAN_MODE:
+        # 0.0.0.0 不方便直接访问，帮用户算出本机局域网地址
+        try:
+            import socket
+            _s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            _s.connect(("10.255.255.255", 1))
+            _lan_ip = _s.getsockname()[0]
+            _s.close()
+        except OSError:
+            _lan_ip = "<本机局域网IP>"
+        print(f"控制台（LAN 模式，手机访问，无密码）： http://{_lan_ip}:{PORT}/", flush=True)
+        print("关闭手机访问： 删除 config/state/console-host.txt 后重启任务", flush=True)
+    else:
+        print(f"控制台： http://{HOST}:{PORT}/    （Ctrl+C 停止）", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

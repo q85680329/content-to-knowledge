@@ -124,7 +124,11 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
               "弃权待判断" if no.startswith("30-") else "已入库")
 
     raw_tags = list(row.get("tags") or [])
-    tags = [f"收藏/抖音", f"领域/{tagify(domain)}", f"状态/{tagify(status)}"]
+    # 2026-12-13 B站接入：load_rows 不带 platform 字段，按 uid 前缀判平台
+    # （uid 格式在采集侧固定：douyin:<id> / bilibili:<bvid>）。
+    platform_tag = ("收藏/B站" if str(row.get("uid") or "").startswith("bilibili:")
+                    else "收藏/抖音")
+    tags = [platform_tag, f"领域/{tagify(domain)}", f"状态/{tagify(status)}"]
     for t in raw_tags[:12]:
         cleaned = tagify(t)
         if cleaned and len(cleaned) <= 24 and cleaned not in tags:
@@ -292,7 +296,13 @@ def write_user_preserved(path: Path, full: str) -> bool:
 
 def write_bases(folder_stats: Counter) -> None:
     NAV.mkdir(parents=True, exist_ok=True)
-    filters = 'filters:\n  and:\n    - \'file.hasTag("收藏/抖音")\'\n'
+    # 2026-12-13：「全部收藏」原过滤只认抖音，B站 接入后名不副实。
+    # 改成抖音 OR B站，并加两个平台专属视图（借鉴 CreatorHub 平台能力矩阵）。
+    filters = ('filters:\n  or:\n'
+               '    - \'file.hasTag("收藏/抖音")\'\n'
+               '    - \'file.hasTag("收藏/B站")\'\n')
+    douyin_filter = 'filters:\n  and:\n    - \'file.hasTag("收藏/抖音")\'\n'
+    bili_filter = 'filters:\n  and:\n    - \'file.hasTag("收藏/B站")\'\n'
     common = (
         "properties:\n"
         "  domain:\n    displayName: 领域\n"
@@ -320,6 +330,18 @@ def write_bases(folder_stats: Counter) -> None:
         "    filters:\n      and:\n        - 'status == \"弃权待判断\"'\n"
         "    order: [file.name, domain, author, faith, no]\n",
         encoding="utf-8")
+    (NAV / "抖音收藏.base").write_text(
+        douyin_filter + common + "views:\n"
+        "  - type: table\n    name: 抖音收藏\n"
+        "    order: [file.name, domain, author, status, faith, collected, no]\n"
+        "    groupBy:\n      property: domain\n      direction: ASC\n",
+        encoding="utf-8")
+    (NAV / "B站收藏.base").write_text(
+        bili_filter + common + "views:\n"
+        "  - type: table\n    name: B站收藏\n"
+        "    order: [file.name, domain, author, status, faith, collected, no]\n"
+        "    groupBy:\n      property: domain\n      direction: ASC\n",
+        encoding="utf-8")
 
     domains = "\n".join(
         f"- {d}（{n} 条）" for d, n in sorted(folder_stats.items()))
@@ -328,6 +350,7 @@ def write_bases(folder_stats: Counter) -> None:
         f"生成于 {datetime.now():%Y-%m-%d %H:%M}　共 {sum(folder_stats.values())} 条\n\n"
         "- [[全部收藏.base|全部收藏]] · [[待复核.base|待复核]] · "
         "[[弃权待判断.base|弃权待判断]]\n"
+        "- 按平台：[[抖音收藏.base|抖音]] · [[B站收藏.base|B站]]\n"
         "- 每条笔记顶部的「我的笔记」区不会被程序覆盖，放心手写。\n\n"
         "## 领域\n" + (domains or "- （暂无）") + "\n\n"
         "## 使用约定\n"
