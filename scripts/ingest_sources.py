@@ -23,8 +23,10 @@
   也支持"目录展开"：kind=wps 且 target 是目录时，递归解析目录里所有支持格式
   （复用 ingest_wps 的 PARSERS）。占位文件自动跳过。
 
-**铁律**：--dry-run 全程只预览不写；逐条错误隔离；同一来源重复导入幂等跳过；
+**铁律**：--dry-run 全程只预览不写、不联网；逐条错误隔离；同一来源重复导入幂等跳过；
 不碰 ima（投递仍为 0）；media_kind 统一 article。
+微信收藏里 Moect 未抓到正文的公众号文章，导入时默认只请求公开文章页补抓正文
+（无 Cookie/不碰微信库，--no-enrich 可关）；抓不到则保留原正文。
 
 用法：
   python scripts/ingest_sources.py manifest.json --dry-run
@@ -45,6 +47,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.stdout.reconfigure(encoding="utf-8")
 
+import enrich_wechat as ew  # noqa: E402
 import ingest_generic as ig  # noqa: E402
 import source_adapters as sa  # noqa: E402
 import tag_topics  # noqa: E402
@@ -192,6 +195,19 @@ def ingest_sources(manifest_path: Path, args: argparse.Namespace) -> int:
         for j, doc in enumerate(docs):
             state: dict[str, str] = {}
             try:
+                # 正文自动补抓：只对「微信收藏 + 公众号链接 + 正文疑似不足」联网，
+                # dry-run 绝不联网；失败保留原正文，不影响入库（Q191）。
+                enrich_on = (not args.dry_run) and (not getattr(args, "no_enrich", False)) \
+                    and bool(row.get("enrich_body", True))
+                doc, enr = ew.enrich_doc(
+                    doc, enabled=enrich_on,
+                    pause=getattr(args, "enrich_pause", 0.35),
+                    timeout=getattr(args, "enrich_timeout", ew.DEFAULT_TIMEOUT),
+                )
+                if enr.get("ok"):
+                    print(f"    正文补抓：{enr['before']}→{enr['after']} 字")
+                elif enr.get("attempted"):
+                    print(f"    正文补抓失败（保留原正文）：{enr['reason']}")
                 rc = ig.ingest_doc(doc, item_args, state_holder=state)
                 action = state.get("action", "ingested")
                 if rc != 0:
@@ -256,7 +272,13 @@ def main() -> int:
     ap.add_argument("manifest", help="JSON 清单路径（UTF-8 数组）")
     ap.add_argument("--min-chars", type=int, default=30,
                     help="正文最少字数，默认 30（比抖音低：导出材料常较短）")
-    ap.add_argument("--dry-run", action="store_true", help="只看不写，先核对条数与标题")
+    ap.add_argument("--dry-run", action="store_true", help="只看不写，先核对条数与标题（也不联网补抓）")
+    ap.add_argument("--no-enrich", action="store_true",
+                    help="关闭公众号正文自动补抓（只对微信收藏的短正文/失败正文联网）")
+    ap.add_argument("--enrich-pause", type=float, default=0.35,
+                    help="连续补抓的间隔秒数，默认 0.35（限速）")
+    ap.add_argument("--enrich-timeout", type=int, default=ew.DEFAULT_TIMEOUT,
+                    help="单篇补抓超时秒数，默认 12")
     ap.add_argument("--db", default=str(DB), help="数据库路径（调试用）")
     ap.add_argument("--note-dir", default=str(NOTE_DIR), help="笔记目录（调试用）")
     args = ap.parse_args()

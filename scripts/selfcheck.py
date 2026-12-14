@@ -3681,6 +3681,31 @@ def check_r35_render(conn) -> None:
         "与 topic_entries、幂等覆盖；导入后自动打 A17 标（用同一个 --db 防串库），"
         "不得碰四态/ima，dry_run 全程只读。",
     )
+    # Q191（2026-12-14）：导入时自动补抓公众号正文。守卫钉住安全边界：
+    # ①只请求 https://mp.weixin.qq.com 公开页；②无 Cookie、不碰微信加密库；
+    # ③只对微信收藏 + 正文疑似不足（含 Moect 失败提示）联网；④网络/解析失败
+    # 保留原正文，不让导入失败；⑤导入链接线且 dry-run 不联网，可 --no-enrich 关闭。
+    _ew191 = (ROOT / "scripts" / "enrich_wechat.py").read_text(encoding="utf-8")
+    _isrc191 = (ROOT / "scripts" / "ingest_sources.py").read_text(encoding="utf-8")
+    check(
+        "Q191 公众号正文自动补抓：只请求公开页 + 失败降级 + dry-run 不联网",
+        'MP_HOST = "mp.weixin.qq.com"' in _ew191
+        and 'parts.scheme == "https"' in _ew191
+        and '"User-Agent"' in _ew191
+        and '"Cookie"' not in _ew191
+        and "favorite.db" not in _ew191
+        and 'doc.platform != "wechatfav"' in _ew191
+        and "FAILURE_MARK in body" in _ew191
+        and "except Exception as exc" in _ew191
+        and "return doc, info" in _ew191
+        and "import enrich_wechat as ew" in _isrc191
+        and "ew.enrich_doc(" in _isrc191
+        and "not args.dry_run" in _isrc191
+        and '"--no-enrich"' in _isrc191,
+        "自动补抓只能请求公众号公开文章页（无登录态/Cookie、不碰微信库），"
+        "只补微信收藏里 Moect 未抓到或过短的正文；失败必须降级保留原文，"
+        "dry-run 不得联网，且必须能用 --no-enrich 关闭。",
+    )
     # Q177（R111）：两处「静默错误」——告警页把自检通过行误判成 fail、
     # 任务缓存多线程竞态写回旧数据。两者都不报 ERROR，只能靠静态断言守。
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
