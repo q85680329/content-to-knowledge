@@ -321,3 +321,26 @@ python scripts\check_toolchain.py --verbose
 | 同步报 `login_required` | 登录态过期 | `douyin.cmd login` 重扫 |
 | 转录报模型下载失败 | 网络 / 磁盘 | 检查 `models/` 空间，或设 `HF_ENDPOINT=https://hf-mirror.com` |
 | 关键帧抽不出来 | 没有 ffmpeg | `winget install Gyan.FFmpeg` 后重开终端 |
+
+## 九、夜间维护（R198：一键收网+重试+备份+轮转）
+
+每天开机后（或睡前）跑一条命令，整条维护链自动走完：
+
+```bash
+python scripts/nightly_maintenance.py                 # 四步全跑（轮转只预览）
+python scripts/nightly_maintenance.py --dry-run       # 只看计划不执行
+python scripts/nightly_maintenance.py --install-task  # 打印挂 Windows 开机自启的命令
+```
+
+固定步骤（前一步失败不阻断后续，结果写进报告）：
+
+| 步 | 做什么 | 说明 |
+|---|---|---|
+| collect | 一键收网 | 扫 F:\本地仓库 新输入入库（uid 幂等，重复自动跳过） |
+| enrich_retry | 待补重试 | 补抓失败正文重试一批（默认 30 条，指数退避） |
+| backup | 数据库快照 | 在线备份 + integrity 校验，保留至少 10 份 |
+| rotate | 备份轮转 | **默认只列出会删谁**；真删必须加 `--rotate-apply` |
+
+报告落在 `output/nightly-report-<时刻>.md` 和 `output/nightly-latest.json`，
+手机/控制台随时可查。安全：编排层自身不删任何文件；轮转真删走 backup_guard
+（自带保留规则：最近 N 份 + 每周锚点 + 意图标记 + 最老一份）。
