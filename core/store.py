@@ -249,7 +249,7 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
 # 注意：改表走 VERSIONED（SQLite 无 add column if not exists，同一条
 # alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 # Q79（2026-12-05）：跨进程联动标记。复核裁决（keep/drop/redo）后置位
 # needs_rebuild，守护轮末读到即重建知识库卷，裁决结果 1 小时内进交付卷。
@@ -444,6 +444,21 @@ VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
     # 补索引后 join 走查找；与既有 idx_*_uid（ima_items 同款）命名对齐。
     (16, "create index if not exists idx_summaries_uid on summaries(uid)"),
     (16, "create index if not exists idx_transcripts_uid on transcripts(uid)"),
+    # 【R197 2026-12-14】正文补抓重试队列：导入时补抓失败的公众号条目在此排队，
+    # 守护每轮低峰重试一批（指数退避），连败降级 dead 等人工。url 只允许
+    # mp.weixin.qq.com（Q197 守卫锁定）。status: pending / done / dead。
+    # 注意：表名不能复用 enrich_queue——那是 R30 的转录富化队列（列 state），
+    # G40 僵尸守卫按其口径检查；正文重试是另一种语义，独立建表。
+    (17, "create table if not exists body_retry_queue ("
+         "uid text primary key, "
+         "url text not null default '', "
+         "attempts integer not null default 0, "
+         "last_error text not null default '', "
+         "next_retry_at text not null default '', "
+         "status text not null default 'pending', "
+         "created_at text not null default '', "
+         "updated_at text not null default '')"),
+    (17, "create index if not exists idx_body_retry_due on body_retry_queue(status, next_retry_at)"),
 )
 
 

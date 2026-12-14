@@ -1133,6 +1133,12 @@ def run(args: argparse.Namespace) -> int:
             # 位置必须在摘要/判定之后、签名比对之前：回填改了 bucket 要能被签名
             # 捕获触发重建，且拿到的是摘要后的完整 model_tags 证据。
             call("backfill_bucket.py", "--auto")
+            # 【R197 2026-12-14 待补队列】导入时补抓失败的公众号条目在 enrich_queue
+            # 排队（指数退避 + jina 兜底）。每轮低峰重试一小批；无到期任务时
+            # 零网络零写库；连败 8 次降级 dead 等人工/wxauto 兜底。
+            # 位置在 backfill 之后、签名比对之前：补抓成功会改 transcript，
+            # 签名变化自然触发卷重建。
+            call("enrich_retry.py", "--apply", "--seed", "--limit", "30")
 
             # 【2026-12-10 空转保护】上面 5 个前置脚本在无待办时都零写库
             # （model_classify「无需兜底」/ shadow_decision「跳过」/ redecide
@@ -1338,6 +1344,8 @@ def run(args: argparse.Namespace) -> int:
             # 【Q180】同收工分支：复核裁决可能把新条目放进卷，摘要阶段的
             # model_tags 已就绪，顺手回填 bucket，避免 G38 口径漂移。
             call("backfill_bucket.py", "--auto")
+            # 【R197】同收工分支：待补队列重试（见上方注释）
+            call("enrich_retry.py", "--apply", "--seed", "--limit", "30")
             # R20：裁决会改 keep/drop 与在库条数，画像卷必须同步刷
             rebuild_briefs()
             rc = call("build_kb.py", "--export")

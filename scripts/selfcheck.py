@@ -722,7 +722,11 @@ def check_layout_rules() -> None:
         # 去掉综述正文段（## 主题综述 到下一个 ## 之间）
         text = re.sub(r"## 主题综述\n\n.*?(?=\n## )", "", text, flags=re.S)
         for line in text.split("\n"):
-            if len(line) > 400 and "![" not in line:
+            # R197 补充：元数据表格里的超长来源 URL（微信分享链接自带全套
+            # 追踪参数，500+ 字）是数据本身，渲染为长链接单元格，不是排版病——
+            # 与上面图片链接行同理豁免。
+            if (len(line) > 400 and "![" not in line
+                    and not re.search(r"https?://\S{60,}", line)):
                 long_line.append(f"{p.name}: {len(line)} 字")
                 break
     check("H6 无超长内容行（内容被压成一行）", not long_line,
@@ -3777,6 +3781,37 @@ def check_r35_render(conn) -> None:
         and ".rename(" not in _ci196,
         "collect_inputs 扫描 F:\\本地仓库 个人目录：绝不允许移动/重命名/删除文件，"
         "默认 dry-run，--apply 才入库且依赖 ingest_sources 的 uid 幂等去重。",
+    )
+    # R197：待补队列重试 enrich_retry —— 表名独立 + mp 白名单 + 退避降级 + 不碰四态。
+    _er197 = (ROOT / "scripts" / "enrich_retry.py").read_text(encoding="utf-8")
+    _st197 = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+    _pd197 = (ROOT / "scripts" / "pipeline_daemon.py").read_text(encoding="utf-8")
+    check(
+        "Q197 待补队列：body_retry_queue 独立表 + mp/jina 白名单 + 指数退避降级 + 不碰四态/ima",
+        "body_retry_queue" in _er197
+        # 表名绝不能复用 R30 的 enrich_queue（state 列 + G40 僵尸口径）
+        and "enrich_queue" not in _er197
+        and "body_retry_queue" in _st197 and "SCHEMA_VERSION = 17" in _st197
+        # jina 兜底与直抓共用 mp 白名单
+        and "r.jina.ai" in _er197
+        and _er197.split("def fetch_jina")[1].split("def clean_jina_text")[0]
+            .count("is_mp_url") >= 1
+        # 改写阈值与 R192 同口径
+        and "MIN_GAIN = 100" in _er197 and "MIN_RATIO = 1.5" in _er197
+        # 连败降级
+        and "status='dead'" in _er197 and "BACKOFF_CAP_HOURS = 72" in _er197
+        # 非文章链接（图片/视频/小程序页）不进重试轮，直接降级
+        and "NON_ARTICLE_PATTERNS" in _er197 and "pages/image_detail" in _er197
+        # http 老链接协议升级
+        and "def normalize_mp_url" in _er197
+        # 守护已挂载
+        and "call(\"enrich_retry.py\", \"--apply\", \"--seed\", \"--limit\", \"30\")" in _pd197
+        # 不碰四态/ima：脚本里不允许出现 keep_status/drop 写入与 ima 表
+        and "keep_status=" not in _er197 and "update items set keep_status" not in _er197
+        and "ima_items" not in _er197,
+        "正文重试必须走独立 body_retry_queue 表（enrich_queue 是 R30 转录富化队列，"
+        "列口径不同且受 G40 僵尸守卫约束）；jina 兜底只允许 mp 白名单；"
+        "只在新正文显著更好时覆盖；连败降级 dead；绝不碰四态/ima。",
     )
     # Q177（R111）：两处「静默错误」——告警页把自检通过行误判成 fail、
     # 任务缓存多线程竞态写回旧数据。两者都不报 ERROR，只能靠静态断言守。
