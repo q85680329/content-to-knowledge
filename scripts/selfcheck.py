@@ -2274,6 +2274,9 @@ def check_faith_evidence(conn: sqlite3.Connection) -> None:
         # transcribe_batch.pick_items 同口径（drop 条目不进重转队列，B1），
         # 属合法镜像而非漏改。
         "scripts/check_transcript_coverage.py": 1,
+        # review_transcript_soft.py（R213 收尾，2026-12-15）：软信号分诊
+        # 重转路径复用硬信号同机制（drop 不进重转队列），合法镜像。
+        "scripts/review_transcript_soft.py": 1,
         # upload_review_queue.py 已移出登记表（2026-12-12）：复核队列原来按
         # `keep_status != 'drop'` 取数，与首页快照的进卷口径差 24 vs 13，
         # 用户点完队列页签仍显示旧数。现改用 store.REVIEW_PENDING_JOINED_WHERE，
