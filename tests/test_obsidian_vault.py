@@ -569,3 +569,37 @@ def test_r212_degradation_check_thresholds():
             "questions": []}
     warn = sb.degradation_check(8000, thin)
     assert warn.startswith("R212") and "静默降级" in warn
+
+
+# ---- R213：转写截断守卫 ----
+
+def _import_coverage():
+    import check_transcript_coverage as cv
+    return cv
+
+
+def test_r213_ts_coverage_pure_function():
+    import json
+    cv = _import_coverage()
+    assert cv.ts_coverage(None, 100) is None
+    assert cv.ts_coverage("[]", 100) is None
+    assert cv.ts_coverage("不是json", 100) is None
+    assert cv.ts_coverage(json.dumps([[0.0, 27.0, "前段"], [27.0, 1620.0, "后段"]]),
+                          9240.0) == 1620.0 / 9240.0
+    # 段末覆盖到 95% → 正常
+    assert cv.ts_coverage(json.dumps([[0.0, 95.0, "x"]]), 100.0) == 0.95
+
+
+def test_r213_music_exempt_and_hard_gate():
+    import json
+    cv = _import_coverage()
+    # 音乐豁免词命中
+    assert cv.is_music_like("人间天堂（和声伴奏）歌词版")
+    assert cv.is_music_like("40分钟歌曲合集 睡觉散步")
+    assert not cv.is_music_like("如何用Gemini反推出准确的提示词")
+    # 截断嫌疑判定口径:覆盖低+chars≥100 才算;纯音乐稀疏人声(4字)不算
+    segs = json.dumps([[0.0, 5.0, "人间天堂"]])
+    cov = cv.ts_coverage(segs, 206.0)
+    assert cov is not None and cov < cv.COVER_MIN
+    # chars=4 < 100 → 不满足硬信号(soft/music 路径处理)
+    assert cv.HARD_MIN_DURATION == 60.0 and cv.COVER_MIN == 0.70

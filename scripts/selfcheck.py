@@ -2270,6 +2270,10 @@ def check_faith_evidence(conn: sqlite3.Connection) -> None:
         "scripts/publish_progress.py": 3,          # 与守护同步的三项待办
         "scripts/rebuild_when_idle.py": 1,
         "scripts/transcribe_batch.py": 1,
+        # check_transcript_coverage.py（R213，2026-12-15）：重转候选过滤与
+        # transcribe_batch.pick_items 同口径（drop 条目不进重转队列，B1），
+        # 属合法镜像而非漏改。
+        "scripts/check_transcript_coverage.py": 1,
         # upload_review_queue.py 已移出登记表（2026-12-12）：复核队列原来按
         # `keep_status != 'drop'` 取数，与首页快照的进卷口径差 24 vs 13，
         # 用户点完队列页签仍显示旧数。现改用 store.REVIEW_PENDING_JOINED_WHERE，
@@ -4048,6 +4052,23 @@ def check_r35_render(conn) -> None:
         "FrankyPaipai 问答 V1 教训：LLM 输入塞不下时会悄悄砍要点（30→5 无人"
         "察觉）；bk.plan 误降级小领域是同类坑第二次印证。摘要批处理增加"
         "源长/输出比检测，异常收缩的摘要标 suspect 转质检，不再静默入库。",
+    )
+    # R213：转写截断守卫（12-15，借 FrankyPaipai 坑一）
+    _sb213 = (ROOT / "scripts" / "check_transcript_coverage.py").read_text(
+        encoding="utf-8")
+    check(
+        "Q213 转写截断守卫：ts_coverage 硬信号(覆盖<70%+chars≥100+只转一次) + 音乐豁免",
+        (ROOT / "scripts" / "check_transcript_coverage.py").exists()
+        and "def ts_coverage" in _sb213
+        and "COVER_MIN = 0.70" in _sb213
+        and 'r["chars"] >= 100 and (r["attempts"] or 0) < 1' in _sb213
+        and "def is_music_like" in _sb213
+        and "transcript_status='not_requested'" in _sb213,
+        "154 分钟播客只转前 27 分钟类事故(FrankyPaipai 坑一)需要覆盖度检测："
+        "ts_segments 段末/时长 <70% 且有实质口播(chars≥100)且未重转过 → "
+        "重置 transcript_status 交守护重转；纯音乐稀疏人声是「无口播」不是"
+        "截断(dry-run 实测 15 条里 10 条是伴奏/金曲，chars≥100 门槛排除)，"
+        "attempts 上限防重转循环。",
     )
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
