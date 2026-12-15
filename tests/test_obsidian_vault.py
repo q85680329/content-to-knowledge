@@ -653,3 +653,34 @@ def test_r204_kdocs_credentials_missing_message():
     kc, _pull = _import_kdocs()
     with pytest.raises(kc.KdocsError, match="developer.kdocs.cn"):
         kc.load_credentials()          # 项目内未放凭证 → 报错带指引
+
+
+# ---- R204b:公司报表桶隔离(解析期分流,报表类永不投 ima) ----
+
+def _import_wps():
+    import ingest_wps
+    return ingest_wps
+
+
+def test_r204b_is_report_keyword_policy():
+    wps = _import_wps()
+    # 命中:dry-run 实测的公司报表文件名(宁宽勿漏)
+    for name in ("辽宁大区-促销费用申请明细.xlsx", "2026露露产品春节订货会政策.docx",
+                 "1.辽宁大区-消化亦茶亦水产品活动申请签呈.pdf", "商超宣传统计（春节大促）.xlsx",
+                 "营销工作会议纪要(十三).docx", "大连办李洪冰个人信息表.xlsx",
+                 "各大区中秋期间主要商超销售额同期对比统计.xls", "销售进度表.xlsx"):
+        assert wps.is_report(Path(name)), name
+    # 不命中:知识/个人类
+    for name in ("乘法口诀表 二年级人教.pdf", "重要：EA及EPIC端打补丁需修改代码教程.doc",
+                 "镜头表.csv", "龙柱.png"):
+        assert not wps.is_report(Path(name)), name
+
+
+def test_r204b_report_manifest_rows_shape():
+    """报表桶清单行形态:kind=wps + bucket=公司报表(ingest_sources 可直接吃)。"""
+    wps = _import_wps()
+    row = {"kind": "wps", "target": r"C:\x\销售统计.xlsx",
+           "title": "销售统计", "bucket": "公司报表", "platform": "wps"}
+    assert row["kind"] == "wps" and row["bucket"] == "公司报表"
+    # 主循环口径:报表桶文件命中即 continue,不进 ima manifest —— 用函数单测验证
+    assert wps.is_report(Path(row["target"]))

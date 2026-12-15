@@ -4070,6 +4070,23 @@ def check_r35_render(conn) -> None:
         "截断(dry-run 实测 15 条里 10 条是伴奏/金曲，chars≥100 门槛排除)，"
         "attempts 上限防重转循环。",
     )
+    # R204b：公司报表桶隔离（12-15，宁宽勿漏，报表类永不投 ima）
+    _iw204b = (ROOT / "scripts" / "ingest_wps.py").read_text(
+        encoding="utf-8")
+    check(
+        "Q204b 报表桶隔离：REPORT_RE 关键词分流 + manifest 排除 + 清单落盘",
+        "def is_report" in _iw204b
+        and "REPORT_RE = re.compile(" in _iw204b
+        and "宁宽勿漏" in _iw204b
+        and "if is_report(path):" in _iw204b            # 主循环分流
+        and '"bucket": "公司报表"' in _iw204b
+        and "report-manifest.json" in _iw204b            # catalog 入库清单
+        and "out_path.unlink()" in _iw204b,              # 旧 ima md 残留清除
+        "公司报表/费用/销售类文件含敏感业务数据，设计原则「公司数据独立桶、"
+        "永不进 ima」。ingest_wps 解析期按文件名关键词分流：命中进 catalog"
+        "（bucket=公司报表，仍可检索）不产 ima md；关键词宁宽勿漏——误入"
+        "报表桶只是不投 ima，误投是数据外流。",
+    )
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",
