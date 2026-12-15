@@ -70,12 +70,24 @@ def pick_keeper(entries: list[dict]) -> dict:
     return min(entries, key=key)
 
 
+def pick_latest(entries: list[dict]) -> dict:
+    """同名异版保留谁：最新修改的一份（用户裁定 2026-12-15）。
+
+    mtime 并列时路径短者优先（确定性，防多次运行结果漂移）。
+    """
+    def key(e: dict):
+        return (-e["_mtime"], len(str(e["target"])), str(e["target"]))
+    return min(entries, key=key)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="报表桶 manifest 去重（只盘点，不删文件）")
     ap.add_argument("manifest", nargs="?",
                     default=str(ROOT / "ima-export/wps/report-manifest.json"))
     ap.add_argument("--apply", action="store_true",
                     help="写出去重后的 manifest 副本（默认只出报告）")
+    ap.add_argument("--keep-versions", action="store_true",
+                    help="同名异版全保留（旧行为）；默认按用户裁定只保留最新修改")
     ap.add_argument("--out-dir", default=str(ROOT / "output"))
     args = ap.parse_args()
 
@@ -90,7 +102,8 @@ def main() -> int:
         if not p.exists():
             missing.append(r)
             continue
-        stat_rows.append({**r, "_size": p.stat().st_size,
+        st = p.stat()
+        stat_rows.append({**r, "_size": st.st_size, "_mtime": st.st_mtime,
                           "_base": base_name(p.stem), "_suffix": p.suffix.lower()})
     print(f"存在 {len(stat_rows)}，缺失 {len(missing)}")
 
@@ -102,7 +115,8 @@ def main() -> int:
     dups: list[dict] = []        # 内容级重复（剔除）
     keep_rows: list[dict] = []
     same_content_diff_name: list[dict] = []  # 跨名同内容（只报告）
-    version_diffs: list[dict] = []           # 同名异版（保留但报告）
+    version_diffs: list[dict] = []           # 同名异版（--keep-versions 时保留但报告）
+    version_dropped: list[dict] = []         # 同名异版剔除（默认策略：只留最新）
     md5_seen: dict[str, dict] = {}
 
     for (base, suffix), members in sorted(groups.items()):
@@ -127,15 +141,27 @@ def main() -> int:
                 if m is not keeper:
                     dups.append({**m, "_keeper": keeper["target"]})
         else:
-            # 组内存在不同内容：同内容子组只留一份，异版保留全部
-            for (md5v, size), sub in by_content.items():
-                keeper = pick_keeper(sub)
+            # 组内存在不同内容
+            if args.keep_versions:
+                # 旧行为：同内容子组只留一份，异版保留全部
+                for (md5v, size), sub in by_content.items():
+                    keeper = pick_keeper(sub)
+                    keep_rows.append(keeper)
+                    for m in sub:
+                        if m is not keeper:
+                            dups.append({**m, "_keeper": keeper["target"]})
+                    if len(by_content) > 1 and len(sub) == 1:
+                        version_diffs.append({**keeper, "_group": f"{base}{suffix}"})
+            else:
+                # 用户裁定 2026-12-15：同名异版只保留最新修改的一份，
+                # 其余版本全部剔出入库清单（WPS 源文件不动）
+                keeper = pick_latest(members)
                 keep_rows.append(keeper)
-                for m in sub:
+                for m in members:
                     if m is not keeper:
-                        dups.append({**m, "_keeper": keeper["target"]})
-                if len(by_content) > 1 and len(sub) == 1:
-                    version_diffs.append({**keeper, "_group": f"{base}{suffix}"})
+                        version_dropped.append(
+                            {**m, "_keeper": keeper["target"],
+                             "_group": f"{base}{suffix}"})
 
     # 跨名同内容：以 md5 归并（排除上面已判 dup 的）
     for r in keep_rows:
@@ -151,7 +177,8 @@ def main() -> int:
     today = datetime.now().strftime("%Y-%m-%d")
     n_kept, n_dup = len(keep_rows), len(dups)
     print(f"\n结果：保留 {n_kept}，内容级重复剔除 {n_dup}，"
-          f"同名异版组 {len(version_diffs)}，跨名同内容 {len(same_content_diff_name)}")
+          f"同名异版剔除 {len(version_dropped)}（保留最新），"
+          f"跨名同内容 {len(same_content_diff_name)}")
 
     # 报告
     out = Path(args.out_dir)
@@ -160,8 +187,8 @@ def main() -> int:
     lines = [
         f"# R204c 报表桶去重报告（{today}）\n",
         f"- 清单：`{src}`（{len(rows)} 条，缺失文件 {len(missing)} 条）",
-        f"- **内容级重复（从入库清单剔除）：{n_dup} 条** —— 保留 {n_kept} 条进 catalog",
-        f"- 同名异版（保留全部，建议人工看）：{len(version_diffs)} 条",
+        f"- **内容级重复（从入库清单剔除）：{n_dup} 条**",
+        f"- **同名异版（用户裁定只保留最新修改）：剔除 {len(version_dropped)} 条**",
         f"- 跨名同内容（只报告，不剔除）：{len(same_content_diff_name)} 条",
         "- 安全声明：未对任何 WPS 云盘文件做修改/删除，只在本项目入库清单层面去重。\n",
         "## 内容级重复明细（dup → keeper）\n",
@@ -171,8 +198,15 @@ def main() -> int:
     for d in dups:
         lines.append(f"| `{Path(d['target']).name}` | `{Path(d['_keeper']).name}` "
                      f"| {d['_size']:,} B |")
-    if version_diffs:
-        lines += ["\n## 同名异版（组内有不同内容，全部保留）\n",
+    if version_dropped:
+        lines += ["\n## 同名异版剔除明细（保留最新修改的一份）\n",
+                  "| 归并名 | 剔除文件 | 保留文件 | 剔除件修改时间 |", "|---|---|---|---|"]
+        for v in version_dropped:
+            mt = datetime.fromtimestamp(v["_mtime"]).strftime("%Y-%m-%d %H:%M")
+            lines.append(f"| {v['_group']} | `{Path(v['target']).name}` "
+                         f"| `{Path(v['_keeper']).name}` | {mt} |")
+    elif version_diffs:
+        lines += ["\n## 同名异版（--keep-versions：组内有不同内容，全部保留）\n",
                   "| 归并名 | 文件 | 大小 |", "|---|---|---|"]
         for v in version_diffs:
             lines.append(f"| {v['_group']} | `{Path(v['target']).name}` "
@@ -192,13 +226,13 @@ def main() -> int:
     # 常设章节：未闭环问题 + 下一轮计划（用户要求每份报告必带）
     lines += [
         "\n## 未闭环问题\n",
-        f"- 去重清单尚未 apply（dry-run 结果，等你拍板：{n_dup} 条重复是否按报告剔除）",
-        "- 报表桶 1705 条尚未入 catalog（等去重拍板后用去重清单正式入库）",
-        "- WPS 云盘源文件中的重复件：本项目只剔除入库清单，源文件留待你在 WPS 里自行清理",
+        "- WPS 云盘源文件中的重复件/旧版本：本项目只剔除入库清单，"
+        "源文件留待你在 WPS 里自行清理",
+        "- 入库清单已按「内容级重复剔除 + 同名异版保留最新」执行；"
+        "如需回退同名异版策略，加 --keep-versions 重跑 --apply",
         "\n## 下一轮计划\n",
-        "1. 你看完本报告拍板 → `--apply` 生成去重清单副本（report-manifest.dedup.json）",
-        "2. 用去重清单跑 `ingest_sources.py`（先 dry-run 核对条数再正式入库）",
-        "3. 入库后跑 selfcheck 验证报表桶条目可检索",
+        "1. 用去重清单跑 `ingest_sources.py` 正式入 catalog（幂等，已入库条目自动跳过）",
+        "2. 入库后跑 selfcheck 验证报表桶条目可检索",
     ]
     rep.write_text("\n".join(lines), encoding="utf-8")
     print(f"报告：{rep}")

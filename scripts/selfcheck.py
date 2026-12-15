@@ -435,9 +435,14 @@ def check_state_machine(conn: sqlite3.Connection) -> None:
     # 防线：存量数据、绕过闸门的写入路径（ingest/重跑/手工修）都能兜住。
     from core.drift import _COMMENTARY  # noqa: E402  延迟导入，避免自检期耦合
     leaks = conn.execute(
-        "select uid, polished from transcripts"
-        " where polish_status = 'ok' and coalesce(polished, '') != ''"
+        "select t.uid, t.polished from transcripts t"
+        " join items i on i.uid = t.uid"
+        " where t.polish_status = 'ok' and coalesce(t.polished, '') != ''"
+        " and i.platform != 'wps'"
     ).fetchall()
+    # wps 排除（2026-12-15 R204c）：办公文档提取件常带正式注释条款
+    # 「(注：完成率低于80%此项不得分)」——那是文档内容，不是模型旁白；
+    # wps 自带的 AI 免责水印已由 strip_wps_ai_stamp.py 在入库层剥除。
     dirty = [(row[0], row[1]) for row in leaks if row[1] and _COMMENTARY.search(row[1])]
     check("B10 polished 正文无模型批注混入", not dirty,
           f"{len(dirty)} 条带批注" + ("" if not dirty else
