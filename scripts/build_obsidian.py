@@ -239,22 +239,21 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     lead = (extra.get("summary") or "").strip()
     # R210（2026-12-15）：删掉「> [!abstract] 一句话」——用户指出后抽查 300
     # 条，297 条与「## 讲了什么」逐字相同（同用 lead 变量），纯重复零增益。
-    # 第一屏改为：速览（元信息）→ 讲了什么（一句话概括）。
+    # R210c（2026-12-15）：参照开源 vault 惯例（kepano vault / Quartz 数字
+    # 花园 / Obsidian 官方 callout 指南）整体重排——
+    #   a) 删「> [!info] 速览」：元数据唯一出处是 frontmatter 属性面板
+    #      （author/media/no 字段都在），字数并入折叠标题「口播原文（N 字）」；
+    #   b) 「> [!note] 模型归纳」改斜体一行：免责说明不是视觉强调；
+    #   c) 删尾部标签行：tags 已在 frontmatter，属性面板/标签面板双可见；
+    #   d) 结论先行：讲了什么 → 要点 → 可能问到 → 适合谁。
+    # callout 收敛 4 种、各有唯一职责：warning=风险提示（仅命中时），
+    # quote-=口播原文折叠，note-=画面文字折叠，example-=视频原图折叠。
 
-    # 元信息 callout：比原来的两列表格更省空间，手机上也更窄
-    metas = []
-    if row.get("author"):
-        metas.append(f"作者 {row['author']}")
-    metas.append("视频" if media == "video" else "图文" if media == "image" else media or "条目")
+    # 折叠标题里的字数统计（原速览块遗留的唯一依赖）
     chars = extra.get("chars") or 0
-    if chars:
-        metas.append(f"口播 {chars} 字")
     ocr = (extra.get("ocr") or "").strip()
-    if ocr:
-        metas.append(f"画面文字 {len(ocr)} 字")
-    metas.append(f"编号 {no}")
-    body += ["> [!info] 速览", "> " + " · ".join(metas), ""]
 
+    # 第一屏风险提示（失效/核对）紧贴标题，读者第一时间看到
     hints = []
     if extra.get("no_verifiable_body"):
         hints.append("本条无可核验正文（无有效口播，画面文字也不足以还原内容），仅保留标题与画面文字，不宜当事实引用")
@@ -273,10 +272,6 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
         body += ["> [!warning] 核对提示", *md_quote("；".join(hints)).splitlines(), ""]
 
     if show_derived:
-        qs = [q for q in (extra.get("questions") or [])
-              if q.strip()]
-        if qs:
-            body += ["## 可能问到", ""] + [f"- {q.strip()}" for q in qs] + [""]
         if lead:
             body += ["## 讲了什么", "", lead, ""]
         # 与 build_kb.render_entry 同源：points 用 "|" 分隔（不是 "·"）
@@ -284,6 +279,13 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
                for p in (extra.get("points") or "").split("|") if p.strip()]
         if pts:
             body += ["## 要点", ""] + [f"- {p}" for p in pts] + [""]
+        qs = [q for q in (extra.get("questions") or [])
+              if q.strip()]
+        if qs:
+            body += ["## 可能问到", ""] + [f"- {q.strip()}" for q in qs] + [""]
+        value = (extra.get("value") or "").strip()
+        if value:
+            body += ["## 适合谁", "", value, "", "*以上为模型归纳，原文未必直说*", ""]
         concepts = extra.get("concepts") or []
         concept_lines = [
             f"- {c.get('term')}：{c.get('def')}"
@@ -292,9 +294,6 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
         ]
         if concept_lines:
             body += ["## 概念", ""] + concept_lines + [""]
-        value = (extra.get("value") or "").strip()
-        if value:
-            body += ["## 适合谁", "", value, "", "> [!note] 模型归纳，原文未必直说", ""]
         tools = extra.get("tools") or []
         if tools:
             body += ["## 提到的工具", "", "| 工具 | 在这条里用它做什么 |", "|---|---|"]
@@ -359,7 +358,8 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
         if links:
             body += ["## 相关条目", ""] + links + [""]
 
-    body += [f"标签：{' '.join('#' + t for t in tags)}", ""]
+    # R210c：删尾部标签行——tags 已在 frontmatter，属性面板/标签面板双可见，
+    # 正文重复一遍只在 Obsidian 正文里多一串噪声标签。
 
     auto = "\n".join(body).strip() + "\n"
     digest = content_fingerprint(auto)
@@ -481,20 +481,35 @@ RULE_FILES: dict[str, str] = {
     "排版规范.md": """\
 # 排版规范
 
-每篇笔记自上而下（详见设计稿 `output/R210-知识库定版设计稿.md` §三）：
+R210c（2026-12-15）定版，参照开源 vault 惯例（kepano vault / Quartz 数字花园 /
+Obsidian 官方 callout 指南）。每篇笔记自上而下：
 
-1. **frontmatter**：title/aliases/tags/author/source/domain/no/seq/media/platform/layer/faith/status/collected/evidence/type/content_hash（失效条目另加 失效日期）
-2. `> [!info]` 速览（作者 · 类型 · 字数 · 编号）
-3. `> [!warning]` 核对提示 / 失效提示（仅命中时出现）
-4. `## 图片`（图文类内联不折叠；视频类折叠在文末）
-5. `## 讲了什么`（一句话概括，即原「一句话」；R210 起不再单列 abstract 块——与这里逐字重复）
-6. `## 可能问到` / `## 要点` / `## 适合谁`
-7. `> [!quote]-` 口播原文（折叠）
+1. **frontmatter**：元数据唯一出处——title/aliases/tags/author/source/domain/
+   no/seq/media/platform/layer/faith/status/collected/evidence/type/content_hash
+   （失效条目另加 失效日期）。作者/平台/编号/字数等元信息只看属性面板，正文不再重复。
+2. `> [!warning]` 核对提示 / 失效提示（仅命中时出现，紧贴标题第一屏）
+3. `## 讲了什么`（一句话概括，结论先行）
+4. `## 要点` / `## 可能问到` / `## 适合谁`（其后一行斜体 *模型归纳，原文未必直说*）
+5. `## 提到的工具`（表格）/ `## 概念`
+6. `## 图片`（图文类内联不折叠；视频类折叠在文末）
+7. `> [!quote]-` 口播原文（折叠，标题含字数）
 8. `> [!note]-` 画面文字 OCR（折叠）
-9. `## 相关条目`（双链最多 6 条）
-10. 尾部标签行 + 「我的笔记」手写区（生成器永不覆盖）
+9. `> [!example]-` 原图（视频类折叠；图文类见第 6 条）
+10. `## 相关条目`（双链最多 6 条）
+11. 「我的笔记」手写区（生成器永不覆盖）
 
-callout 仅 4 种：info / quote / example / warning / note。abstract 已于 R210 移除（与「讲了什么」重复）。
+**callout 收敛 4 种、各有唯一职责**（正文流不出现装饰性 callout）：
+
+| callout | 职责 | 出现时机 |
+|---|---|---|
+| `[!warning]` | 风险提示 | 仅失效/无可核验正文/摘要存疑时 |
+| `[!quote]-` | 口播原文折叠 | 有口播正文时 |
+| `[!note]-` | 画面文字折叠 | 有 OCR 时 |
+| `[!example]-` | 视频原图折叠 | 有图的视频条目 |
+
+已移除：`[!abstract]` 一句话（R210，与「讲了什么」重复）、`[!info]` 速览（R210c，
+元数据归属性面板）、`[!note]` 模型归纳（R210c，改斜体一行）、尾部标签行（R210c，
+tags 在 frontmatter）。
 """,
     "AI协作入口.md": """\
 # AI 协作入口
@@ -659,6 +674,49 @@ def copy_briefings() -> None:
         src = ROOT / "ima-export" / name
         if src.exists():
             shutil.copy2(src, BRIEF / name)
+
+
+def sweep_orphans(valid_nos: set[str], gone_nos: set[str] = frozenset(),
+                  ) -> tuple[int, list[str]]:
+    """R210c：清理分类迁移留下的孤儿笔记。
+
+    生成器只写不删——R210b 修正层把条目重判到新领域卷后（如 PPT 工具
+    ai→design），新文件写进新卷，旧卷文件残留成孤儿（实测 92 组同 seq
+    双文件，且旧文件永远停在旧排版）。判定口径：
+    - no 不在 planned 全集（主卷+待判断+失效）→ 孤儿；
+    - no 属于失效条目（编号沿用原槽位）：旧主卷文件（COLLECT/PENDING 下）
+      也是孤儿——条目已失效，只应存在于 98-已归档/失效收藏。
+    「我的笔记」区有手写内容的孤儿不删，报告里列出交人工处置。
+    返回 (删除数, 保留的手写孤儿列表)。
+    """
+    deleted = kept = 0
+    kept_manual: list[str] = []
+    for base in (COLLECT, PENDING, ARCHIVE):
+        for p in base.rglob("*.md"):
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if AUTO_BEGIN not in text:
+                continue            # 规则区/简报/手写笔记不归生成器管
+            m = re.search(r'^no:\s*"(\d+-\d+)"', text, re.M)
+            if not m:
+                continue
+            no = m.group(1)
+            if no in valid_nos:
+                continue
+            if no in gone_nos and base == ARCHIVE:
+                continue            # 失效区里 no 匹配是正主
+            m_user = re.search(
+                re.escape(USER_BEGIN) + r"(.*?)" + re.escape(USER_END),
+                text, re.S)
+            if m_user and m_user.group(1).strip() != USER_DEFAULT.strip():
+                kept += 1
+                kept_manual.append(str(p))
+                continue
+            p.unlink()
+            deleted += 1
+    return deleted, kept_manual
 
 
 def main() -> int:
@@ -836,6 +894,11 @@ def main() -> int:
                 "urls": images,
             })
 
+    # R210c：分类迁移会留孤儿（只写不删），清理 no 不在本轮全集的 AUTO 笔记
+    valid_nos = {no for _f, _r, _e, no in planned}
+    gone_nos = {no for _t, no, _r in gone_planned}
+    n_orphans, orphans_manual = sweep_orphans(valid_nos, gone_nos)
+
     # manifest 必须以「vault 实际引用的图」为准。扫 ima-export 会漏掉
     # 被 MAX_EMBED 截掉的图、也会带进不在 vault 里的图；扫刚生成的笔记最准。
     # 以进卷条目的 image_urls + cover_url 为准。图片本地化后 vault 里不再有
@@ -861,6 +924,10 @@ def main() -> int:
 
     print(f"vault={VAULT}")
     print(f"条目 {sum(stats.values())}｜新建 {created}｜更新 {updated}｜未变 {skipped}")
+    if n_orphans:
+        print(f"孤儿清理 {n_orphans} 条（分类迁移残留的旧位置 AUTO 笔记）")
+        for p in orphans_manual:
+            print(f"  [孤儿含手写，保留待人工] {p}")
     if gone_stats:
         print(f"失效收藏 {sum(gone_stats.values())} 条"
               f"（未分类入库 {gone_inbox_n}）")

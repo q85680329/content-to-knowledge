@@ -3990,11 +3990,32 @@ def check_r35_render(conn) -> None:
         "_r210_recorrect" in _ps210
         and "_R210_PPT_BIZ" in _ps210
         and '"软件", "下载"' in _ps210            # 工具词收紧后的形态
-        and "abstract] 一句话" not in _rules_doc210
+        and "> [!abstract]" not in _rules_doc210  # 结构清单里已无 abstract 块
         and "讲了什么" in _rules_doc210,
         "公众号收藏三类系统性误判（PPT 散三卷/软件工具混家居生活/商业职场混"
         "足球攻略），修正层按用户拍板的三分规则重排 domains[0]；笔记「一句话」"
         "与「讲了什么」逐字重复（抽查 300 条 297 条相同）已删 abstract 块。",
+    )
+    # R210c：排版定版（开源惯例收敛 callout）——在 Q210b 基础上扩守卫。
+    # 注意：build_obsidian.py 注释里会引用旧块名（中文引号「」），守卫用
+    # 「代码字符串形态」（ASCII 引号包裹）区分生成代码与注释，避免误伤。
+    check(
+        "Q210c 排版定版：build_note 删速览/模型归纳 callout/尾部标签行 + 结论先行",
+        '[!info] 速览"' not in _bo210                # 速览块生成代码已删
+        and '[!note] 模型归纳，原文未必直说"' not in _bo210  # 旧 callout 已删
+        and "*以上为模型归纳，原文未必直说*" in _bo210      # 改斜体一行
+        and "## 讲了什么" in _bo210
+        and "## 要点" in _bo210
+        and "## 可能问到" in _bo210
+        and "## 适合谁" in _bo210
+        and 'body += [f"标签：' not in _bo210        # 尾部标签行已删
+        and "元数据唯一出处" in _rules_doc210
+        and "callout 收敛 4 种" in _rules_doc210,
+        "笔记 callout 六种混用（abstract/info 速览/note 模型归纳等装饰性块与"
+        "正文重复、尾部标签行与 frontmatter tags 重复），违反开源 vault 惯例"
+        "（元数据只放属性面板、callout 只做视觉强调）。R210c 重排：删速览块、"
+        "模型归纳改斜体、删尾部标签行，结论先行（讲了什么→要点→可能问到→适合谁），"
+        "callout 收敛 4 种各有唯一职责。",
     )
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(

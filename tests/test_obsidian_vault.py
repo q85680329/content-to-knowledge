@@ -247,6 +247,100 @@ def test_r210_gone_view_and_bases_migration_filters():
             bo.NAV = old_nav
 
 
+# ---- R210c 排版定版（开源惯例收敛 callout：删速览/斜体免责/删尾部标签行） ----
+
+
+def test_r210c_no_overview_and_inline_disclaimer():
+    extra = _mk_extra()
+    extra["value"] = "适合想省钱的人"
+    _fname, full, _imgs = bo.build_note(
+        _mk_row("video"), extra, "11-0001", "AI 与效率", {}, "ok")
+    # 速览块删除：元数据唯一出处是 frontmatter 属性面板
+    assert "[!info] 速览" not in full
+    assert "编号 11-0001" not in full
+    # 模型归纳从 callout 改斜体一行
+    assert "> [!note] 模型归纳" not in full
+    assert "*以上为模型归纳，原文未必直说*" in full
+    # 尾部标签行删除：tags 已在 frontmatter
+    assert "标签：#收藏" not in full
+    # 作者只在 frontmatter，不再在正文重复
+    row = _mk_row("video")
+    row["author"] = "某博主"
+    _f2, full2, _i2 = bo.build_note(row, extra, "11-0001", "AI 与效率", {}, "ok")
+    assert full2.count("某博主") == 1  # 仅 frontmatter author 一处
+
+
+def test_r210c_conclusion_first_section_order():
+    extra = _mk_extra()
+    extra["points"] = "甲|乙"
+    extra["questions"] = ["问题一"]
+    _fname, full, _imgs = bo.build_note(
+        _mk_row("video"), extra, "11-0001", "AI 与效率", {}, "ok")
+    assert full.index("## 讲了什么") < full.index("## 要点")
+    assert full.index("## 要点") < full.index("## 可能问到")
+
+
+def test_r210c_gone_warning_first_screen():
+    extra = _mk_extra()
+    extra["gone_at"] = "2026-12-10T10:58:09+00:00"
+    _fname, full, _imgs = bo.build_note(
+        _mk_gone_row(), extra, "11-0064", "AI 与效率", {}, "ok")
+    # 风险提示紧贴标题，先于第一屏内容
+    assert full.index("> [!warning] 原内容已失效") < full.index("## 讲了什么")
+
+
+def test_r210c_rule_doc_layout_v2():
+    doc = bo.RULE_FILES["排版规范.md"]
+    assert "元数据唯一出处" in doc
+    assert "callout 收敛 4 种" in doc
+    assert "> [!info]" not in doc           # 结构清单不再有速览
+    assert "> [!abstract]" not in doc       # 结构清单不再有 abstract
+    assert "已移除" in doc and "尾部标签行" in doc
+
+
+def test_r210c_sweep_orphans(tmp_path, monkeypatch):
+    # 孤儿 = no 不在本轮 planned 全集的 AUTO 笔记（分类迁移残留）
+    collect = tmp_path / "collect"
+    collect.mkdir()
+
+    def note(no, user_content=bo.USER_DEFAULT):
+        return (f'---\nno: "{no}"\n---\n{bo.AUTO_BEGIN}\n正文\n{bo.AUTO_END}\n'
+                f'{bo.USER_BEGIN}{user_content}{bo.USER_END}\n')
+
+    orphan = collect / "旧笔记.md"
+    orphan.write_text(note("11-3619"), encoding="utf-8")
+    # 手写孤儿：USER 区有内容 → 保留
+    manual = collect / "手写孤儿.md"
+    manual.write_text(
+        note("11-0002", "\n\n## 我的笔记\n\n我的心得\n"), encoding="utf-8")
+    # 规则区/无 AUTO 的文件不动
+    rule = collect / "规则说明.md"
+    rule.write_text('no: "11-9999"\n普通文档', encoding="utf-8")
+    # 本轮有效笔记不动
+    valid = collect / "有效.md"
+    valid.write_text(note("11-0001"), encoding="utf-8")
+    monkeypatch.setattr(bo, "COLLECT", collect)
+    monkeypatch.setattr(bo, "PENDING", tmp_path / "pending")
+    monkeypatch.setattr(bo, "ARCHIVE", tmp_path / "archive")
+    (tmp_path / "pending").mkdir()
+    (tmp_path / "archive").mkdir()
+    deleted, kept = bo.sweep_orphans({"11-0001", "11-0003"}, {"12-0005"})
+    assert deleted == 1 and not orphan.exists()
+    assert kept == [str(manual)] and manual.exists()   # 手写孤儿保留
+    assert rule.exists() and valid.exists()
+
+    # 失效迁移：条目已失效（no 沿用原槽位），主卷旧位置的文件是孤儿，
+    # 失效区里同 no 的新文件是正主不能删
+    stale = collect / "已失效旧主卷.md"
+    stale.write_text(note("12-0005"), encoding="utf-8")
+    gone_keep = tmp_path / "archive" / "失效收藏"
+    gone_keep.mkdir()
+    gone_valid = gone_keep / "失效区正主.md"
+    gone_valid.write_text(note("12-0005"), encoding="utf-8")
+    deleted2, _kept2 = bo.sweep_orphans({"11-0001", "11-0003"}, {"12-0005"})
+    assert deleted2 == 1 and not stale.exists() and gone_valid.exists()
+
+
 # ---- R210 二次修正层（用户 16:35 拍板的三分规则 + 三轮误伤收紧） ----
 
 import plan_structure as ps  # noqa: E402
