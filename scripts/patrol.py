@@ -21,6 +21,12 @@
 同一问题 6 小时内只推一次（config/state/patrol-alert.json 记录指纹）。
 巡检每 30 分钟一轮，若不去重，一个坏掉的口径能在半天里刷 200 条微信。
 
+A3 冷却窗（2026-12-15）：Q19/G18 等暂态检查项在大批量导入/重试期间
+「必然红一下再自愈」（首轮已自愈的实例：Q19 新条目未分流、G18 待办计数
+不一致）。这类问题**首轮只观察不推送**，连续两轮仍命中才推——冷却状态记
+config/state/patrol-cooldown.json，24 小时未复现自动过期。真异常照旧首
+轮即推。
+
 用法
 ----
   python scripts/patrol.py            # 跑一轮
@@ -49,6 +55,11 @@ PY = sys.executable
 
 SAMPLE_DRIFT = 40          # 每轮抽查多少条入库正文
 DEDUP_HOURS = 6            # 同一告警的静默期
+# A3 暂态告警冷却窗：命中这些模式的异常首轮只观察，下一轮仍在才推送。
+# 匹配串带检查项全名前缀，避免误伤 Q190/Q191 等编号更长的守卫。
+TRANSIENT_PATTERNS = ("Q19 全库条目", "G18 看护")
+COOLDOWN = ROOT / "config" / "state" / "patrol-cooldown.json"
+COOLDOWN_MAX_HOURS = 24    # 冷却记录过期时长（超时未复现视为已自愈）
 
 
 def log(line: str) -> None:
@@ -97,6 +108,35 @@ def _safe_dt(value: str) -> datetime | None:
         return datetime.fromisoformat(str(value))
     except (TypeError, ValueError):
         return None
+
+
+def _is_transient(problem: str) -> bool:
+    """A3：暂态类异常（批量操作期间必然红一下再自愈的检查项）。"""
+    return any(p in problem for p in TRANSIENT_PATTERNS)
+
+
+def _cooldown_seen(fp: str) -> bool:
+    """该暂态异常上一轮已观察到且未过期 → 本轮复现，可以推了。"""
+    try:
+        data = json.loads(COOLDOWN.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    dt = _safe_dt(data.get(fp))
+    if dt is None:
+        return False
+    return datetime.now() - dt < timedelta(hours=COOLDOWN_MAX_HOURS)
+
+
+def _mark_cooldown(fp: str) -> None:
+    try:
+        data = json.loads(COOLDOWN.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    cutoff = datetime.now() - timedelta(hours=COOLDOWN_MAX_HOURS * 2)
+    data = {k: v for k, v in data.items() if _safe_dt(v) and _safe_dt(v) > cutoff}
+    data[fp] = datetime.now().isoformat(timespec="seconds")
+    COOLDOWN.parent.mkdir(parents=True, exist_ok=True)
+    COOLDOWN.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def push(title: str, msg: str, *, enabled: bool = True) -> None:
@@ -338,19 +378,37 @@ def main() -> int:
             conn.close()
 
     if problems:
-        summary = "；".join(problems[:6])
-        say(f"  ⚠ 共 {len(problems)} 项异常")
-        log(f"{stamp} 异常 {len(problems)} 项")
-        for item in problems:
-            log(f"    - {item}")
-        fp = _fingerprint(summary)
-        if not _recently_alerted(fp):
-            push("抖音知识库巡检异常", f"{stamp}\n" + "\n".join(f"- {p}" for p in problems[:8]),
-                 enabled=not args.no_push)
-            _mark_alerted(fp)
-        else:
-            log("  （同一问题 6 小时内已推送过，跳过）")
-        return 1
+        # A3 冷却窗：暂态类异常首轮只观察，下一轮仍在才进入推送队列。
+        pushing: list[str] = []
+        for p in problems:
+            if not _is_transient(p):
+                pushing.append(p)
+                continue
+            fp_c = _fingerprint("cooldown:" + p)
+            if _cooldown_seen(fp_c):
+                pushing.append(p)          # 连续两轮命中 → 不是暂态
+            else:
+                _mark_cooldown(fp_c)
+                say(f"  ⏳ 暂态告警首轮观察（下轮仍在才推送）：{p[:100]}")
+                log(f"  [冷却] 首轮观察：{p[:200]}")
+        summary = "；".join(pushing[:6])
+        if pushing:
+            say(f"  ⚠ 共 {len(pushing)} 项异常（另 {len(problems) - len(pushing)} 项冷却观察中）")
+            log(f"{stamp} 异常 {len(pushing)} 项（冷却观察 {len(problems) - len(pushing)} 项）")
+            for item in pushing:
+                log(f"    - {item}")
+            fp = _fingerprint(summary)
+            if not _recently_alerted(fp):
+                push("抖音知识库巡检异常",
+                     f"{stamp}\n" + "\n".join(f"- {p}" for p in pushing[:8]),
+                     enabled=not args.no_push)
+                _mark_alerted(fp)
+            else:
+                log("  （同一问题 6 小时内已推送过，跳过）")
+            return 1
+        # 只有暂态观察项：不算异常，绿脸退出（自愈后冷却记录自动过期）
+        log(f"{stamp} 仅暂态观察 {len(problems)} 项，未推送")
+        return 0
 
     say(f"{stamp} 巡检通过")
     log(f"{stamp} 通过")

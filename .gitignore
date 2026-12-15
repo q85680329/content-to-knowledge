@@ -36,6 +36,7 @@ scripts/rows.json.bak*
 docs/plan-v3-*.md
 docs/*
 !docs/USER-GUIDE.md
+!docs/未闭环与计划总表.md
 
 # ---- 一次性实验脚本（历史遗留，已无调用方）----
 _proto_fab*.py

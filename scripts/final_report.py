@@ -201,6 +201,42 @@ def main() -> int:
         lines.append(f"## 价值过滤剔除（{filtered_tr} 条，终态不转录）：见 items.transcript_status='filtered'"
                      "（复活方式：keep_status 改回 keep，下次审查自动重置）\n")
 
+    # ---- 未闭环问题（用户常设要求：每份报告必带）----
+    review_n = conn.execute(
+        "select count(*) from items where keep_status='review'").fetchone()[0]
+    lines.append("## 未闭环问题\n")
+    unclosed = [
+        (tr_failed, "转录失败待重试"),
+        (sum_failed, "摘要失败待重试"),
+        (polish_failed, "纠错失败待重试"),
+        (img_failed, "图集 OCR 失败"),
+        (pending_tr, "未转录（not_requested）"),
+        (review_n, "审查队列待处置（review 层）"),
+        (dead, "dead 占位待兜底"),
+    ]
+    shown = [f"- {label}：**{n}** 条" for n, label in unclosed if n]
+    if shown:
+        lines += shown
+    else:
+        lines.append("- 无——全部队列清零")
+    lines.append("- 完整未闭环台账：`output/项目问题汇总与路线图.md` 主表（⏸/🔄 行）\n")
+
+    # ---- 下一轮计划（用户常设要求：每份报告必带）----
+    lines.append("## 下一轮计划\n")
+    plans: list[str] = []
+    if tr_failed or sum_failed or polish_failed:
+        plans.append("守护自动重试失败队列（转录/摘要/纠错），成功后自动消失")
+    if pending_tr:
+        plans.append("批处理 pending 未转录条目（优先 keep 层）")
+    if review_n:
+        plans.append("控制台「待归类看板」批量处置 review 条目")
+    plans += [
+        "报表桶 catalog 入库：等 R204c 去重报告拍板 → --apply → 正式入库",
+        "R214 六处概念矛盾人工核对修 def（output/R214-概念矛盾检测-2026-12-15.md）",
+    ]
+    lines += [f"{i}. {p}" for i, p in enumerate(plans, 1)]
+    lines.append("")
+
     # ---- 日志索引 ----
     lines.append("## 日志索引\n")
     for rel in REPORT_LOGS:

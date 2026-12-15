@@ -4104,6 +4104,28 @@ def check_r35_render(conn) -> None:
         "判定，自我推翻（reason 自己说无冲突却仍列入）降级弱信号不与确凿"
         "问题混排；判定结果落缓存保证报告可复现。",
     )
+    # 常设要求守卫（12-15 用户重申「不要再丢了」）：报告必带未闭环/下一轮
+    # 章节＋总表存在性。任何生成端丢失章节或总表缺失/被删章节即失败。
+    _sfr = (ROOT / "scripts" / "final_report.py").read_text(encoding="utf-8")
+    _drm = (ROOT / "scripts" / "dedupe_report_manifest.py").read_text(
+        encoding="utf-8")
+    _ledger = ROOT / "docs" / "未闭环与计划总表.md"
+    _ledger_text = _ledger.read_text(encoding="utf-8") if _ledger.exists() else ""
+    check(
+        "Q215 常设要求：报告必带「未闭环问题/下一轮计划」章节 + 未闭环与计划总表",
+        "## 未闭环问题" in _sfr and "## 下一轮计划" in _sfr
+        and "## 未闭环问题" in _drm and "## 下一轮计划" in _drm
+        and _ledger.exists()
+        and "## 〇、常设规则" in _ledger_text
+        and all(h in _ledger_text for h in (
+            "## 一、需求级未完成", "## 二、数据级未修复",
+            "## 三、等你拍板/输入", "## 四、借鉴未执行", "## 五、低优挂账")),
+        "用户常设要求 2026-12-15 重申：交付报告必须自带「未闭环问题」与"
+        "「下一轮计划」章节，且 docs/未闭环与计划总表.md 汇总全部"
+        "未完成/未修复/未闭环/借鉴未执行并持续更新——此前靠记忆传承把格式"
+        "弄丢过一次，故固化为守卫：任何生成端丢章节、总表缺章节或缺失，"
+        "selfcheck 直接失败。",
+    )
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",
