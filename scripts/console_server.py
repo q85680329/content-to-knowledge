@@ -510,6 +510,107 @@ def deadletter_resolve(uid: str, resolution: str) -> dict:
             "message": "已处理" if changed else "没有匹配的 open 记录"}
 
 
+def bodyqueue_page() -> dict:
+    """R209：占位正文补抓队列（body_retry_queue）页签。
+
+    R197/R197b 之后队列只活在 CLI 里——pending 退避自愈看不见进度、
+    dead 5 条人工兜底没有关闭入口。这里只读展示 + 一个受控写口
+    （bodyqueue_close），是「队列账实同步」的控制台面。
+
+    done/closed 不列明细（只有计数），列表页只放还活着的两类：
+    pending（等退避重试）与 dead（等你处置）。"""
+    conn = sqlite3.connect(DB, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        stats = {r["status"]: r["n"] for r in conn.execute(
+            "select status, count(*) as n from body_retry_queue group by status")}
+        stats.setdefault("pending", 0)
+        stats.setdefault("dead", 0)
+        stats.setdefault("done", 0)
+        stats.setdefault("closed", 0)
+
+        def _rows(status):
+            return [dict(r) for r in conn.execute(
+                """select q.uid, q.attempts, q.last_error, q.next_retry_at,
+                          i.title, i.source_url,
+                          length(coalesce(t.text,'')) as body_len,
+                          t.text like '%未取得文章正文%' as has_placeholder
+                   from body_retry_queue q
+                   join items i on i.uid = q.uid
+                   left join transcripts t on t.uid = q.uid
+                   where q.status = ?
+                   order by """ + ("q.next_retry_at" if status == "pending"
+                                   else "q.attempts desc, q.uid") + " limit 100",
+                (status,))]
+
+        return {"stats": stats,
+                "pending": _rows("pending"),
+                "dead": _rows("dead")}
+    finally:
+        conn.close()
+
+
+def bodyqueue_close(uid: str, note: str) -> dict:
+    """R209：人工关闭 dead 条目（兜底完成或决定放弃）。
+
+    只允许关 dead——pending 还在退避自愈里，关了等于替重试做决定；
+    done/closed 本来就结束。closed 是新状态，enrich_retry 只碰 pending，
+    不受影响（写代码前 grep 过全部读取方）。"""
+    if not str(uid or "").strip():
+        raise BadRequest("uid 不能为空")
+    note = (note or "").strip()[:120]
+    conn = sqlite3.connect(DB, timeout=10)
+    try:
+        cur = conn.execute(
+            """update body_retry_queue set status='closed',
+                   last_error = '人工关闭' || (:note),
+                   updated_at = datetime('now','localtime')
+               where uid = ? and status = 'dead'""",
+            {"note": ("：" + note) if note else "", "uid": uid})
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": cur.rowcount > 0,
+            "message": "已关闭" if cur.rowcount > 0
+            else "没有可关闭的 dead 记录（可能已被重试救回）"}
+
+
+def compare_page(uid: str) -> dict:
+    """R209：摘要 vs 原文对照（P1④）。
+
+    quality 页能判质量但看不到「摘要有没有写偏」——核对要回 Obsidian
+    翻笔记。这里一次返回标题+摘要+原文，前端双栏并排。summary_chunks
+    优先（带 points/tags 结构化），退回 summaries 表。"""
+    uid = str(uid or "").strip()
+    if not uid:
+        raise BadRequest("uid 不能为空")
+    conn = sqlite3.connect(DB, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        i = conn.execute(
+            "select title, source_url from items where uid = ?", (uid,)).fetchone()
+        if i is None:
+            raise BadRequest("没有这条记录")
+        s = conn.execute(
+            "select summary from summaries where uid = ?", (uid,)).fetchone()
+        sc = conn.execute(
+            "select summary, points, tags from summary_chunks where uid = ?"
+            " order by idx limit 1", (uid,)).fetchone()
+        t = conn.execute(
+            "select text from transcripts where uid = ?", (uid,)).fetchone()
+        return {
+            "uid": uid,
+            "title": i["title"],
+            "source_url": i["source_url"],
+            "summary": (s["summary"] if s else "") or (sc["summary"] if sc else ""),
+            "points": (sc["points"] if sc else "") or "",
+            "tags": (sc["tags"] if sc else "") or "",
+            "body": (t["text"] if t else "") or "",
+        }
+    finally:
+        conn.close()
+
+
 def ima_reconcile_page(refresh: bool = False) -> dict:
     """Q100：ima ↔ 本地对账结果（控制台只读展示）。
 
@@ -1770,6 +1871,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/deadletter":
                 self._json(deadletter_page())
                 return
+            # ---- R209：占位队列 + 摘要对照（只读） ----
+            if path == "/api/bodyqueue":
+                self._json(bodyqueue_page())
+                return
+            if path.startswith("/api/compare/"):
+                self._json(compare_page(path[len("/api/compare/"):]))
+                return
             if path == "/api/ima/reconcile":
                 refresh = (q.get("refresh") or ["0"])[0] in ("1", "true")
                 self._json(ima_reconcile_page(refresh=refresh))
@@ -1940,6 +2048,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 res = deadletter_resolve(str(body.get("uid", "")),
                                          str(body.get("resolution", "")))
+                invalidate_caches()
+                self._json(res)
+                return
+            # ---- R209：占位队列人工关闭（token 鉴权，只关 dead） ----
+            if path == "/api/bodyqueue/close":
+                if not _token_ok(self):
+                    return
+                res = bodyqueue_close(str(body.get("uid", "")),
+                                      str(body.get("note", "")))
                 invalidate_caches()
                 self._json(res)
                 return

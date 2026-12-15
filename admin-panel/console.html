@@ -5,6 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>内容中台 · 本机控制台</title>
+<!-- ═══ 双面板分工规则（R209，P2⑧）═══════════════════════════════════════
+     本文件（console.html，/  本机）= 唯一功能源：全部页签、写操作、实时轮询。
+     index.html（/cloud 云端面板）= 只读子集：只从本文件「摘录」数据页签，
+     不写任何写接口；改功能一律改本文件，再人工同步 index.html 对应只读块。
+     禁止在 index.html 加 console 没有的新逻辑（12-14 误改 index 加死代码
+     的教训：改动必须落在正确的文件）。 -->
 <script>
 /* R100 主题预置：DOM 渲染前先定主题，避免深色用户看到白屏闪一下。
    读同一份 kbAppearance 设置；主脚本里的 apApply() 会做完整同步。 */
@@ -1379,6 +1385,7 @@
       <button class="tab" role="tab" data-tab="review" aria-selected="false" aria-controls="view-review">待复核<span class="count" id="tabReviewCount"></span></button>
       <button class="tab" role="tab" data-tab="quality" aria-selected="false" aria-controls="view-quality">质量<span class="count" id="tabQualityCount"></span></button>
       <button class="tab" role="tab" data-tab="dead" aria-selected="false" aria-controls="view-dead">死信<span class="count" id="tabDeadCount"></span></button>
+      <button class="tab" role="tab" data-tab="queue" aria-selected="false" aria-controls="view-queue">占位队列<span class="count" id="tabQueueCount"></span></button>
       <button class="tab" role="tab" data-tab="judge" aria-selected="false" aria-controls="view-judge">人工裁定</button>
       <span class="tab-group" role="presentation">诊断</span>
       <button class="tab" role="tab" data-tab="health" aria-selected="false" aria-controls="view-health">体检</button>
@@ -1642,6 +1649,13 @@
   <section id="view-unclassified" role="tabpanel" hidden>
     <div class="sec-title">待归类看板 <span class="hint" id="uncInfo"></span></div>
     <div class="hint" style="padding:0 18px 8px">领域判不出但内容是干货的条目，暂存 Obsidian「02-待判断/待归类」，与 vault 同源；补上领域词重判后即离开</div>
+    <!-- R209：批量处置（keep=迁主卷 / drop=排除 / redo=重判），走既有 /api/review/decide 批量通道 -->
+    <div class="actions" id="uncBatchBar" style="padding:0 18px 10px" hidden>
+      <button class="btn primary" id="uncBatchKeep">批量保留（迁主卷）</button>
+      <button class="btn" id="uncBatchDrop">批量排除</button>
+      <button class="btn ghost" id="uncBatchRedo">重判</button>
+      <span class="hint" id="uncBatchInfo">已选 0 条</span>
+    </div>
     <div id="uncBox"><div class="empty">加载中…</div></div>
   </section>
 
@@ -1651,6 +1665,42 @@
     <div class="sec-title">报告全文</div>
     <div id="nightlyMd" class="hint" style="white-space:pre-wrap;padding:0 18px"></div>
   </section>
+
+  <!-- R209：占位正文补抓队列（body_retry_queue）——pending 看退避进度，
+       dead 人工兜底/关闭。统计卡 + 两张列表，closed/done 只计数。 -->
+  <section id="view-queue" role="tabpanel" hidden>
+    <div class="sec-title">正文补抓队列 <span class="hint" id="queueInfo"></span></div>
+    <div class="hint" style="padding:0 18px 8px">
+      pending 按指数退避自动重试（不用管）；dead 已连败降级，手机复制正文给我
+      或点「人工关闭」结束记录。出处 R197/R197b，列表上限 100 条。
+    </div>
+    <div id="queueStats" class="hint" style="padding:0 18px 8px"></div>
+    <div class="sec-title">dead · 等你处置</div>
+    <div id="queueDeadBox"><div class="empty">加载中…</div></div>
+    <div class="sec-title">pending · 自动重试中</div>
+    <div id="queuePendingBox"><div class="empty">加载中…</div></div>
+  </section>
+
+  <!-- R209：摘要 vs 原文对照弹层（复用 .modal/.dialog 样式，双栏 grid） -->
+  <div class="modal" id="cmpModal" role="dialog" aria-modal="true" aria-labelledby="cmpTitle">
+    <div class="dialog" style="width:min(1100px,94vw)">
+      <h3 id="cmpTitle">摘要 vs 原文</h3>
+      <div id="cmpMeta" class="hint" style="margin:4px 0 8px"></div>
+      <div style="display:grid;grid-template-columns:1fr 1.6fr;gap:14px;max-height:60vh;overflow:auto">
+        <div>
+          <div class="sec-title" style="padding:0 0 6px">摘要 / 要点</div>
+          <div id="cmpSummary" class="hint" style="white-space:pre-wrap"></div>
+        </div>
+        <div>
+          <div class="sec-title" style="padding:0 0 6px">原文</div>
+          <div id="cmpBody" class="hint" style="white-space:pre-wrap"></div>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;margin-top:10px">
+        <button class="btn" id="cmpClose">关闭</button>
+      </div>
+    </div>
+  </div>
 
   </div>
 
@@ -3301,7 +3351,7 @@ async function loadOps() {
 // search 曾在按钮里存在却漏进清单——点「搜索」时 view-search 的 hidden 不会被清掉，
 // 页面空白（2026-12-12 实测）。清单必须与页签按钮一一对应。
 const ALL_TABS = ['today', 'overview', 'search', 'quality', 'health', 'timeline',
-                  'review', 'log', 'alert', 'dead', 'ops', 'preview', 'judge', 'reconcile',
+                  'review', 'log', 'alert', 'dead', 'queue', 'ops', 'preview', 'judge', 'reconcile',
                   'topics', 'unclassified', 'nightly'];
 
 /* Obsidian 式页头文案（R80）：标题与侧栏页签名一致，说明一句话讲清
@@ -3311,6 +3361,7 @@ const PAGE_HEAD = {
   review:    ['待复核', '机器拿不准的条目，等你一句话定去留'],
   quality:   ['质量', '摘要与转录的质检队列，可单条或批量处理'],
   dead:      ['死信', '处理失败被搁置的条目，可人工排查或放行'],
+  queue:     ['占位队列', '正文补抓队列（R197）：pending 退避自愈中，dead 等你人工兜底或关闭'],
   judge:     ['人工裁定', '找回、排除或改分类，改动全部留台账'],
   health:    ['体检', '全库规则自检，全部通过才可信'],
   timeline:  ['时间线', '入库以来的加工事件流水'],
@@ -3352,6 +3403,7 @@ function switchTab(tab, silent) {
   if (tab === 'log') { loadLogs(); loadLogText(true); }
   if (tab === 'alert') loadAlerts();
   if (tab === 'dead') loadDeadletter();
+  if (tab === 'queue') loadQueue();
   if (tab === 'quality') loadQuality(true);
   if (tab === 'health') loadHealth();
   if (tab === 'timeline') loadTimeline();
@@ -3454,11 +3506,15 @@ async function loadUnclassified() {
     info.textContent = '共 ' + (j.total || 0) + ' 条 · ' + (j.dir || '');
     const badge = $('#tabUnclassifiedCount');
     if (badge) badge.textContent = j.total ? String(j.total) : '';
+    $('#uncBatchBar').hidden = !(j.rows || []).length;
     box.innerHTML = (j.rows || []).length
       ? j.rows.map(r =>
-          '<div class="rc-row"><b>' + esc(String(r.title || '').slice(0, 60)) + '</b>'
+          '<div class="rc-row"><label style="display:flex;gap:8px;align-items:baseline">'
+          + '<input type="checkbox" data-unc="' + esc(r.uid || r.no || '') + '" onchange="uncSyncInfo()">'
+          + '<b>' + esc(String(r.title || '').slice(0, 60)) + '</b></label>'
           + '<div class="hint">' + esc(r.no || '') + (r.author ? ' · ' + esc(r.author) : '')
           + (r.source ? ' · <a href="' + esc(r.source) + '" target="_blank" rel="noopener">原文 ↗</a>' : '')
+          + ' · <a href="#" data-cmp="' + esc(r.uid || '') + '">对照</a>'
           + '</div></div>').join('')
       : '<div class="empty">没有待归类条目，分类都在正轨上 👍</div>';
   } catch (e) {
@@ -3494,6 +3550,134 @@ async function loadNightly() {
   }
 }
 
+/* ── R209：占位队列 / 批量判卷 / 摘要对照 ─────────────────────────────── */
+
+/* P1⑤ 错误兜底统一出口：失败区显示原因 + 「点击重试」，不再是死提示。
+   retry 参数是重新加载的函数名（字符串，交给 eval-free 的映射）。 */
+const RETRY_LOADERS = {};
+function renderError(boxId, msg, loaderName) {
+  RETRY_LOADERS[boxId] = loaderName;
+  const box = $('#' + boxId);
+  if (box) box.innerHTML = '<div class="empty" data-retry="' + esc(boxId)
+    + '" style="cursor:pointer">加载失败：' + esc(msg)
+    + '<br><b>点击重试</b></div>';
+}
+document.addEventListener('click', ev => {
+  const t = ev.target.closest('[data-retry]');
+  if (!t) return;
+  const fn = RETRY_LOADERS[t.dataset.retry];
+  if (typeof window[fn] === 'function') window[fn]();
+});
+
+async function loadQueue() {
+  const dead = $('#queueDeadBox'), pend = $('#queuePendingBox'), info = $('#queueInfo');
+  try {
+    const j = await getJSON('/api/bodyqueue', 15000);
+    const st = j.stats || {};
+    info.textContent = 'pending ' + (st.pending || 0) + ' · dead ' + (st.dead || 0)
+      + ' · done ' + (st.done || 0) + ' · closed ' + (st.closed || 0);
+    const badge = $('#tabQueueCount');
+    if (badge) {
+      const n = (st.pending || 0) + (st.dead || 0);
+      badge.textContent = n ? String(n) : '';
+    }
+    const deadRows = j.dead || [];
+    dead.innerHTML = deadRows.length
+      ? deadRows.map(r =>
+          '<div class="rc-row"><label style="display:flex;gap:8px;align-items:baseline">'
+          + '<b>' + esc(String(r.title || '').slice(0, 50)) + '</b>'
+          + '<span class="hint">连败 ' + (r.attempts ?? '—') + ' 次 · 正文 '
+          + (r.body_len || 0) + ' 字' + (r.has_placeholder ? ' · 仍占位' : '') + '</span></label>'
+          + '<div class="hint">' + esc(r.last_error || '') + '</div>'
+          + '<div style="margin-top:6px;display:flex;gap:8px">'
+          + (r.source_url ? '<a class="hint" href="' + esc(r.source_url) + '" target="_blank" rel="noopener">原文 ↗</a>' : '')
+          + '<a class="hint" href="#" data-cmp="' + esc(r.uid) + '">摘要对照</a>'
+          + '<button class="btn ghost" data-qclose="' + esc(r.uid) + '" data-qtitle="'
+          + esc(String(r.title || '').slice(0, 40)) + '">人工关闭…</button></div></div>').join('')
+      : '<div class="empty">没有 dead 条目 👍</div>';
+    const pendRows = j.pending || [];
+    pend.innerHTML = pendRows.length
+      ? pendRows.map(r =>
+          '<div class="rc-row"><b>' + esc(String(r.title || '').slice(0, 50)) + '</b>'
+          + '<div class="hint">第 ' + (r.attempts || 0) + ' 次失败后退避 · 下次重试 '
+          + esc(r.next_retry_at || '—') + ' · 正文 ' + (r.body_len || 0) + ' 字</div></div>').join('')
+      : '<div class="empty">没有 pending 条目，退避队列已清空 👍</div>';
+  } catch (e) {
+    info.textContent = '';
+    renderError('queueDeadBox', e.message, 'loadQueue');
+    renderError('queuePendingBox', e.message, 'loadQueue');
+  }
+}
+
+$('#view-queue').addEventListener('click', async ev => {
+  const cmpBtn = ev.target.closest('[data-cmp]');
+  if (cmpBtn) { ev.preventDefault(); openCompare(cmpBtn.dataset.cmp); return; }
+  const closeBtn = ev.target.closest('[data-qclose]');
+  if (!closeBtn) return;
+  const uid = closeBtn.dataset.qclose;
+  const ok = await askDialog('人工关闭占位记录',
+    '「' + (closeBtn.dataset.qtitle || '') + '」\n\n关闭后不再重试（状态 closed，可追溯）。'
+    + '确定手机端已兜底或决定放弃？', '关闭', true);
+  if (!ok) return;
+  try {
+    const res = await postJSON('/api/bodyqueue/close', { uid, note: '控制台人工关闭' });
+    window.alert(res.message || '已关闭');
+    loadQueue();
+  } catch (e) { window.alert('关闭失败：' + e.message); }
+});
+
+/* P1④ 摘要 vs 原文对照弹层 */
+async function openCompare(uid) {
+  const m = $('#cmpModal');
+  $('#cmpTitle').textContent = '摘要 vs 原文';
+  $('#cmpMeta').textContent = '加载中…';
+  $('#cmpSummary').textContent = '';
+  $('#cmpBody').textContent = '';
+  m.classList.add('on');
+  try {
+    const j = await getJSON('/api/compare/' + encodeURIComponent(uid), 15000);
+    $('#cmpMeta').textContent = j.title + (j.source_url ? '  ·  ' : '')
+      + (j.source_url ? '原文链接见 vault 笔记' : '');
+    $('#cmpSummary').textContent = [j.summary, j.points ? '要点：' + j.points.replaceAll('|', ' / ') : '',
+      j.tags ? '标签：' + j.tags.replaceAll('|', ' / ') : ''].filter(Boolean).join('\n\n');
+    $('#cmpBody').textContent = j.body || '（无正文）';
+  } catch (e) {
+    $('#cmpMeta').textContent = '';
+    $('#cmpBody').textContent = '加载失败：' + e.message;
+  }
+}
+$('#cmpClose').addEventListener('click', () => $('#cmpModal').classList.remove('on'));
+$('#cmpModal').addEventListener('click', ev => {
+  if (ev.target === $('#cmpModal')) $('#cmpModal').classList.remove('on');
+});
+
+/* R209：待归类批量处置（复用 /api/review/decide 的 uids 批量通道） */
+function uncSelected() {
+  return $$('#uncBox input[data-unc]:checked').map(i => i.dataset.unc);
+}
+function uncSyncInfo() {
+  $('#uncBatchInfo').textContent = '已选 ' + uncSelected().length + ' 条';
+}
+$('#uncBatchBar').addEventListener('click', async ev => {
+  const btn = ev.target.closest('button');
+  if (!btn) return;
+  const map = { uncBatchKeep: 'keep', uncBatchDrop: 'drop', uncBatchRedo: 'redo' };
+  const decision = map[btn.id];
+  if (!decision) return;
+  const uids = uncSelected();
+  if (!uids.length) { window.alert('先勾选至少一条'); return; }
+  const label = { keep: '保留（迁主卷）', drop: '排除', redo: '重判' }[decision];
+  const ok = await askDialog('批量' + label, '对选中的 ' + uids.length
+    + ' 条执行「' + label + '」？vault 与库会同步生效。', '执行', decision === 'drop');
+  if (!ok) return;
+  try {
+    const res = await postJSON('/api/review/decide', { uids, decision });
+    window.alert(res.message || ('已处理 ' + res.changed + ' 条'));
+    loadUnclassified();
+    loadSnap();
+  } catch (e) { window.alert('批量失败：' + e.message); }
+});
+
 $('#actions').addEventListener('click', ev => {
   const btn = ev.target.closest('.btn');
   if (btn && btn.dataset.act) runAction(btn.dataset.act, btn);
@@ -3504,6 +3688,8 @@ $('#btnRefresh').addEventListener('click', () => {
   if (S.tab === 'review') loadReview(false);
   if (S.tab === 'alert') loadAlerts();
   if (S.tab === 'log') loadLogText(true);
+  if (S.tab === 'queue') loadQueue();
+  if (S.tab === 'unclassified') loadUnclassified();
 });
 
 /* 暂停自动刷新（Grafana 惯例）：只拦定时轮询与可见性触发，
@@ -3754,6 +3940,7 @@ document.addEventListener('keydown', ev => {
   }
   if (ev.key === 'Escape') {
     if ($('#modal').classList.contains('on')) { $('#modalCancel').click(); return; }
+    if ($('#cmpModal').classList.contains('on')) { $('#cmpClose').click(); return; }
     if (S.review.selected.size) { $('#bulkClear').click(); }
   }
 });
@@ -3776,6 +3963,11 @@ setInterval(() => {
   // 告警页也要实时：日志里新的 ERROR / Traceback 会在 30 秒内自动出现，
   // 不用手动点刷新（用户 12-12 明确要求「信息自动同步到控制台实时显示」）。
   if (S.tab === 'alert') loadAlerts();
+  // R209：新页签并入 30 秒轮询（占位队列的退避进度、待归类判卷进度自动出现）
+  if (S.tab === 'queue') loadQueue();
+  if (S.tab === 'unclassified') loadUnclassified();
+  if (S.tab === 'nightly') loadNightly();
+  if (S.tab === 'topics') loadTopics();
 }, 30000);
 /* 2026-12-12 全面检查：原「重判/重摘要后 60 秒自动刷一次质量页」的
    interval 已删——上面的 30 秒轮询本来就覆盖质量页，60 秒那次永远冗余，
@@ -3785,6 +3977,12 @@ document.addEventListener('visibilitychange', () => {
     loadSnap();
     if (S.tab === 'log' && S.logFollow) loadLogText(false);
   }
+});
+
+/* R209：unclassified 行内的「对照」链接（data-cmp）事件委托 */
+$('#view-unclassified').addEventListener('click', ev => {
+  const cmpBtn = ev.target.closest('[data-cmp]');
+  if (cmpBtn) { ev.preventDefault(); openCompare(cmpBtn.dataset.cmp); }
 });
 
 /* ── 启动 ─────────────────────────────────────────────────────────────── */

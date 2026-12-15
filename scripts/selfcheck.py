@@ -2705,7 +2705,7 @@ def check_r35_render(conn) -> None:
     check(
         "Q151 控制台页签分组不破坏遍历：按钮/清单/section 三者集合一致（2026-12-12）",
         tab_buttons == all_tabs == tab_sections
-        and len(tab_buttons) == 17  # R202 +topics/unclassified/nightly
+        and len(tab_buttons) == 18  # R209 +queue（R202 时 17）
         and panel.count('class="tab-group"') == 3
         and '<a class="skip-link" href="#tabNav"' in panel
         and 'id="tabNav"' in panel
