@@ -336,7 +336,7 @@ python scripts/nightly_maintenance.py --install-task  # 打印挂 Windows 开机
 
 | 步 | 做什么 | 说明 |
 |---|---|---|
-| collect | 一键收网 | 扫 F:\本地仓库 新输入入库（uid 幂等，重复自动跳过） |
+| collect | 一键收网 | 扫 config.json 配置的两个输入根（F:\本地仓库 + F:\Obsidian仓库）入库，uid 幂等 |
 | enrich_retry | 待补重试 | 补抓失败正文重试一批（默认 30 条，指数退避） |
 | backup | 数据库快照 | 在线备份 + integrity 校验，保留至少 10 份 |
 | rotate | 备份轮转 | **默认只列出会删谁**；真删必须加 `--rotate-apply` |
@@ -344,3 +344,31 @@ python scripts/nightly_maintenance.py --install-task  # 打印挂 Windows 开机
 报告落在 `output/nightly-report-<时刻>.md` 和 `output/nightly-latest.json`，
 手机/控制台随时可查。安全：编排层自身不删任何文件；轮转真删走 backup_guard
 （自带保留规则：最近 N 份 + 每周锚点 + 意图标记 + 最老一份）。
+
+## 十、Obsidian 收件箱与手机速存（R200）
+
+Vault 固定在 `F:\Obsidian仓库`，目录骨架：
+
+| 目录 | 用途 | 谁写 |
+|---|---|---|
+| `00-收件箱` | 手写/手机速存的输入，**永不覆盖** | 你（电脑/手机坚果云同步） |
+| `10-知识库` | 本地库的只读镜像（R203：frontmatter/callout/双链/Bases） | 程序 |
+| `90-模板` | 笔记模板 | 你 |
+| `99-附件` | 图片等附件 | 你 |
+
+收网自动扫 `00-收件箱` 的 `.md`；目录名与扫描根都在 `config/config.json` 的 `inputs` 段，
+改配置即可换路径，不需要改代码。安卓/iOS 的「存知识库」快捷指令配置步骤见
+`docs/multi-source-ingest.md` §十。
+
+**手机闭环**：任何 App → 分享 →「存知识库」快捷指令 → 坚果云同步 → 收件箱 →
+一键收网/夜间维护 → 本地库 → 精选层后续投 ima（R201，未启用）。
+
+** Obsidian 镜像（R203/R206）**：`python scripts/build_obsidian.py` 把本地库渲染进 `10-知识库/`：
+frontmatter 属性（domain/no/seq/status/faith/evidence）供 Bases 筛选、摘要用 `> [!abstract]` callout、
+相关条目用 `[[编号|标题]]` 双链（编号锚点在 frontmatter `aliases`）。R206 起文件名不带序号——
+是剥离尾部 `#话题标签`/`@账号提及` 的干净标题（重名标题自动追加 `(编号)` 消歧），标题原始形态
+保留在 frontmatter `title` 不影响搜索。首页 MOC 与「全部收藏/待复核/待判断/抖音/B站/微信」
+六个视图在 `10-知识库/00-导航/`，列表以 `seq` 序号列打头。`--incremental` 只重写变化条目，
+你在 AUTO 区外「我的笔记」手写的内容永不覆盖。
+程序**不碰** `00-收件箱`、`90-模板`、`.obsidian/`（主题/插件配置原样保留）。图片本地化另跑
+`python scripts/download_obsidian_images.py`，与生成器共用同一个 vault 配置。

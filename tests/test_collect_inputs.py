@@ -98,3 +98,68 @@ def test_discover_web_links_txt(tmp_path):
     entries = ci.discover_inputs(tmp_path)
     urls = [e["target"] for e in entries if e["kind"] == "web"]
     assert urls == ["https://mp.weixin.qq.com/s/abc", "https://example.com/x"]
+
+
+# --- R200：vault 落位 + 收件箱路径配置化 ---
+def test_production_config_has_vault_root_and_new_inbox_name():
+    cfg = ci.load_input_config()
+    roots = [r["path"] for r in cfg["roots"]]
+    assert len(roots) >= 2
+    assert any("本地仓库" in r for r in roots)
+    assert any("Obsidian" in r for r in roots)
+    vault = next(r for r in cfg["roots"] if "Obsidian" in r["path"])
+    assert vault["input_dir"] == "."
+    assert "00-收件箱" in cfg["dir_names"]["obsidian"]
+    assert "Obsidian收件箱" in cfg["dir_names"]["obsidian"]  # 迁移期旧名兼容
+
+
+def test_discover_uses_configured_vault_inbox_name(tmp_path):
+    cfg = ci.load_input_config()
+    vault = tmp_path / "vault"
+    inbox = vault / "00-收件箱"
+    inbox.mkdir(parents=True)
+    (inbox / "note.md").write_text(
+        "---\nid: r200-a\n---\n\n配置化收件箱的测试正文，长度足够通过入库门槛。",
+        encoding="utf-8",
+    )
+    entries = ci.discover_inputs(vault, cfg, ".")
+    assert [(e["kind"], "00-收件箱" in e["target"]) for e in entries] == [("obsidian", True)]
+
+
+def test_main_scans_all_configured_roots_without_repo_root_arg(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "config.json"
+    root_a, root_b = tmp_path / "repoA", tmp_path / "vaultB"
+    for root in (root_a, root_b):
+        root.mkdir(parents=True)
+        (root / "data.json").write_text('{"items": []}', encoding="utf-8")
+    cfg = {
+        "inputs": {
+            "roots": [
+                {"path": str(root_a), "input_dir": "00-输入"},
+                {"path": str(root_b), "input_dir": "."},
+            ]
+        }
+    }
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    fake_root = tmp_path / "proj"
+    (fake_root / "config" / "state").mkdir(parents=True)
+    monkeypatch.setattr(ci, "ROOT", fake_root)
+    calls = []
+    monkeypatch.setattr(ci.subprocess, "call", lambda cmd: calls.append(cmd) or 0)
+    monkeypatch.setattr(sys, "argv", [
+        "collect_inputs.py", "--config", str(cfg_path),
+        "--db", str(tmp_path / "cat.sqlite3"), "--note-dir", str(tmp_path / "notes"),
+    ])
+    rc = ci.main()
+    assert rc == 0
+    manifest = json.loads((fake_root / "config" / "state" / "collect-manifest-latest.json")
+                          .read_text(encoding="utf-8"))
+    targets = [e["target"] for e in manifest]
+    assert any(str(root_a) in t for t in targets)
+    assert any(str(root_b) in t for t in targets)
+    assert calls and "--dry-run" in calls[0]
+
+
+def test_r200_adds_no_file_mutation_primitives():
+    src = (ROOT / "scripts" / "collect_inputs.py").read_text(encoding="utf-8")
+    assert "shutil" not in src and ".unlink(" not in src and ".rename(" not in src

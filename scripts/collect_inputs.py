@@ -1,29 +1,31 @@
 # -*- coding: utf-8 -*-
-"""一键收网：扫描本地仓库的全部输入源，生成清单并交给 ingest_sources 入库。
+"""一键收网：扫描全部输入根，生成清单并交给 ingest_sources 入库。
 
-设计原则（R196）：
-- 只读扫描：绝不移动、重命名或删除任何文件（F:\\本地仓库 是个人目录）。
+设计原则（R196，R200 扩展）：
+- 只读扫描：绝不移动、重命名或删除任何文件（F:\\本地仓库、F:\\Obsidian仓库 是个人目录）。
 - 默认 dry-run：先预览发现到的来源与条数，--apply 才真正入库。
 - 幂等：重复扫描同一导出目录安全，已入库条目由 ingest_sources 的 uid 去重跳过。
 - 只写两个东西：清单 JSON（config/state/collect-manifest-latest.json）+ 调用 ingest_sources。
+- R200：扫描根与目录名全部来自 config.json 的 inputs 段；代码里的内置默认
+  仅在配置缺失/损坏时兜底（兼容旧调用），不再是唯一的目录约定来源。
 
-发现的输入源（目录名固定约定，见 docs/multi-source-ingest.md）：
-- 任意层级含 data.json 的目录      -> kind=wechat_fav（Moect 微信收藏导出）
-- 00-输入/Obsidian收件箱/*.md      -> kind=obsidian
-- 00-输入/报表                     -> kind=report
-- 00-输入/图片                     -> kind=image
-- 00-输入/WPS文档                  -> kind=wps
-- 00-输入/网页链接/*.txt           -> kind=web（每行一个 URL，# 开头为注释）
+发现的输入源（目录名约定见 config.json inputs.dir_names，见 docs/multi-source-ingest.md）：
+- 任意层级含 data.json 的目录            -> kind=wechat_fav（Moect 微信收藏导出）
+- 输入根/Obsidian收件箱或00-收件箱/*.md  -> kind=obsidian
+- 输入根/报表 / 图片 / WPS文档            -> kind=report / image / wps
+- 输入根/网页链接/*.txt                   -> kind=web（每行一个 URL，# 开头为注释）
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = ROOT / "config" / "config.json"
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 REPORT_EXTS = {".xlsx", ".xls", ".csv"}
@@ -32,19 +34,59 @@ WPS_DIR_EXTS = {
     ".ppt", ".pptx", ".pps", ".pot", ".dps", ".dpt", ".pdf", ".ofd", ".csv", ".tsv",
     ".txt", ".md",
 }
-INPUT_DIR_NAMES = {
-    "obsidian": "Obsidian收件箱",
-    "report": "报表",
-    "image": "图片",
-    "wps": "WPS文档",
+# R200：仅在 config.json 缺失/损坏时兜底；正常路径以配置为准。
+DEFAULT_INPUT_CFG = {
+    "input_dir": "00-输入",
+    "roots": [{"path": r"F:\本地仓库", "input_dir": "00-输入"}],
+    "dir_names": {
+        "obsidian": ["00-收件箱", "Obsidian收件箱"],
+        "report": ["报表"],
+        "image": ["图片"],
+        "wps": ["WPS文档"],
+        "web": ["网页链接"],
+        "wechat_export": ["微信收藏导出"],
+    },
 }
 
 
-def _find_moect_exports(repo_root: Path) -> list[Path]:
-    """找含 data.json 的导出目录（仓库根一层 + 00-输入/微信收藏导出 下）。"""
+def load_input_config(config_path: Path | None = None) -> dict:
+    """读 config.json 的 inputs 段；缺字段用内置默认补齐，损坏则整体回退。"""
+    cfg = copy.deepcopy(DEFAULT_INPUT_CFG)
+    path = config_path or CONFIG_PATH
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8")).get("inputs", {})
+    except (OSError, ValueError):
+        return cfg
+    if not isinstance(raw, dict):
+        return cfg
+    if raw.get("input_dir"):
+        cfg["input_dir"] = raw["input_dir"]
+    if isinstance(raw.get("roots"), list) and raw["roots"]:
+        cfg["roots"] = raw["roots"]
+    if isinstance(raw.get("dir_names"), dict):
+        for key, names in raw["dir_names"].items():
+            if isinstance(names, list) and names:
+                cfg["dir_names"][key] = list(names)
+            elif isinstance(names, str) and names:
+                cfg["dir_names"][key] = [names]
+    return cfg
+
+
+def _first_existing(base: Path, names: list[str]) -> Path | None:
+    """同一类输入允许多个别名目录（迁移期新旧并存），取第一个存在的。"""
+    for name in names:
+        d = base / name
+        if d.is_dir():
+            return d
+    return None
+
+
+def _find_moect_exports(repo_root: Path, input_dir: str = "00-输入",
+                        export_name: str = "微信收藏导出") -> list[Path]:
+    """找含 data.json 的导出目录（输入根一层 + 输入根/微信收藏导出 下）。"""
     found: dict[str, Path] = {}
     candidates: list[Path] = []
-    scan_roots = [repo_root, repo_root / "00-输入" / "微信收藏导出"]
+    scan_roots = [repo_root, repo_root / input_dir / export_name]
     for base in scan_roots:
         if not base.is_dir():
             continue
@@ -61,15 +103,16 @@ def _has_relevant_file(d: Path, exts: set[str]) -> bool:
     return any(p.suffix.lower() in exts for p in d.rglob("*") if p.is_file())
 
 
-def _find_web_links(repo_root: Path) -> list[dict]:
-    """00-输入/网页链接/*.txt：每行一个 URL，展开成 web 条目。
+def _find_web_links(repo_root: Path, input_dir: str = "00-输入",
+                    web_name: str = "网页链接") -> list[dict]:
+    """输入根/网页链接/*.txt：每行一个 URL，展开成 web 条目。
 
     适配 wechat-favlink-exporter 等工具导出的纯链接清单：把 .txt 丢进目录
     即可在下次收网时逐条抓正文入库（正文补抓由 ingest_sources 自动完成）。
     """
-    d = repo_root / "00-输入" / "网页链接"
+    d = _first_existing(repo_root / input_dir, [web_name])
     entries: list[dict] = []
-    if not d.is_dir():
+    if d is None:
         return entries
     for f in sorted(d.glob("*.txt")):
         try:
@@ -87,19 +130,28 @@ def _find_web_links(repo_root: Path) -> list[dict]:
     return entries
 
 
-def discover_inputs(repo_root: Path) -> list[dict]:
-    """返回 ingest_sources 清单条目；空目录自动跳过。"""
+def discover_inputs(repo_root: Path, cfg: dict | None = None,
+                    input_dir_name: str | None = None) -> list[dict]:
+    """返回 ingest_sources 清单条目；空目录自动跳过。
+
+    cfg=None 时读 config.json；input_dir_name 用于覆盖单个输入根的输入子目录
+    （config.json inputs.roots[].input_dir）。旧调用 discover_inputs(root) 行为不变。
+    """
+    cfg = cfg or load_input_config()
+    input_dir = input_dir_name if input_dir_name is not None else cfg["input_dir"]
+    names = cfg["dir_names"]
     entries: list[dict] = []
 
-    for d in _find_moect_exports(repo_root):
+    for d in _find_moect_exports(repo_root, input_dir, names["wechat_export"][0]):
         entries.append({"kind": "wechat_fav", "target": str(d)})
 
     if not repo_root.is_dir():
         return entries
 
-    for kind, dirname in INPUT_DIR_NAMES.items():
-        d = repo_root / "00-输入" / dirname
-        if not d.is_dir():
+    base = repo_root / input_dir
+    for kind in ("obsidian", "report", "image", "wps"):
+        d = _first_existing(base, names[kind])
+        if d is None:
             continue
         if kind == "obsidian":
             if any(p.is_file() and p.suffix == ".md" for p in d.rglob("*.md")):
@@ -114,27 +166,47 @@ def discover_inputs(repo_root: Path) -> list[dict]:
             if _has_relevant_file(d, WPS_DIR_EXTS):
                 entries.append({"kind": "wps", "target": str(d)})
 
-    entries.extend(_find_web_links(repo_root))
+    entries.extend(_find_web_links(repo_root, input_dir, names["web"][0]))
     return entries
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="一键收网：扫描输入源并入库（默认 dry-run）")
-    ap.add_argument("--repo-root", default=r"F:\本地仓库", help="本地仓库根目录")
+    ap.add_argument("--repo-root", default=None,
+                    help="单个输入根（显式传入时覆盖 config.json inputs.roots）")
+    ap.add_argument("--config", default=str(CONFIG_PATH), help="配置文件路径")
     ap.add_argument("--db", default=str(ROOT / "config" / "state" / "catalog.sqlite3"))
     ap.add_argument("--note-dir", default=str(ROOT / "generic-kb"))
     ap.add_argument("--apply", action="store_true", help="真正入库（默认只 dry-run 预览）")
     ap.add_argument("--no-enrich", action="store_true", help="跳过公众号正文自动补抓")
     args = ap.parse_args()
 
-    repo = Path(args.repo_root)
-    if not repo.is_dir():
-        print(f"[停止] 仓库根目录不存在：{repo}")
+    cfg = load_input_config(Path(args.config))
+    if args.repo_root:
+        roots = [{"path": args.repo_root, "input_dir": cfg["input_dir"]}]
+    else:
+        roots = cfg["roots"]
+
+    entries: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    valid_roots = 0
+    for root_cfg in roots:
+        repo = Path(root_cfg.get("path", ""))
+        if not repo.is_dir():
+            print(f"[跳过] 输入根不存在：{repo}")
+            continue
+        valid_roots += 1
+        for entry in discover_inputs(repo, cfg, root_cfg.get("input_dir")):
+            key = (entry["kind"], entry["target"])
+            if key not in seen:
+                seen.add(key)
+                entries.append(entry)
+    if roots and not valid_roots:
+        print(f"[停止] 所有输入根均不存在：{[r.get('path') for r in roots]}")
         return 2
 
-    entries = discover_inputs(repo)
     if not entries:
-        print(f"[完成] 未发现任何新输入源（{repo}）")
+        print("[完成] 未发现任何新输入源")
         return 0
 
     print(f"发现 {len(entries)} 个输入源：")

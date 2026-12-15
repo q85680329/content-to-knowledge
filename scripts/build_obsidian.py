@@ -39,14 +39,32 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import build_kb as bk  # noqa: E402  复用唯一分类/证据口径
 
-# 可用环境变量 OBSIDIAN_VAULT 指向真正的 vault 根目录（如 F:\Obsidian仓库）。
-# 生成器不碰 .obsidian/ 里的用户配置，只写自己的目录与首页/Bases。
-VAULT = Path(os.environ.get("OBSIDIAN_VAULT") or (ROOT / "obsidian-vault"))
-COLLECT = VAULT / "01-收藏"
-PENDING = VAULT / "02-待判断"
-NAV = VAULT / "00-导航"
-BRIEF = VAULT / "03-简报"
-ARCHIVE = VAULT / "98-已归档"
+# R203：vault 根目录单一来源 = config.json inputs.vault（默认 F:\Obsidian仓库）。
+# 环境变量 OBSIDIAN_VAULT 仅作临时覆盖（测试/老用法）；再退回项目内 obsidian-vault。
+# 生成器只写自己的镜像区与首页/Bases，绝不碰用户输入区（00-收件箱）与 .obsidian 用户配置。
+def resolve_vault() -> Path:
+    env = os.environ.get("OBSIDIAN_VAULT")
+    if env:
+        return Path(env)
+    try:
+        cfg = json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+        vault = (cfg.get("inputs") or {}).get("vault")
+        if vault:
+            return Path(vault)
+    except (OSError, ValueError):
+        pass
+    return ROOT / "obsidian-vault"
+
+
+VAULT = resolve_vault()
+# R200 骨架：00-收件箱（用户写）/ 10-知识库（程序镜像）/ 90-模板 / 99-附件。
+# 镜像内容全部落 10-知识库/，与用户输入区物理隔离。
+MIRROR = VAULT / "10-知识库"
+COLLECT = MIRROR / "01-收藏"
+PENDING = MIRROR / "02-待判断"
+NAV = MIRROR / "00-导航"
+BRIEF = MIRROR / "03-简报"
+ARCHIVE = MIRROR / "98-已归档"
 ATTACH = VAULT / "99-附件"
 
 AUTO_BEGIN = "<!-- AUTO: BEGIN · 由 build_obsidian.py 生成，请勿手改 -->"
@@ -70,6 +88,51 @@ def safe_name(text: str, limit: int = 44) -> str:
     s = _BAD.sub(" ", text or "").strip()
     s = re.sub(r"\s+", " ", s)
     return (s[:limit] or "无标题").strip()
+
+
+# R206：标题尾部的话题标签/账号提及（#xxx、@xxx，可紧贴汉字）是人读噪音，
+# 从文件名与大标题剥离；仅剥尾部，开头 #（如「#这个杀手不太冷」）是正文保留。
+# 两个分支：\s[#@]…（空白分隔）与 [#@]…（紧贴汉字）；纯词（加油～）绝不剥。
+_TRAILING_TAG_RE = re.compile(r"\s[#@][^\s#@]+$|[#@][^\s#@]+$")
+
+
+def clean_title(title: str) -> str:
+    """剥离标题尾部的 #话题标签 与 @账号提及，返回干净标题。
+
+    全部被剥光时（如整条标题就是一串标签「#fifa23」）兜底返回原标题。
+    """
+    s = (title or "").strip()
+    while True:
+        m = _TRAILING_TAG_RE.search(s)
+        if not m:
+            break
+        s = s[: m.start()].rstrip()
+    return s or (title or "").strip() or "无标题"
+
+
+def display_title(title: str) -> str:
+    """R208：H1 显示层净化——clean_title 之后若整条仍是标签串（每个非空白
+    token 都以 # 开头，如「#A#B #C」），转成「A · B · C」可读形式。
+    文件名不走这里（safe_name(clean_title) 已够读，改动会引发大规模重命名）；
+    frontmatter title 也不走这里（保留原始标题，搜索语义不变）。
+    """
+    s = clean_title(title)
+    tokens = [t for t in s.split() if t]
+    if tokens and all(t.startswith("#") for t in tokens):
+        parts = re.findall(r"#([^\s#]+)", s)
+        if parts:
+            return " · ".join(parts)
+    return s
+
+
+def unique_filename(fname: str, no: str, used: set[str]) -> str:
+    """R206：文件名去序号后，重名标题追加 (编号) 后缀消歧，保持 vault 全局唯一。"""
+    if fname not in used:
+        used.add(fname)
+        return fname
+    dedup = safe_name(f"{fname[:-3]} ({no})", limit=60) + ".md"
+    used.add(dedup)
+    return dedup
 
 
 def image_ext_of(url: str) -> str:
@@ -118,16 +181,20 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
                link_index: dict[str, str], faith: str) -> tuple[str, str, list[str]]:
     """返回 (文件名, 完整正文, 图片 URL 列表)。"""
     title = (row.get("title") or "").strip() or "无标题"
+    clean = clean_title(title)
     show_derived = not extra.get("no_verifiable_body")
     media = row.get("media_kind") or ""
     status = ("待复核" if no.startswith("29-") else
               "弃权待判断" if no.startswith("30-") else "已入库")
 
     raw_tags = list(row.get("tags") or [])
-    # 2026-12-13 B站接入：load_rows 不带 platform 字段，按 uid 前缀判平台
-    # （uid 格式在采集侧固定：douyin:<id> / bilibili:<bvid>）。
-    platform_tag = ("收藏/B站" if str(row.get("uid") or "").startswith("bilibili:")
-                    else "收藏/抖音")
+    # 2026-12-13 B站 / R203 微信收藏接入：load_rows 不带 platform 字段，
+    # 按 uid 前缀判平台（采集侧固定：douyin: / bilibili: / wechatfav:）。
+    # R203 前微信 315 条会被默认分支误标成「收藏/抖音」，平台视图全错。
+    _uid = str(row.get("uid") or "")
+    platform_tag = ("收藏/B站" if _uid.startswith("bilibili:") else
+                    "收藏/微信" if _uid.startswith("wechatfav:") else
+                    "收藏/抖音")
     tags = [platform_tag, f"领域/{tagify(domain)}", f"状态/{tagify(status)}"]
     for t in raw_tags[:12]:
         cleaned = tagify(t)
@@ -157,7 +224,7 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
         "",
     ]
 
-    body: list[str] = [f"# {title}", ""]
+    body: list[str] = [f"# {display_title(title)}", ""]
     lead = (extra.get("summary") or "").strip()
     if show_derived and lead:
         body += ["> [!abstract] 一句话", *md_quote(lead).splitlines(), ""]
@@ -223,6 +290,32 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
                 body.append(f"| {name} | {use} |")
             body.append("")
 
+    # load_content 的 images 只放 image_urls；封面在 cover_url。ima 卷里
+    # 两者都会出现，vault 也要一起带上，否则弃权图文条目只剩一堆 OCR 文字。
+    images = list(extra.get("images") or [])
+    cover = (extra.get("cover_url") or "").strip()
+    if cover and cover not in images:
+        images.insert(0, cover)
+
+    def image_block(uncollapsed: bool) -> list[str]:
+        # 本地化前先保留原 URL；download_obsidian_images.py 会替换为 ![[...]]
+        lines = ["## 图片", ""] if uncollapsed else \
+            [f"> [!example]- 原图（{len(images)} 张，点击展开）"]
+        for i, url in enumerate(images, 1):
+            local = local_image_of(url)
+            # 已本地化就写 Obsidian 原生链接；否则保留 CDN URL，等下载脚本替换。
+            # 这样增量重跑不会把本地链接改回过期 CDN。
+            lines.append(f"![[images/{local.name}]]" if local.exists()
+                         else f"![图 {i}]({url})")
+        lines.append("")
+        return lines
+
+    # R208：图文类（media_kind=image）的图片本体就是内容，内联不折叠、
+    # 放在 OCR 文字墙之前；视频/文章维持折叠原图在文末，不占版面。
+    is_gallery = row.get("media_kind") == "image"
+    if is_gallery and images:
+        body += image_block(True)
+
     # 口播原文：折叠 callout，默认不占版面，需要时点开
     text = (extra.get("text") or "").strip()
     if text:
@@ -232,22 +325,8 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
         body += [f"> [!note]- 画面文字（{len(ocr)} 字，点击展开）",
                  *md_quote(ocr).splitlines(), ""]
 
-    # load_content 的 images 只放 image_urls；封面在 cover_url。ima 卷里
-    # 两者都会出现，vault 也要一起带上，否则弃权图文条目只剩一堆 OCR 文字。
-    images = list(extra.get("images") or [])
-    cover = (extra.get("cover_url") or "").strip()
-    if cover and cover not in images:
-        images.insert(0, cover)
-    if images:
-        # 本地化前先保留原 URL；download_obsidian_images.py 会替换为 ![[...]]
-        body += [f"> [!example]- 原图（{len(images)} 张，点击展开）"]
-        for i, url in enumerate(images, 1):
-            local = local_image_of(url)
-            # 已本地化就写 Obsidian 原生链接；否则保留 CDN URL，等下载脚本替换。
-            # 这样增量重跑不会把本地链接改回过期 CDN。
-            body.append(f"![[images/{local.name}]]" if local.exists()
-                        else f"![图 {i}]({url})")
-        body.append("")
+    if not is_gallery and images:
+        body += image_block(False)
 
     # bk.plan() 已把相关条目按稳定编号注入 extra["related"]（每项带 no/title）
     related = extra.get("related") or []
@@ -269,7 +348,9 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     digest = content_fingerprint(auto)
     head = "\n".join(fm).replace("content_hash: PLACEHOLDER",
                                  f"content_hash: {digest}")
-    filename = safe_name(f"{no} {title}") + ".md"
+    # R206：文件名不带序号——编号锚点放 frontmatter aliases 与 no/seq 属性，
+    # 双链 [[编号|标题]] 靠 alias 解析，标题重名由 unique_filename 消歧。
+    filename = safe_name(clean) + ".md"
     full = f"{head}\n{AUTO_BEGIN}\n{auto}\n{AUTO_END}\n{USER_BEGIN}{USER_DEFAULT}{USER_END}\n"
     return filename, full, images
 
@@ -300,9 +381,11 @@ def write_bases(folder_stats: Counter) -> None:
     # 改成抖音 OR B站，并加两个平台专属视图（借鉴 CreatorHub 平台能力矩阵）。
     filters = ('filters:\n  or:\n'
                '    - \'file.hasTag("收藏/抖音")\'\n'
-               '    - \'file.hasTag("收藏/B站")\'\n')
+               '    - \'file.hasTag("收藏/B站")\'\n'
+               '    - \'file.hasTag("收藏/微信")\'\n')
     douyin_filter = 'filters:\n  and:\n    - \'file.hasTag("收藏/抖音")\'\n'
     bili_filter = 'filters:\n  and:\n    - \'file.hasTag("收藏/B站")\'\n'
+    wx_filter = 'filters:\n  and:\n    - \'file.hasTag("收藏/微信")\'\n'
     common = (
         "properties:\n"
         "  domain:\n    displayName: 领域\n"
@@ -311,35 +394,42 @@ def write_bases(folder_stats: Counter) -> None:
         "  faith:\n    displayName: 忠实度\n"
         "  collected:\n    displayName: 收藏于\n"
         "  no:\n    displayName: 编号\n"
+        "  seq:\n    displayName: 序号\n"
     )
     (NAV / "全部收藏.base").write_text(
         filters + common + "views:\n"
         "  - type: table\n    name: 全部收藏\n"
-        "    order: [file.name, domain, author, status, faith, collected, no]\n"
+        "    order: [seq, domain, author, status, faith, collected, no]\n"
         "    groupBy:\n      property: domain\n      direction: ASC\n",
         encoding="utf-8")
     (NAV / "待复核.base").write_text(
         filters + common + "views:\n"
         "  - type: table\n    name: 待复核\n"
         "    filters:\n      and:\n        - 'status == \"待复核\"'\n"
-        "    order: [file.name, domain, author, faith, no]\n",
+        "    order: [seq, domain, author, faith, no]\n",
         encoding="utf-8")
     (NAV / "弃权待判断.base").write_text(
         filters + common + "views:\n"
         "  - type: table\n    name: 弃权待判断\n"
         "    filters:\n      and:\n        - 'status == \"弃权待判断\"'\n"
-        "    order: [file.name, domain, author, faith, no]\n",
+        "    order: [seq, domain, author, faith, no]\n",
         encoding="utf-8")
     (NAV / "抖音收藏.base").write_text(
         douyin_filter + common + "views:\n"
         "  - type: table\n    name: 抖音收藏\n"
-        "    order: [file.name, domain, author, status, faith, collected, no]\n"
+        "    order: [seq, domain, author, status, faith, collected, no]\n"
         "    groupBy:\n      property: domain\n      direction: ASC\n",
         encoding="utf-8")
     (NAV / "B站收藏.base").write_text(
         bili_filter + common + "views:\n"
         "  - type: table\n    name: B站收藏\n"
-        "    order: [file.name, domain, author, status, faith, collected, no]\n"
+        "    order: [seq, domain, author, status, faith, collected, no]\n"
+        "    groupBy:\n      property: domain\n      direction: ASC\n",
+        encoding="utf-8")
+    (NAV / "微信收藏.base").write_text(
+        wx_filter + common + "views:\n"
+        "  - type: table\n    name: 微信收藏\n"
+        "    order: [seq, domain, author, status, faith, collected, no]\n"
         "    groupBy:\n      property: domain\n      direction: ASC\n",
         encoding="utf-8")
 
@@ -350,7 +440,7 @@ def write_bases(folder_stats: Counter) -> None:
         f"生成于 {datetime.now():%Y-%m-%d %H:%M}　共 {sum(folder_stats.values())} 条\n\n"
         "- [[全部收藏.base|全部收藏]] · [[待复核.base|待复核]] · "
         "[[弃权待判断.base|弃权待判断]]\n"
-        "- 按平台：[[抖音收藏.base|抖音]] · [[B站收藏.base|B站]]\n"
+        "- 按平台：[[抖音收藏.base|抖音]] · [[B站收藏.base|B站]] · [[微信收藏.base|微信]]\n"
         "- 每条笔记顶部的「我的笔记」区不会被程序覆盖，放心手写。\n\n"
         "## 领域\n" + (domains or "- （暂无）") + "\n\n"
         "## 使用约定\n"
@@ -361,26 +451,38 @@ def write_bases(folder_stats: Counter) -> None:
 
 
 def write_obsidian_config() -> None:
+    """只在用户 vault 缺少配置时补一份默认，绝不覆盖已存在的主题/布局设置。
+
+    R203 前这里无条件写三个 json，会把用户选的 Blue Topaz 主题、workspace、
+    core-plugins 全冲掉——vault 是用户的个人空间，程序只能新增不能改。
+    """
     cfg = VAULT / ".obsidian"
     cfg.mkdir(parents=True, exist_ok=True)
-    (cfg / "app.json").write_text(json.dumps({
-        "attachmentFolderPath": "99-附件",
-        "newLinkFormat": "relative",
-        "useMarkdownLinks": False,
-        "alwaysUpdateLinks": True,
-        "showUnsupportedFiles": False,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
-    (cfg / "core-plugins.json").write_text(json.dumps({
-        "file-explorer": True, "global-search": True, "switcher": True,
-        "graph": True, "backlink": True, "outgoing-link": True,
-        "tag-pane": True, "properties": True, "page-preview": True,
-        "note-composer": True, "command-palette": True, "editor-status": True,
-        "bases": True, "bookmarks": True, "outline": True, "word-count": True,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
-    (cfg / "appearance.json").write_text(json.dumps({
-        "accentColor": "", "theme": "obsidian", "showInlineTitle": False,
-        "readableLineLength": True,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    defaults = {
+        "app.json": {
+            "attachmentFolderPath": "99-附件",
+            "newLinkFormat": "relative",
+            "useMarkdownLinks": False,
+            "alwaysUpdateLinks": True,
+            "showUnsupportedFiles": False,
+        },
+        "core-plugins.json": {
+            "file-explorer": True, "global-search": True, "switcher": True,
+            "graph": True, "backlink": True, "outgoing-link": True,
+            "tag-pane": True, "properties": True, "page-preview": True,
+            "note-composer": True, "command-palette": True, "editor-status": True,
+            "bases": True, "bookmarks": True, "outline": True, "word-count": True,
+        },
+        "appearance.json": {
+            "accentColor": "", "theme": "obsidian", "showInlineTitle": False,
+            "readableLineLength": True,
+        },
+    }
+    for name, payload in defaults.items():
+        path = cfg / name
+        if path.exists():
+            continue  # 用户已有配置（主题/工作区/插件开关）——原样保留
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def copy_briefings() -> None:
@@ -434,50 +536,57 @@ def main() -> int:
         "select uid, coalesce(faith_status,'') from summaries")}
     conn.close()
 
-    # 先建 编号 → 文件名 映射，供 [[双链]] 使用
-    link_index: dict[str, str] = {}
+    # R206：先确定本轮实际会写入的条目（--limit 生效），双链只指向这些，
+    # 小样模式不再产生指向未生成笔记的悬空链接（此前会诱使 Obsidian 在
+    # vault 根目录创建 0 字节空文件）。
+    planned: list[tuple] = []
     for folder in folders:
-        for row, _extra in folder.entries:
+        for row, extra in folder.entries:
+            if args.limit and len(planned) >= args.limit:
+                break
             no = f"{folder.slot:02d}-{row['seq']:04d}"
-            link_index[no] = safe_name(f"{no} {row.get('title') or ''}")
+            planned.append((folder, row, extra, no))
+
+    # R206：双链目标 = 编号（frontmatter aliases 解析），不再拼「编号 标题」文件名。
+    link_index: dict[str, str] = {}
+    for _folder, _row, _extra, no in planned:
+        link_index[no] = no
 
     stats: Counter = Counter()
+    used: set[str] = set()
     manifest: list[dict] = []
     created = updated = skipped = 0
-    for folder in folders:
+    for folder, row, extra, no in planned:
         domain = folder.title
         base = PENDING if folder.slot in STATUS_SLOTS else COLLECT
         dest_dir = base / tagify(domain)
-        for row, extra in folder.entries:
-            if args.limit and sum(stats.values()) >= args.limit:
-                break
-            no = f"{folder.slot:02d}-{row['seq']:04d}"
-            fname, full, images = build_note(
-                row, extra, no, domain, link_index, faith_map.get(row["uid"], ""))
-            path = dest_dir / fname
-            if args.incremental and path.exists():
-                old = path.read_text(encoding="utf-8", errors="ignore")
-                h = re.search(r"^content_hash:\s*(\S+)", old, re.M)
-                new_h = re.search(r"^content_hash:\s*(\S+)", full, re.M)
-                if h and new_h and h.group(1) == new_h.group(1):
-                    skipped += 1
-                    stats[domain] += 1
-                    continue
-            was = path.exists()
-            changed = write_user_preserved(path, full)
-            if not changed:
+        fname, full, images = build_note(
+            row, extra, no, domain, link_index, faith_map.get(row["uid"], ""))
+        fname = unique_filename(fname, no, used)
+        path = dest_dir / fname
+        if args.incremental and path.exists():
+            old = path.read_text(encoding="utf-8", errors="ignore")
+            h = re.search(r"^content_hash:\s*(\S+)", old, re.M)
+            new_h = re.search(r"^content_hash:\s*(\S+)", full, re.M)
+            if h and new_h and h.group(1) == new_h.group(1):
                 skipped += 1
-            elif was:
-                updated += 1
-            else:
-                created += 1
-            stats[domain] += 1
-            if images:
-                manifest.append({
-                    "note": str(path.relative_to(VAULT)).replace("\\", "/"),
-                    "no": no,
-                    "urls": images,
-                })
+                stats[domain] += 1
+                continue
+        was = path.exists()
+        changed = write_user_preserved(path, full)
+        if not changed:
+            skipped += 1
+        elif was:
+            updated += 1
+        else:
+            created += 1
+        stats[domain] += 1
+        if images:
+            manifest.append({
+                "note": str(path.relative_to(VAULT)).replace("\\", "/"),
+                "no": no,
+                "urls": images,
+            })
 
     # manifest 必须以「vault 实际引用的图」为准。扫 ima-export 会漏掉
     # 被 MAX_EMBED 截掉的图、也会带进不在 vault 里的图；扫刚生成的笔记最准。

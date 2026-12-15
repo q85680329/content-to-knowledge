@@ -2705,7 +2705,7 @@ def check_r35_render(conn) -> None:
     check(
         "Q151 控制台页签分组不破坏遍历：按钮/清单/section 三者集合一致（2026-12-12）",
         tab_buttons == all_tabs == tab_sections
-        and len(tab_buttons) == 14
+        and len(tab_buttons) == 17  # R202 +topics/unclassified/nightly
         and panel.count('class="tab-group"') == 3
         and '<a class="skip-link" href="#tabNav"' in panel
         and 'id="tabNav"' in panel
@@ -3851,6 +3851,95 @@ def check_r35_render(conn) -> None:
         and "dry-run 已连库查重" in _is199,
         "dry-run 预览曾把已入库条目计入成功（实测预览 386 vs 实跑新增 220）；"
         "修复后 dry-run 用只读连接查重，口径与实跑一致；库打不开时降级预览不阻塞。",
+    )
+    # R200：vault 落位 F:\Obsidian仓库 + 收件箱目录名/扫描根全部配置化。
+    import json as _json200
+    _cfg200 = _json200.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+    _inputs200 = _cfg200.get("inputs", {})
+    check(
+        "Q200 收件箱配置化：vault 入扫描根 + 目录名在 config + 只读扫描不搬移",
+        "def load_input_config" in _ci196
+        and 'ap.add_argument("--config"' in _ci196
+        and "cfg[\"roots\"]" in _ci196
+        and "shutil" not in _ci196 and ".unlink(" not in _ci196
+        and ".rename(" not in _ci196
+        and len(_inputs200.get("roots", [])) >= 2
+        and any("Obsidian" in str(r.get("path", ""))
+                and r.get("input_dir") == "." for r in _inputs200.get("roots", []))
+        and "00-收件箱" in _inputs200.get("dir_names", {}).get("obsidian", [])
+        and "Obsidian收件箱" in _inputs200.get("dir_names", {}).get("obsidian", []),
+        "R200 前扫描根与目录名写死在 collect_inputs.py，vault 落位 F:\\Obsidian仓库 后"
+        "收件箱扫不到；现由 config.json inputs 段提供，代码仅在配置损坏时兜底；"
+        "仍保持只读扫描，绝不移动/重命名/删除个人目录文件。",
+    )
+    # R203：vault 落位 F:\Obsidian仓库 + 镜像区归 10-知识库 + 用户配置不覆盖。
+    import json as _json203
+    _cfg203 = _json203.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+    _bo203 = (ROOT / "scripts" / "build_obsidian.py").read_text(encoding="utf-8")
+    _di203 = (ROOT / "scripts" / "download_obsidian_images.py").read_text(encoding="utf-8")
+    check(
+        "Q203 Obsidian 镜像：config 单一 vault 源 + 镜像归 10-知识库 + 不覆盖用户配置/收件箱",
+        str(_cfg203.get("inputs", {}).get("vault", "")).endswith("Obsidian仓库")
+        and "def resolve_vault" in _bo203 and "inputs" in _bo203
+        and 'MIRROR = VAULT / "10-知识库"' in _bo203
+        and 'COLLECT = MIRROR / "01-收藏"' in _bo203
+        and "def resolve_vault" in _di203  # 图片与笔记同一 vault，不分叉
+        and "if path.exists():" in _bo203 and "continue  # 用户已有配置" in _bo203
+        and "收藏/微信" in _bo203         and 'wx_filter' in _bo203
+        and 'VAULT / "00-收件箱"' not in _bo203,  # 程序绝不写用户输入区
+        "R203 前 build_obsidian 默认写项目内 obsidian-vault、目录名与 R200 骨架不一致，"
+        "并把用户主题/插件配置无条件覆盖；微信收藏还会误标成抖音。"
+        "现由 config.inputs.vault 单一来源，镜像区限 10-知识库，用户收件箱与 .obsidian 只读。",
+    )
+    # R206：文件名去序号 + alias 双链 + 重名消歧 + 小样不悬空。
+    _bo206 = (ROOT / "scripts" / "build_obsidian.py").read_text(encoding="utf-8")
+    check(
+        "Q206 文件名去序号：clean_title 剥尾部标签 + [[编号|标题]] alias 双链 + 重名消歧 + planned 索引防悬空",
+        "def clean_title" in _bo206
+        and r"\s[#@][^\s#@]+$|[#@][^\s#@]+$" in _bo206  # 纯词不剥，防整串剥光
+        and 'filename = safe_name(clean) + ".md"' in _bo206
+        and "def unique_filename" in _bo206
+        and "fname = unique_filename(fname, no, used)" in _bo206
+        and "link_index[no] = no" in _bo206          # 双链目标 = alias 编号
+        and "planned: list[tuple] = []" in _bo206    # 小样只索引实际写入条目
+        and _bo206.count("order: [seq,") == 6        # Bases 六视图按序号列打头
+        and "file.name, domain" not in _bo206,
+        "R206 前 vault 文件名是「编号+截断标题」（69% 标题自带 #标签，树里不可读），"
+        "双链按全量条目建索引导致小样模式产生悬空链接（用户 vault 根目录被 Obsidian "
+        "写入 0 字节空文件）。现文件名=去尾部标签的干净标题（重名追加编号消歧），"
+        "编号锚点移入 frontmatter aliases/no/seq，双链 [[编号|标题]] 靠 alias 解析，"
+        "Bases 列序以 seq 打头，双链只指向本轮实际写入的条目。frontmatter 的 title "
+        "保留原始标题不变形，搜索语义不变。",
+    )
+    # R208：图文类笔记图片内联不折叠 + 纯标签标题 H1 可读化。
+    _bo208 = (ROOT / "scripts" / "build_obsidian.py").read_text(encoding="utf-8")
+    check(
+        "Q208 图文排版：media=image 图片内联「## 图片」在 OCR 前 + 纯标签标题 H1 转可读",
+        "def display_title" in _bo208
+        and 'body: list[str] = [f"# {display_title(title)}", ""]' in _bo208
+        and 'is_gallery = row.get("media_kind") == "image"' in _bo208
+        and 'lines = ["## 图片", ""] if uncollapsed else' in _bo208
+        and "if is_gallery and images:" in _bo208
+        and "if not is_gallery and images:" in _bo208
+        and "![IMAGE]" in _bo208,  # 指纹归一图片链接的旧行为仍在，增量不误判
+        "R208 前图文类收藏的图片本体折叠在 [!example] callout 且排在 OCR 文字墙"
+        "之后（打开笔记先见文字墙，图反而隐藏），纯标签标题 H1 是一串 # 号。"
+        "现 media=image 内联「## 图片」置于 OCR 前，其余类型维持文末折叠；"
+        "整条由标签组成的标题 H1 转为「A · B · C」，文件名与 frontmatter title "
+        "不变（避免大规模重命名与搜索语义漂移）。",
+    )
+    # R208b：下载脚本以 vault 实际嵌入为准收割 manifest 漏网 URL（注册口径
+    # 漏掉的 cover/关键帧曾以 CDN 形式残留 307 篇）。
+    _di208 = (ROOT / "scripts" / "download_obsidian_images.py").read_text(encoding="utf-8")
+    check(
+        "Q208b 图片自愈收割：下载脚本扫 vault 实际嵌入补齐 manifest 漏网 URL",
+        "manifest 漏网收割" in _di208
+        and "url_re.findall(auto)" in _di208
+        and "u not in status and u not in urls" in _di208
+        and _di208.count('url_re = re.compile') == 1,  # 单一来源，不双定义
+        "R208b 前 download_obsidian_images 只认 manifest.all_urls，注册口径漏网的"
+        "封面/关键帧以 CDN 形式残留（实测 307 篇、416 张）。现每次运行先扫 vault "
+        "AUTO 区实际图片嵌入，漏网 URL 自动并入下载与改写队列，自愈不再依赖注册完整性。",
     )
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(

@@ -154,12 +154,12 @@ def write_report(results: list[dict], *, dry_run: bool) -> tuple[Path, Path]:
 def print_schtasks() -> int:
     """打印注册 Windows 登录自启的任务计划命令（不直接改系统）。"""
     script = ROOT / "scripts" / "nightly_maintenance.py"
-    cmd = (f'schtasks /Create /TN "KB-NightlyMaintenance" /SC ONLOGON '
+    cmd = (f'schtasks /Create /TN "DouyinKB_NightlyMaintenance" /SC ONLOGON '
            f'/DELAY 0003:00 /TR "\'{PYTHON}\' \'{script}\'" /F')
     print("以管理员/当前用户身份运行以下命令即可挂开机自启：\n")
     print(cmd)
-    print("\n删除自启：schtasks /Delete /TN \"KB-NightlyMaintenance\" /F")
-    print("立即试跑：schtasks /Run /TN \"KB-NightlyMaintenance\"")
+    print("\n删除自启：schtasks /Delete /TN \"DouyinKB_NightlyMaintenance\" /F")
+    print("立即试跑：schtasks /Run /TN \"DouyinKB_NightlyMaintenance\"")
     return 0
 
 

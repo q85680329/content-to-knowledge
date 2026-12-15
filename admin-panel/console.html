@@ -1391,6 +1391,9 @@
       <button class="tab" role="tab" data-tab="search" aria-selected="false" aria-controls="view-search">搜索</button>
       <button class="tab" role="tab" data-tab="preview" aria-selected="false" aria-controls="view-preview">卷预览</button>
       <button class="tab" role="tab" data-tab="reconcile" aria-selected="false" aria-controls="view-reconcile">ima 对账</button>
+      <button class="tab" role="tab" data-tab="topics" aria-selected="false" aria-controls="view-topics">主题</button>
+      <button class="tab" role="tab" data-tab="unclassified" aria-selected="false" aria-controls="view-unclassified">待归类<span class="count" id="tabUnclassifiedCount"></span></button>
+      <button class="tab" role="tab" data-tab="nightly" aria-selected="false" aria-controls="view-nightly">维护</button>
     </nav>
     <div class="side-foot"><kbd>Ctrl</kbd><kbd>K</kbd><span>快速跳转到任意页</span><a href="/gold" target="_blank" style="color:var(--accent);text-decoration:none">金标准盲标 ↗</a><button class="icon-btn gear-btn" id="btnAppearance" title="外观设置" aria-label="外观设置"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h0a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55h0a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v0a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/></svg></button></div>
   </aside>
@@ -1628,6 +1631,25 @@
     </div>
     <div id="rcInfo" class="hint" style="padding:0 18px 8px"></div>
     <div id="rcBox"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="view-topics" role="tabpanel" hidden>
+    <div class="sec-title">主题索引 <span class="hint" id="topicsInfo"></span></div>
+    <div class="hint" style="padding:0 18px 8px">长期主题索引（topics 表），与领域夹互补：一条内容可挂多主题</div>
+    <div id="topicsBox"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="view-unclassified" role="tabpanel" hidden>
+    <div class="sec-title">待归类看板 <span class="hint" id="uncInfo"></span></div>
+    <div class="hint" style="padding:0 18px 8px">领域判不出但内容是干货的条目，暂存 Obsidian「02-待判断/待归类」，与 vault 同源；补上领域词重判后即离开</div>
+    <div id="uncBox"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="view-nightly" role="tabpanel" hidden>
+    <div class="sec-title">夜间维护报告 <span class="hint" id="nightlyInfo"></span></div>
+    <div id="nightlyBox"><div class="empty">加载中…</div></div>
+    <div class="sec-title">报告全文</div>
+    <div id="nightlyMd" class="hint" style="white-space:pre-wrap;padding:0 18px"></div>
   </section>
 
   </div>
@@ -3279,7 +3301,8 @@ async function loadOps() {
 // search 曾在按钮里存在却漏进清单——点「搜索」时 view-search 的 hidden 不会被清掉，
 // 页面空白（2026-12-12 实测）。清单必须与页签按钮一一对应。
 const ALL_TABS = ['today', 'overview', 'search', 'quality', 'health', 'timeline',
-                  'review', 'log', 'alert', 'dead', 'ops', 'preview', 'judge', 'reconcile'];
+                  'review', 'log', 'alert', 'dead', 'ops', 'preview', 'judge', 'reconcile',
+                  'topics', 'unclassified', 'nightly'];
 
 /* Obsidian 式页头文案（R80）：标题与侧栏页签名一致，说明一句话讲清
    这页是干嘛的。新增页签时必须在这里补一行，否则页头显示上一页的内容。 */
@@ -3298,6 +3321,9 @@ const PAGE_HEAD = {
   search:    ['搜索', '全库全文检索，回车跳转第一条'],
   preview:   ['卷预览', '知识库交付后的最终样子（只读）'],
   reconcile: ['ima 对账', '库内台账与 ima 云端实际的差集'],
+  topics:    ['主题浏览', '长期主题索引，与领域夹互补的一条内容多主题视图'],
+  unclassified: ['待归类', '领域判不出的干货条目，暂存待人工或模型重判'],
+  nightly:   ['维护报告', '夜间编排（收网→重试→备份→轮转）的运行结果'],
 };
 
 function renderPageHead(tab) {
@@ -3337,6 +3363,9 @@ function switchTab(tab, silent) {
     if (f && !f.src) f.src = f.dataset.src;
   }
   if (tab === 'reconcile') loadReconcile();
+  if (tab === 'topics') loadTopics();
+  if (tab === 'unclassified') loadUnclassified();
+  if (tab === 'nightly') loadNightly();
 }
 
 $$('.tab').forEach(t => t.addEventListener('click', () => switchTab(t.dataset.tab)));
@@ -3395,6 +3424,75 @@ async function loadReconcile(refresh) {
 }
 $('#rcReload').addEventListener('click', () => loadReconcile(false));
 $('#rcRefresh').addEventListener('click', () => loadReconcile(true));
+
+/* R202：主题浏览 / 待归类看板 / 维护报告（只读本机 API，与 Obsidian 同源） */
+async function loadTopics() {
+  const box = $('#topicsBox'), info = $('#topicsInfo');
+  try {
+    const j = await getJSON('/api/topics', 15000);
+    info.textContent = '共 ' + (j.total || 0) + ' 个主题';
+    box.innerHTML = (j.topics || []).map(t =>
+      '<div class="rc-row"><b>' + esc(t.name) + '</b> <span class="hint">'
+      + (t.count || 0) + ' 条</span>'
+      + (t.desc ? '<div class="hint">' + esc(t.desc) + '</div>' : '')
+      + ((t.items || []).length
+        ? '<div style="margin-top:6px;font-size:13px;line-height:1.7">'
+          + t.items.slice(0, 8).map(i => '· ' + esc(i.title || '')).join('<br>')
+          + '</div>' : '')
+      + '</div>').join('')
+      || '<div class="empty">还没有主题数据</div>';
+  } catch (e) {
+    info.textContent = '';
+    box.innerHTML = '<div class="empty">加载失败：' + esc(e.message) + '</div>';
+  }
+}
+
+async function loadUnclassified() {
+  const box = $('#uncBox'), info = $('#uncInfo');
+  try {
+    const j = await getJSON('/api/unclassified', 15000);
+    info.textContent = '共 ' + (j.total || 0) + ' 条 · ' + (j.dir || '');
+    const badge = $('#tabUnclassifiedCount');
+    if (badge) badge.textContent = j.total ? String(j.total) : '';
+    box.innerHTML = (j.rows || []).length
+      ? j.rows.map(r =>
+          '<div class="rc-row"><b>' + esc(String(r.title || '').slice(0, 60)) + '</b>'
+          + '<div class="hint">' + esc(r.no || '') + (r.author ? ' · ' + esc(r.author) : '')
+          + (r.source ? ' · <a href="' + esc(r.source) + '" target="_blank" rel="noopener">原文 ↗</a>' : '')
+          + '</div></div>').join('')
+      : '<div class="empty">没有待归类条目，分类都在正轨上 👍</div>';
+  } catch (e) {
+    info.textContent = '';
+    box.innerHTML = '<div class="empty">加载失败：' + esc(e.message) + '</div>';
+  }
+}
+
+async function loadNightly() {
+  const box = $('#nightlyBox'), md = $('#nightlyMd'), info = $('#nightlyInfo');
+  try {
+    const j = await getJSON('/api/nightly', 15000);
+    if (!j.exists) {
+      info.textContent = '';
+      box.innerHTML = '<div class="empty">还没有维护报告——注册开机任务或手动跑一次后出现</div>';
+      md.textContent = '';
+      return;
+    }
+    info.textContent = '上次运行 ' + (j.time || '—') + (j.dry_run ? '（dry-run 未执行实际步骤）' : '');
+    box.innerHTML = (j.steps || []).map(s => {
+      const ok = Number(s.rc) === 0;
+      return '<div class="rc-row"><b>' + esc(s.title || s.step || '') + '</b> '
+        + '<span class="' + (ok ? 'clear' : 'diff') + '">'
+        + (ok ? '成功' : 'rc=' + s.rc) + ' · ' + (s.seconds ?? '—') + 's</span></div>';
+    }).join('')
+      + ((j.failed || []).length
+        ? '<div class="diff" style="margin-top:8px">失败步骤：' + esc(j.failed.join(', ')) + '</div>'
+        : '');
+    md.textContent = j.report_md || '暂无报告全文';
+  } catch (e) {
+    info.textContent = '';
+    box.innerHTML = '<div class="empty">加载失败：' + esc(e.message) + '</div>';
+  }
+}
 
 $('#actions').addEventListener('click', ev => {
   const btn = ev.target.closest('.btn');

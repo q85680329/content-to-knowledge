@@ -73,6 +73,39 @@ def test_concepts_are_term_def_dicts():
     assert "- 六步引导法：增加回顾与生成" in full
 
 
+def test_r203_vault_comes_from_config_and_mirror_is_under_10():
+    cfg = __import__("json").loads(
+        (ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+    assert cfg["inputs"]["vault"] == r"F:\Obsidian仓库"
+    assert bo.VAULT == __import__("pathlib").Path(r"F:\Obsidian仓库")
+    assert bo.MIRROR == bo.VAULT / "10-知识库"
+    assert bo.COLLECT.parent == bo.MIRROR
+    assert bo.ATTACH == bo.VAULT / "99-附件"
+    # 用户输入区与程序镜像区物理隔离
+    assert bo.COLLECT != bo.VAULT / "00-收件箱"
+
+
+def test_r203_wechat_uid_gets_own_platform_tag():
+    row = {"title": "测试", "seq": 1, "author": "", "source_url": "",
+           "media_kind": "article", "decision_layer": "core",
+           "decision_status": "keep", "tags": [], "uid": "wechatfav:abc123"}
+    extra = {"points": "", "summary": "摘要", "text": "", "ocr": "",
+             "images": [], "concepts": [], "tools": [], "questions": [], "value": ""}
+    _fname, full, _imgs = bo.build_note(row, extra, "11-0001", "AI 与效率", {}, "ok")
+    assert "收藏/微信" in full and "收藏/抖音" not in full
+
+
+def test_r203_config_files_never_overwrite_user_themes(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    cfg_dir = vault / ".obsidian"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "appearance.json").write_text('{"theme": "Blue Topaz"}', encoding="utf-8")
+    monkeypatch.setattr(bo, "VAULT", vault)
+    bo.write_obsidian_config()
+    assert (cfg_dir / "appearance.json").read_text(encoding="utf-8") == '{"theme": "Blue Topaz"}'
+    assert (cfg_dir / "app.json").exists()  # 缺失的才补默认
+
+
 def test_related_uses_wikilink():
     row = {"title": "测试", "seq": 1, "author": "", "source_url": "",
            "media_kind": "video", "decision_layer": "core",
@@ -82,5 +115,83 @@ def test_related_uses_wikilink():
              "related": [{"no": "11-0002", "title": "另一条"}]}
     _fname, full, _imgs = bo.build_note(
         row, extra, "11-0001", "AI 与效率",
-        {"11-0002": "11-0002 另一条"}, "ok")
-    assert "[[11-0002 另一条|另一条]]" in full
+        {"11-0002": "11-0002"}, "ok")
+    # R206：双链目标 = 编号（frontmatter aliases 解析），文件名不再带序号
+    assert "[[11-0002|另一条]]" in full
+
+
+def test_r206_filename_has_no_seq_and_aliases_keep_no():
+    row = {"title": "测试标题", "seq": 7, "author": "", "source_url": "",
+           "media_kind": "video", "decision_layer": "core",
+           "decision_status": "keep", "tags": [], "uid": "x"}
+    extra = {"points": "", "summary": "摘要", "text": "", "ocr": "",
+             "images": [], "concepts": [], "tools": [], "questions": [], "value": ""}
+    fname, full, _imgs = bo.build_note(row, extra, "11-0007", "AI 与效率", {}, "ok")
+    assert fname == "测试标题.md"            # 文件名不带序号
+    assert "aliases: [\"11-0007\"]" in full  # 编号锚点在 aliases
+    assert "# 测试标题" in full              # 大标题干净
+
+
+def test_r206_clean_title_strips_trailing_tags():
+    assert bo.clean_title("五声音阶教学，快速学会#吉他 #吉他教学 #五声音阶") == "五声音阶教学，快速学会"
+    assert bo.clean_title("教大家折叠牛仔裤妙招#古着 @抖音小助手") == "教大家折叠牛仔裤妙招"
+    # 紧贴汉字的标签也能剥
+    assert bo.clean_title("这个做法简单好吃#抖音美食创作人#跟我学做菜") == "这个做法简单好吃"
+    # 开头 # 是正文，保留
+    assert bo.clean_title("#这个杀手不太冷 稍有难度 加油～ #吉他") == "#这个杀手不太冷 稍有难度 加油～"
+    # 整条都是标签 → 兜底原标题
+    assert bo.clean_title("#fifa23") == "#fifa23"
+    assert bo.clean_title("") == "无标题"
+
+
+def test_r206_unique_filename_disambiguates_duplicates():
+    used: set[str] = set()
+    assert bo.unique_filename("图片收藏.md", "24-0001", used) == "图片收藏.md"
+    assert bo.unique_filename("图片收藏.md", "24-0002", used) == "图片收藏 (24-0002).md"
+    assert bo.unique_filename("图片收藏.md", "24-0003", used) == "图片收藏 (24-0003).md"
+    assert len(used) == 3
+
+
+def test_r208_display_title_pure_tag_run_becomes_readable():
+    assert bo.display_title("#AI免费生成视频#免费视频素材分享 #AI自动剪辑 #AI科普") == \
+        "AI免费生成视频 · 免费视频素材分享 · AI自动剪辑 · AI科普"
+
+
+def test_r208_display_title_mixed_keeps_text():
+    # 有非标签正文时不动；clean_title 的尾部剥除语义保持（R206 已锁）
+    assert bo.display_title("#这个杀手不太冷 稍有难度 加油～ #吉他") == \
+        "#这个杀手不太冷 稍有难度 加油～"
+    assert bo.display_title("五声音阶教学，快速学会") == "五声音阶教学，快速学会"
+
+
+def _mk_row(media_kind):
+    return {"title": "测试标题", "seq": 1, "author": "", "source_url": "",
+            "media_kind": media_kind, "decision_layer": "core",
+            "decision_status": "keep", "tags": [], "uid": "x"}
+
+
+def _mk_extra(images=None, cover=None):
+    return {"points": "", "summary": "摘要", "text": "", "ocr": "",
+            "images": images or [], "cover_url": cover or "",
+            "concepts": [], "tools": [], "questions": [], "value": ""}
+
+
+def test_r208_image_note_renders_gallery_uncollapsed():
+    url = "https://example.com/a.jpg"
+    extra = _mk_extra(images=[url], cover="https://example.com/c.jpg")
+    extra["ocr"] = "画面文字样本"
+    _fname, full, imgs = bo.build_note(
+        _mk_row("image"), extra, "11-0001", "AI 与效率", {}, "ok")
+    assert "## 图片" in full
+    assert "> [!example]-" not in full          # 图文类不再折叠
+    assert full.index("## 图片") < full.index("> [!note]- 画面文字")  # 图片在 OCR 文字墙之前
+    assert imgs == ["https://example.com/c.jpg", url]  # 封面+正图都登记待下载
+
+
+def test_r208_video_note_keeps_collapsed_examples_at_end():
+    url = "https://example.com/a.jpg"
+    _fname, full, _imgs = bo.build_note(
+        _mk_row("video"), _mk_extra(images=[url]),
+        "11-0002", "AI 与效率", {}, "ok")
+    assert "## 图片" not in full
+    assert "> [!example]- 原图（1 张，点击展开）" in full

@@ -981,6 +981,97 @@ def trend_page(days: int = 30) -> dict:
     return {"days": days, "rows": out}
 
 
+def _vault_root() -> Path:
+    """R202：vault 根目录解析（与 build_obsidian.resolve_vault 同口径：config 单一来源）。"""
+    try:
+        cfg = json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+        v = (cfg.get("inputs") or {}).get("vault")
+        if v:
+            return Path(v)
+    except (OSError, ValueError):
+        pass
+    return ROOT / "obsidian-vault"
+
+
+def topics_page(per_topic: int = 12) -> dict:
+    """R202：主题浏览（topics / topic_entries 是长期主题索引，与领域夹互补）。"""
+    conn = _ro_conn()
+    try:
+        rows = conn.execute(
+            "select t.id, t.name, t.desc, t.entry_count, t.keywords,"
+            " e.uid, i.title, i.seq, e.score"
+            " from topics t left join topic_entries e on e.topic_id = t.id"
+            " left join items i on i.uid = e.uid"
+            " order by t.entry_count desc, e.score desc").fetchall()
+    finally:
+        conn.close()
+    topics: list[dict] = []
+    cur: dict | None = None
+    for tid, name, desc, cnt, kw, uid, title, seq, score in rows:
+        if cur is None or cur["id"] != tid:
+            cur = {"id": tid, "name": name, "desc": desc, "count": cnt,
+                   "keywords": kw, "items": []}
+            topics.append(cur)
+        if len(cur["items"]) < per_topic and title:
+            cur["items"].append({"uid": uid, "title": title,
+                                 "seq": seq, "score": round(score or 0, 2)})
+    return {"topics": topics, "total": len(topics)}
+
+
+def unclassified_page(limit: int = 200) -> dict:
+    """R202：待归类看板——vault 02-待判断/待归类 是唯一权威落点，
+    控制台直接读 vault 目录，保证与 Obsidian 里看到的一模一样。
+    """
+    d = _vault_root() / "10-知识库" / "02-待判断" / "待归类"
+    rows: list[dict] = []
+    if d.is_dir():
+        for p in sorted(d.glob("*.md")):
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore").split(
+                    "<!-- AUTO", 1)[0]
+            except OSError:
+                continue
+            fm = dict(re.findall(r'^(no|title|source|domain|author):\s*"?([^"\n]*)"?',
+                                 text, re.M))
+            rows.append({
+                "no": (fm.get("no") or "").strip(),
+                "title": (fm.get("title") or p.stem).strip(),
+                "source": (fm.get("source") or "").strip(),
+                "author": (fm.get("author") or "").strip(),
+                "file": p.name,
+            })
+            if len(rows) >= limit:
+                break
+    return {"rows": rows, "total": len(rows), "dir": str(d)}
+
+
+def nightly_page() -> dict:
+    """R202：维护报告页——output/nightly-latest.json 是编排层唯一出口。"""
+    latest = ROOT / "output" / "nightly-latest.json"
+    if not latest.exists():
+        return {"exists": False}
+    try:
+        data = json.loads(latest.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"exists": False, "error": str(exc)}
+    reports = sorted((ROOT / "output").glob("nightly-report-*.md"))
+    report_md = ""
+    if reports:
+        try:
+            report_md = reports[-1].read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            pass
+    steps = data.get("results") or []
+    failed = [r.get("step") for r in steps if int(r.get("rc") or 0) != 0]
+    return {"exists": True, "time": data.get("time"),
+            "dry_run": data.get("dry_run"), "failed": failed,
+            "steps": [{"step": r.get("step"), "title": r.get("title"),
+                       "rc": r.get("rc"), "seconds": r.get("seconds")}
+                      for r in steps],
+            "report_path": str(reports[-1]) if reports else "",
+            "report_md": report_md}
+
+
 def gone_page(page: int = 1, size: int = 20, q: str = "") -> dict:
     """失效收藏（官方 CLI 判失效、标 gone_at 退出卷面；库内保留零删除）。
 
@@ -1705,6 +1796,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/trend":
                 self._json(trend_page(days=_int("days", 30)))
+                return
+            if path == "/api/topics":
+                self._json(topics_page(per_topic=_int("per_topic", 12)))
+                return
+            if path == "/api/unclassified":
+                self._json(unclassified_page(limit=_int("limit", 200)))
+                return
+            if path == "/api/nightly":
+                self._json(nightly_page())
                 return
             if path == "/api/gone":
                 self._json(gone_page(

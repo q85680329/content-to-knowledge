@@ -23,7 +23,24 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VAULT = Path(os.environ.get("OBSIDIAN_VAULT") or (ROOT / "obsidian-vault"))
+# R203：与 build_obsidian.resolve_vault 同源——config.json inputs.vault 是唯一默认，
+# 环境变量仅作临时覆盖，避免「笔记写进 F:\Obsidian仓库、图片下到项目内旧 vault」的分叉。
+def resolve_vault() -> Path:
+    import json
+    env = os.environ.get("OBSIDIAN_VAULT")
+    if env:
+        return Path(env)
+    try:
+        cfg = json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+        vault = (cfg.get("inputs") or {}).get("vault")
+        if vault:
+            return Path(vault)
+    except (OSError, ValueError):
+        pass
+    return ROOT / "obsidian-vault"
+
+
+VAULT = resolve_vault()
 ATTACH = VAULT / "99-附件"
 IMAGES = ATTACH / "images"
 MANIFEST = ATTACH / "image-manifest.json"
@@ -94,6 +111,21 @@ def main() -> int:
     # 只覆盖图文条目更全（1136 vs 479）。
     urls = list(dict.fromkeys(data.get("all_urls") or []))
     status = dict(data.get("url_status") or {})
+    # R208b 自愈：以 vault 实际嵌入为准收割 manifest 漏网的图片 URL
+    # （注册口径没盖住的 cover/关键帧），漏网的下载后同样改写，不留在 CDN。
+    url_re = re.compile(r"!\[[^\]]*\]\((https?://[^)]+)\)")
+    harvested: list[str] = []
+    for path in VAULT.rglob("*.md"):
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "<!-- AUTO: BEGIN" not in text:
+            continue
+        auto = text.split("<!-- AUTO: BEGIN", 1)[1].split("<!-- AUTO: END -->", 1)[0]
+        for u in url_re.findall(auto):
+            if u not in status and u not in urls:
+                harvested.append(u)
+    if harvested:
+        print(f"manifest 漏网收割 {len(harvested)} 张（以 vault 实际嵌入为准）")
+        urls.extend(dict.fromkeys(harvested))
     if args.retry_failed:
         urls = [u for u in urls if status.get(u) == "failed"] or [
             u for u in urls if status.get(u) != "ok"]
@@ -132,7 +164,6 @@ def main() -> int:
     # 全局替换 vault 笔记里的 CDN 链接：只改 AUTO 区，用户手写区不动。
     # 关键性能点：只处理该笔记实际引用的 URL。早先版本对每篇笔记遍历全部
     # 3172 个 URL，2940×3172≈930 万次正则，跑了 15 分钟还没替换完。
-    url_re = re.compile(r"!\[[^\]]*\]\((https?://[^)]+)\)")
     replaced = 0
     for path in VAULT.rglob("*.md"):
         text = path.read_text(encoding="utf-8", errors="ignore")
