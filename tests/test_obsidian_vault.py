@@ -176,6 +176,12 @@ def _mk_extra(images=None, cover=None):
             "concepts": [], "tools": [], "questions": [], "value": ""}
 
 
+def _mk_gone_row(uid="douyin:x"):
+    row = _mk_row("video")
+    row["uid"] = uid
+    return row
+
+
 def test_r208_image_note_renders_gallery_uncollapsed():
     url = "https://example.com/a.jpg"
     extra = _mk_extra(images=[url], cover="https://example.com/c.jpg")
@@ -195,3 +201,47 @@ def test_r208_video_note_keeps_collapsed_examples_at_end():
         "11-0002", "AI 与效率", {}, "ok")
     assert "## 图片" not in full
     assert "> [!example]- 原图（1 张，点击展开）" in full
+
+
+def test_r210_gone_note_has_failed_status_and_warning():
+    extra = _mk_extra()
+    extra["gone_at"] = "2026-12-10T10:58:09+00:00"
+    fname, full, _imgs = bo.build_note(
+        _mk_gone_row(), extra, "11-0064", "AI 与效率", {}, "ok")
+    assert 'status: "已失效"' in full
+    assert '失效日期: "2026-12-10"' in full
+    assert "> [!warning] 原内容已失效" in full
+
+
+def test_r210_platform_field_written():
+    for uid, expect in (("douyin:x", "douyin"),
+                        ("bilibili:BV1", "bilibili"),
+                        ("wechatfav:x", "wechatfav")):
+        _fname, full, _i = bo.build_note(
+            _mk_gone_row(uid), _mk_extra(), "11-0001", "AI 与效率", {}, "ok")
+        assert f"platform: {expect}" in full
+
+
+def test_r210_rules_files_defined():
+    assert len(bo.RULE_FILES) == 5
+    assert set(bo.RULE_FILES) == {
+        "收录标准.md", "领域定义.md", "命名与编号.md",
+        "排版规范.md", "AI协作入口.md"}
+
+
+def test_r210_gone_view_and_bases_migration_filters():
+    import tempfile
+    from pathlib import Path as _P
+    with tempfile.TemporaryDirectory() as td:
+        old_nav = bo.NAV
+        try:
+            bo.NAV = _P(td)
+            bo.write_bases({})
+            text = (bo.NAV / "失效收藏.base").read_text(encoding="utf-8")
+            assert 'status == "已失效"' in text
+            dy = (bo.NAV / "抖音收藏.base").read_text(encoding="utf-8")
+            # 迁移期双口径：platform 字段 + tag 兜底并存
+            assert 'platform == "douyin"' in dy
+            assert 'file.hasTag("收藏/抖音")' in dy
+        finally:
+            bo.NAV = old_nav

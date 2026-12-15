@@ -3941,6 +3941,42 @@ def check_r35_render(conn) -> None:
         "封面/关键帧以 CDN 形式残留（实测 307 篇、416 张）。现每次运行先扫 vault "
         "AUTO 区实际图片嵌入，漏网 URL 自动并入下载与改写队列，自愈不再依赖注册完整性。",
     )
+    # R210：知识库定版——失效收藏区 + 99-规则区 + platform 字段 + 失效视图。
+    _bo210 = (ROOT / "scripts" / "build_obsidian.py").read_text(encoding="utf-8")
+    import json as _json210
+    _vault210 = None
+    try:
+        _cfg210 = _json210.loads(
+            (ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+        _vault210 = Path(((_cfg210.get("inputs") or {}).get("vault") or "")
+                         ) / "10-知识库"
+    except (OSError, ValueError):
+        pass
+    _rules_ok = all(
+        (_vault210 / "99-规则" / n).exists()
+        for n in ("收录标准.md", "领域定义.md", "命名与编号.md",
+                  "排版规范.md", "AI协作入口.md")) if _vault210 else False
+    _gone_base_ok = (_vault210 / "00-导航" / "失效收藏.base").exists() \
+        if _vault210 else False
+    check(
+        "Q210 知识库定版：失效收藏区(98-已归档/失效收藏,已失效+失效日期) + 99-规则五文件 + platform 字段 + 失效视图",
+        "def load_gone_keep" in _bo210
+        and 'GONE_DIR = ARCHIVE / "失效收藏"' in _bo210
+        and 'RULES = MIRROR / "99-规则"' in _bo210
+        and "def write_rules" in _bo210
+        and "platform: {platform_val}" in _bo210
+        and "失效日期" in _bo210
+        and "原内容已失效" in _bo210
+        and '(NAV / "失效收藏.base")' in _bo210
+        and "gone-limit" in _bo210            # 小样跨领域轮选入口
+        and _rules_ok and _gone_base_ok,
+        "R210 前 64 条「原内容已消失但有正文」的失效收藏没进 vault（内容已抢救"
+        "却无处安放），frontmatter 无独立 platform 字段（Bases 只能按 tag 过滤），"
+        "知识库自身规则散落在项目文档里。现失效收藏落 98-已归档/失效收藏/<领域>/"
+        "（编号沿用原槽位，status=已失效 + 失效日期 + warning callout），"
+        "99-规则/ 五文件文档化收录标准/领域定义/命名/排版/AI 协作入口，"
+        "platform 字段化并新增失效收藏全局视图。",
+    )
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",
