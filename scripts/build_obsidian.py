@@ -537,6 +537,10 @@ Obsidian 官方 callout 指南）。每篇笔记自上而下：
 已移除：`[!abstract]` 一句话（R210，与「讲了什么」重复）、`[!info]` 速览（R210c，
 元数据归属性面板）、`[!note]` 模型归纳（R210c，改斜体一行）、尾部标签行（R210c，
 tags 在 frontmatter）。
+
+**概念层（R211）**：条目层之外，`04-概念/` 存放概念页（type: concept），
+`00-导航/概念索引.md` 是目录先行入口。问答先查索引 → 概念页 → 来源笔记。
+**共现门槛**：≥2 条笔记共同出现才立页，单次概念留在条目内「## 概念」区。
 """,
     "AI协作入口.md": """\
 # AI 协作入口
@@ -649,6 +653,7 @@ def write_bases(folder_stats: Counter) -> None:
         "- [[全部收藏.base|全部收藏]] · [[待复核.base|待复核]] · "
         "[[弃权待判断.base|弃权待判断]] · [[失效收藏.base|失效收藏]]\n"
         "- 按平台：[[抖音收藏.base|抖音]] · [[B站收藏.base|B站]] · [[微信收藏.base|微信]]\n"
+        "- 概念层：[[概念索引]]（04-概念/，≥2 条笔记共现才立页）\n"
         "- 规则与口径速查：[[收录标准]] · [[领域定义]] · [[命名与编号]] · [[排版规范]]（99-规则/）\n"
         "- 每条笔记顶部的「我的笔记」区不会被程序覆盖，放心手写。\n\n"
         "## 领域\n" + (domains or "- （暂无）") + "\n\n"
@@ -744,6 +749,237 @@ def sweep_orphans(valid_nos: set[str], gone_nos: set[str] = frozenset(),
             p.unlink()
             deleted += 1
     return deleted, kept_manual
+
+
+# ---- R211：wiki 概念层（目录先行，12-15 拍板） ----
+# 借鉴 Karpathy LLM Wiki 与 FrankyPaipai「会思考的收藏夹」#3 问答 V3：
+# 问答走「目录 → 概念 → 条目」链路，不逐条翻原文（V3 实测首轮 token
+# 31.5万→21万、引用 11→17 篇）。全库 summaries.concepts 去重 1038 词，
+# 953 个只出现 1 次——单次词是条目内词汇（条目页「## 概念」已展示），
+# 只有 ≥2 条笔记共现的概念才立页（借同系列 #2 坑二「新词先由人打勾」
+# 的门：词频不达标不进概念层，等后续批任务/人工补充）。
+CONCEPTS = MIRROR / "04-概念"
+CONCEPT_MIN = 2          # 共现条目数门槛：低于此不立页
+CONCEPT_LIST_MAX = 30    # 「出现在」最多列出的条目数
+# 同义归并 V1：观测到的重复对。新增对时补一行（raw 词 → 规范词）。
+CONCEPT_ALIASES = {
+    "智能体": "Agent", "AI 智能体": "Agent", "AI Agent": "Agent",
+    "EQ 均衡器": "EQ", "Decay Time": "Decay", "衰减时间": "Decay",
+}
+
+
+def concept_key(term: str) -> str:
+    """聚合键：纯 ASCII 词大小写不敏感（Agent/agent 同键），其余原样。"""
+    t = (term or "").strip()
+    return t.lower() if t.isascii() else t
+
+
+def aggregate_concepts(hits: list[dict]) -> dict[str, dict]:
+    """把概念命中聚合成 {key: {display, defs, entries, neighbors}}。
+
+    hits: [{term, def, uid, no, domain, title}]，纯函数（pytest 覆盖）。
+    同义别名先经 CONCEPT_ALIASES 归并再计数。
+    """
+    agg: dict[str, dict] = {}
+    display_by_key: dict[str, str] = {}
+    for r in hits:
+        raw = (r.get("term") or "").strip()
+        if not raw:
+            continue
+        disp = CONCEPT_ALIASES.get(raw, raw)
+        key = concept_key(disp)
+        display_by_key.setdefault(key, disp)
+        a = agg.setdefault(key, {
+            "term": disp, "defs": [], "seen_defs": set(),
+            "entries": [], "seen_uids": set(), "neighbors": Counter(),
+        })
+        d = (r.get("def") or "").strip()
+        if d and d not in a["seen_defs"]:
+            a["seen_defs"].add(d)
+            a["defs"].append(d)
+        uid = r.get("uid") or ""
+        if uid and uid not in a["seen_uids"]:
+            a["seen_uids"].add(uid)
+            a["entries"].append({
+                "uid": uid, "no": r.get("no") or "",
+                "domain": r.get("domain") or "",
+                "title": r.get("title") or "",
+            })
+    # 相邻概念 = 同一条目里共现的其他概念
+    by_uid: dict[str, list[str]] = {}
+    for key, a in agg.items():
+        for e in a["entries"]:
+            by_uid.setdefault(e["uid"], []).append(key)
+    for keys in by_uid.values():
+        for k1 in keys:
+            for k2 in keys:
+                if k1 != k2:
+                    agg[k1]["neighbors"][k2] += 1
+    for key, a in agg.items():
+        a["display"] = display_by_key.get(key, a["term"])
+    return agg
+
+
+def render_concept_page(display: str, agg: dict,
+                        linked: set[str]) -> tuple[str, str]:
+    """概念页渲染。返回 (文件名, 完整正文)；linked=有概念页的词集
+    （相邻概念只双链有页的，防悬空诱导 Obsidian 建 0 字节文件）。"""
+    safe = safe_name(display)
+    if not safe:
+        return "", ""
+    dom_cnt = Counter(e["domain"] for e in agg["entries"])
+    domains = [d for d, _ in dom_cnt.most_common()]
+    fm = [
+        "---",
+        f"title: {yq(display)}",
+        "aliases: []",
+        "tags:",
+        "  - 概念",
+        f"entries: {len(agg['entries'])}",
+        f"domains: {json.dumps(domains, ensure_ascii=False)}",
+        "type: concept",
+        "content_hash: PLACEHOLDER",
+        "---",
+        "",
+    ]
+    body = [
+        f"# {display}", "",
+        f"概念页：由 {len(agg['entries'])} 条笔记共同出现的概念聚合而成"
+        "（目录先行层，R211）。定义摘自来源笔记的模型摘要，有出入以"
+        "「口播原文」为准。", "",
+    ]
+    if agg["defs"]:
+        body += ["## 定义", ""]
+        for d in agg["defs"][:6]:
+            body.append(f"- {d}")
+        if len(agg["defs"]) > 6:
+            body.append(f"- …另有 {len(agg['defs']) - 6} 条表述，见下方来源笔记")
+        body += [""]
+    body += ["## 出现在", ""]
+    for e in agg["entries"][:CONCEPT_LIST_MAX]:
+        label = display_title(e["title"])
+        if len(label) > 40:
+            label = label[:40] + "…"   # 源标题常是「标题+正文开头」长串
+        body.append(
+            f"- [[{e['no']}|{label}]]（{e['domain']}）")
+    if len(agg["entries"]) > CONCEPT_LIST_MAX:
+        body.append(
+            f"- …另有 {len(agg['entries']) - CONCEPT_LIST_MAX} 条，用全局搜索找")
+    body += [""]
+    near = [(nk, n) for nk, n in agg["neighbors"].most_common(8)
+            if nk in linked]
+    if near:
+        body += ["## 相邻概念", "",
+                 " · ".join(f"[[{nk}]] ×{n}" for nk, n in near), ""]
+    auto = "\n".join(body).strip() + "\n"
+    digest = content_fingerprint(auto)
+    head = "\n".join(fm).replace(
+        "content_hash: PLACEHOLDER", f"content_hash: {digest}")
+    full = (f"{head}\n{AUTO_BEGIN}\n{auto}\n{AUTO_END}\n"
+            f"{USER_BEGIN}{USER_DEFAULT}{USER_END}\n")
+    return f"{safe}.md", full
+
+
+def build_concept_layer(entry_index: dict[str, dict]) -> dict:
+    """R211 主流程：读 DB 概念 → 聚合 → 写概念页 + 概念索引。
+
+    entry_index: uid -> {no, domain, title}（main 从 planned+gone_planned
+    构建——概念页的条目双链只指向本轮实际生成的笔记，小样模式不进本层）。
+    返回统计 {pages, stale, total_terms, singletons}。
+    """
+    CONCEPTS.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        f"file:{ROOT / 'config' / 'state' / 'catalog.sqlite3'}?mode=ro",
+        uri=True)
+    conn.row_factory = sqlite3.Row
+    hits: list[dict] = []
+    total_terms = 0
+    for r in conn.execute(
+            "select uid, concepts from summaries"
+            " where concepts is not null and concepts != ''"
+            " and needs_rewrite = 0"):
+        uid = r["uid"]
+        meta = entry_index.get(uid)
+        if not meta:
+            continue        # 不在本轮 planned 全集（弃权/收件箱等）
+        try:
+            cs = json.loads(r["concepts"])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(cs, list):
+            continue
+        for c in cs:
+            if not (isinstance(c, dict) and c.get("term")):
+                continue
+            total_terms += 1
+            hits.append({"term": c["term"], "def": c.get("def") or "",
+                         "uid": uid, **meta})
+    conn.close()
+
+    agg = aggregate_concepts(hits)
+    pages = {k: a for k, a in agg.items() if len(a["entries"]) >= CONCEPT_MIN}
+    singletons = len(agg) - len(pages)
+    linked = {a["display"] for a in pages.values()}
+
+    written = skipped = 0
+    for key, a in sorted(pages.items()):
+        fname, full = render_concept_page(a["display"], a, linked)
+        if not fname:
+            continue
+        path = CONCEPTS / fname
+        if not write_user_preserved(path, full):
+            skipped += 1
+        else:
+            written += 1
+
+    # 过期概念页清理：词掉到门槛下/被别名归并后，旧页成孤儿
+    stale = 0
+    valid_names = {safe_name(a["display"]) + ".md"
+                   for a in pages.values()}
+    for p in CONCEPTS.glob("*.md"):
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        if AUTO_BEGIN not in text:
+            continue            # 手写概念页不动
+        m_user = re.search(
+            re.escape(USER_BEGIN) + r"(.*?)" + re.escape(USER_END),
+            text, re.S)
+        if m_user and m_user.group(1).strip() != USER_DEFAULT.strip():
+            continue            # 有手写内容的过期页保留，交人工
+        if p.name not in valid_names:
+            p.unlink()
+            stale += 1
+
+    write_concept_index(pages, total_terms, singletons)
+    return {"pages": len(pages), "written": written, "skipped": skipped,
+            "stale": stale, "total_terms": total_terms,
+            "singletons": singletons}
+
+
+def write_concept_index(pages: dict, total_terms: int,
+                        singletons: int) -> None:
+    """00-导航/概念索引.md：按主领域分组的目录先行入口（每次全量重写）。"""
+    by_domain: dict[str, list[tuple[str, int]]] = {}
+    for a in pages.values():
+        dom_cnt = Counter(e["domain"] for e in a["entries"])
+        dom = dom_cnt.most_common(1)[0][0] if dom_cnt else "其他"
+        by_domain.setdefault(dom, []).append((a["display"],
+                                              len(a["entries"])))
+    lines = [
+        "# 概念索引", "",
+        f"生成于 {datetime.now():%Y-%m-%d %H:%M}　"
+        f"概念页 {len(pages)} 个（≥{CONCEPT_MIN} 条笔记共现）；"
+        f"另有 {singletons} 个单次概念留在各自笔记的「## 概念」区，"
+        f"词频达标后再立页。", "",
+        "问答先查这里，再进概念页，最后进来源笔记（目录先行，不逐条翻原文）。", "",
+    ]
+    for dom in sorted(by_domain, key=lambda d: -len(by_domain[d])):
+        items = sorted(by_domain[dom], key=lambda x: (-x[1], x[0]))
+        lines.append(f"## {dom}（{len(items)} 个）")
+        lines.append("")
+        lines.append(" · ".join(f"[[{t}]] ×{n}" for t, n in items))
+        lines.append("")
+    (NAV / "概念索引.md").write_text(
+        "\n".join(lines).strip() + "\n", encoding="utf-8")
 
 
 def main() -> int:
@@ -926,6 +1162,21 @@ def main() -> int:
     gone_nos = {no for _t, no, _r in gone_planned}
     n_orphans, orphans_manual = sweep_orphans(valid_nos, gone_nos)
 
+    # R211：wiki 概念层。只在全量模式跑——小样（--limit/--gone-limit）
+    # 只生成部分笔记，概念页的条目双链会大量悬空。entry_index 覆盖
+    # planned + gone_planned 两个全集。
+    concept_stats: dict = {}
+    if not args.limit and not args.gone_limit:
+        entry_index: dict[str, dict] = {}
+        for _folder, row, _extra, no in planned:
+            entry_index[row["uid"]] = {
+                "no": no, "domain": _folder.title,
+                "title": row.get("title") or ""}
+        for title, no, row in gone_planned:
+            entry_index.setdefault(row["uid"], {
+                "no": no, "domain": title, "title": row.get("title") or ""})
+        concept_stats = build_concept_layer(entry_index)
+
     # manifest 必须以「vault 实际引用的图」为准。扫 ima-export 会漏掉
     # 被 MAX_EMBED 截掉的图、也会带进不在 vault 里的图；扫刚生成的笔记最准。
     # 以进卷条目的 image_urls + cover_url 为准。图片本地化后 vault 里不再有
@@ -960,6 +1211,12 @@ def main() -> int:
               f"（未分类入库 {gone_inbox_n}）")
         for d, n in sorted(gone_stats.items()):
             print(f"  [失效] {d}: {n}")
+    if concept_stats:
+        print(f"概念层 {concept_stats['pages']} 页"
+              f"（新建 {concept_stats['written']}｜未变 "
+              f"{concept_stats['skipped']}｜过期清理 {concept_stats['stale']}）"
+              f"｜全库概念词 {concept_stats['total_terms']} 词次，"
+              f"{concept_stats['singletons']} 个单次词不立页")
     print(f"待本地化图片 {sum(len(m['urls']) for m in manifest)} 张，见 99-附件/image-manifest.json")
     for d, n in sorted(stats.items()):
         print(f"  {d}: {n}")

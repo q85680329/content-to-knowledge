@@ -4018,6 +4018,37 @@ def check_r35_render(conn) -> None:
         "模型归纳改斜体、删尾部标签行，结论先行（讲了什么→要点→可能问到→适合谁），"
         "callout 收敛 4 种各有唯一职责。",
     )
+    # R211：wiki 概念层（目录先行）+ R212 静默降级守卫（12-15 借鉴拍板）
+    check(
+        "Q211 概念层：CONCEPTS 目录/共现门槛/别名归并/悬空过滤/概念索引+首页入口",
+        'CONCEPTS = MIRROR / "04-概念"' in _bo210
+        and "CONCEPT_MIN = 2" in _bo210               # 共现门槛（打勾门）
+        and "def aggregate_concepts" in _bo210
+        and "CONCEPT_ALIASES" in _bo210               # 别名归并表
+        and '"智能体": "Agent"' in _bo210
+        and "def build_concept_layer" in _bo210
+        and "write_concept_index(pages, total_terms, singletons)" in _bo210
+        and "概念层：[[概念索引]]" in _bo210            # 首页入口
+        and "概念索引" in _rules_doc210,               # 排版规范已记录
+        "条目层之上有概念层才走「目录→概念→条目」问答链路（FrankyPaipai V3 "
+        "实测 token 降 1/3、引用 11→17 篇）；单次概念（全库 953 个）不立页，"
+        "≥2 条笔记共现才立（借「新词先由人打勾」门）；相邻概念只双链有页的，"
+        "防悬空诱导 Obsidian 建 0 字节文件。",
+    )
+    _sb212 = (ROOT / "scripts" / "summarize_batch.py").read_text(
+        encoding="utf-8")
+    check(
+        "Q212 静默降级守卫：degradation_check 源长/输出比阈值 + suspect 标记",
+        "def degradation_check(" in _sb212
+        and "DEG_MIN_SOURCE = 1500" in _sb212
+        and "DEG_MIN_RATIO = 0.08" in _sb212
+        and "deg = degradation_check(len(text), parsed)" in _sb212
+        and "faith_status='suspect'" in _sb212        # 新摘要直接标 suspect
+        and 'elif deg:' in _sb212,                    # 重写路径不标（挡重判）
+        "FrankyPaipai 问答 V1 教训：LLM 输入塞不下时会悄悄砍要点（30→5 无人"
+        "察觉）；bk.plan 误降级小领域是同类坑第二次印证。摘要批处理增加"
+        "源长/输出比检测，异常收缩的摘要标 suspect 转质检，不再静默入库。",
+    )
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",

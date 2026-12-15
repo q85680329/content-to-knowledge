@@ -69,6 +69,29 @@ USE_MASK = False
 MAX_ATTEMPTS = store.SUMMARY_MAX_ATTEMPTS  # 唯一来源：core/store.py（R21）
 _PROMPT_HASH = ''   # Q80：当前 prompt 指纹
 
+# R212（12-15）：静默降级守卫。借鉴 FrankyPaipai 问答 V1 的教训——输入
+# 塞不下时 LLM 会「悄悄砍要点」（长文要点 30→5，无人察觉）；本项目
+# bk.plan 误降级小领域是同类坑的第二次印证。口径：源文本足够长而派生
+# 输出（摘要+要点+适合谁+自测问题）占源比例异常低 → 疑似截断/降级。
+DEG_MIN_SOURCE = 1500     # 源文本低于此长度不判（短文本输出短是正常的）
+DEG_MIN_RATIO = 0.08      # 派生输出 < 源 8% 视为疑似收缩
+
+
+def degradation_check(source_len: int, parsed: dict | None) -> str:
+    """返回告警文案（空串=正常）。纯函数，pytest 覆盖。"""
+    if not parsed or source_len < DEG_MIN_SOURCE:
+        return ""
+    out_len = (
+        len(str(parsed.get("summary") or ""))
+        + sum(len(str(p)) for p in (parsed.get("points") or []))
+        + len(str(parsed.get("value") or ""))
+        + sum(len(str(q)) for q in (parsed.get("questions") or [])))
+    if out_len >= DEG_MIN_RATIO * source_len:
+        return ""
+    return (f"R212 静默降级疑似：源 {source_len} 字，派生输出仅 {out_len} 字"
+            f"（{out_len / source_len:.0%} < {DEG_MIN_RATIO:.0%}），"
+            "疑似截断或要点被收缩")
+
 SYSTEM = "你是知识库编辑，负责给用户收藏的短视频写索引卡片。只输出 JSON，不要任何解释或代码块标记。"
 
 TEMPLATE_SPEC = """请严格依据上面的转录内容输出 JSON，不要添加转录里没有的信息。若发现明显的同音错字（如把「起止时间」识别成「旗帜时间」），按上下文纠正后再理解。
@@ -815,6 +838,12 @@ def run(args: argparse.Namespace) -> int:
                 else:
                     evidence = "通用入口原文"
 
+            # R212：静默降级检测——告警；新摘要标 suspect（重写路径除外，
+            # suspect 会挡住忠实度重判，交给 faithfulness_check 决定去留）
+            deg = degradation_check(len(text), parsed)
+            if deg:
+                log(f"      ⚠ {deg}")
+
             store.save_summary(
                 thread_conn,
                 uid=row["uid"],
@@ -860,6 +889,12 @@ def run(args: argparse.Namespace) -> int:
                 if attempts >= store.MAX_REWRITE:
                     log(f"  重写 {attempts} 次仍 suspect，转人工："
                         f"{row['title'][:30]}")
+            # R212：新摘要疑似降级 → 直接标 suspect 入库，不进正常流
+            # （faithfulness_check 只重判 faith_status=''，suspect 会被保住）
+            elif deg:
+                thread_conn.execute(
+                    "update summaries set faith_status='suspect', "
+                    "faith_note=? where uid=?", (deg, row["uid"]))
             # 成功后清零重试计数（之前失败过、这次成了）
             thread_conn.execute(
                 "update summaries set attempts=0 where uid=?", (row["uid"],)

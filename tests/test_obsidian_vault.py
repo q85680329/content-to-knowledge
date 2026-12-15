@@ -500,3 +500,72 @@ def test_r210_personal_info_goes_unclassified():
     # 抖音长数字 ID 不是手机号（首轮实测误伤样本）
     got = ps._r210_recorrect("Douyin favorite 7149169992913800489", _base_cls("fashion"))
     assert got["domains"] == ["fashion"]
+
+
+# ---- R211：wiki 概念层（目录先行） ----
+
+def _hit(term, d, uid, no, domain, title):
+    return {"term": term, "def": d, "uid": uid, "no": no,
+            "domain": domain, "title": title}
+
+
+def test_r211_aggregate_aliases_and_threshold():
+    hits = [
+        _hit("MCP", "模型上下文协议", "u1", "11-0001", "AI 与效率", "甲"),
+        _hit("mcp", "另一种表述", "u2", "11-0002", "AI 与效率", "乙"),
+        _hit("智能体", "自动执行任务的系统", "u1", "11-0001", "AI 与效率", "甲"),
+        _hit("Agent", "同上", "u3", "11-0003", "商业与职场", "丙"),
+        _hit("RAG", "检索增强", "u1", "11-0001", "AI 与效率", "甲"),
+    ]
+    agg = bo.aggregate_concepts(hits)
+    # 大小写归并：MCP/mcp 同键，展示词取先见形态
+    assert len(agg) == 3
+    mcp = agg[bo.concept_key("MCP")]
+    assert mcp["display"] == "MCP" and len(mcp["entries"]) == 2
+    # 别名归并：智能体→Agent
+    agent = agg[bo.concept_key("Agent")]
+    assert agent["display"] == "Agent" and len(agent["entries"]) == 2
+    # 相邻共现：u1 里 MCP/智能体(归并后 Agent)/RAG 两两共现
+    assert mcp["neighbors"][bo.concept_key("Agent")] == 1
+    assert mcp["neighbors"][bo.concept_key("RAG")] == 1
+
+
+def test_r211_render_page_and_dangling_neighbor_filter():
+    agg = bo.aggregate_concepts([
+        _hit("MCP", "模型上下文协议", "u1", "11-0001", "AI 与效率", "标题甲"),
+        _hit("MCP", "模型上下文协议", "u2", "11-0002", "数码与工具", "标题乙"),
+        _hit("孤词", "只有一条笔记", "u1", "11-0001", "AI 与效率", "标题甲"),
+    ])
+    # 孤词只有 1 条 → 不立页，相邻双链必须过滤掉它（防悬空）
+    linked = {a["display"] for a in agg.values()
+              if len(a["entries"]) >= bo.CONCEPT_MIN}
+    assert "孤词" not in linked
+    fname, full = bo.render_concept_page(
+        "MCP", agg[bo.concept_key("MCP")], linked)
+    assert fname == "MCP.md"
+    assert "type: concept" in full and "entries: 2" in full
+    assert "- 模型上下文协议" in full
+    assert "[[11-0001|标题甲]]" in full and "[[11-0002|标题乙]]" in full
+    assert "[[孤词]]" not in full
+
+
+# ---- R212：静默降级守卫 ----
+
+def _import_summarize_batch():
+    import summarize_batch
+    return summarize_batch
+
+
+def test_r212_degradation_check_thresholds():
+    sb = _import_summarize_batch()
+    rich = {"summary": "摘要" * 200, "points": ["要点" * 50] * 5,
+            "value": "适合" * 50, "questions": ["问题" * 20] * 5}
+    # 输出充足 → 不告警
+    assert sb.degradation_check(4000, rich) == ""
+    # 源太短 → 不判
+    assert sb.degradation_check(500, {"summary": "短"}) == ""
+    # 输出异常收缩 → 告警
+    thin = {"summary": "一句话摘要", "points": [], "value": "",
+            "questions": []}
+    warn = sb.degradation_check(8000, thin)
+    assert warn.startswith("R212") and "静默降级" in warn

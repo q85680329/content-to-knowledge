@@ -9,6 +9,7 @@
 5. frontmatter 空字段统计(evidence/faith/collected)
 6. 超长文字墙:口播/OCR > 5000 字
 7. 标题形态:纯标签串 H1、超长标题(>60 字)
+8. R214 孤立笔记:零入链+零出链(两遍扫描;单条目的概念/领域孤岛)
 """
 from __future__ import annotations
 
@@ -106,6 +107,32 @@ for base in (bo.COLLECT, bo.PENDING, bo.ARCHIVE):
         elif not inline_sections:
             first_screen_empty.append(f"{no} [{media or '?'}|{faith or '?'}] {rel}")
 
+# R214 孤立笔记:第二遍扫描(全部 nos 集齐后才能判定入链)。
+# 概念页(04-概念/)指向条目的双链也是入链,一并计入,否则高估孤立数
+link_re_any = re.compile(r'\[\[(\d{2}-\d{4})')
+inbound: set[str] = set()
+outbound: dict[str, set[str]] = {}
+_bases = [b for b in (bo.COLLECT, bo.PENDING, bo.ARCHIVE,
+                      getattr(bo, "CONCEPTS", None)) if b]
+for base in _bases:
+    for p in base.rglob("*.md"):
+        try:
+            t = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if bo.AUTO_BEGIN not in t:
+            continue
+        m = NO_RE.search(t)
+        src = m.group(1) if m else None   # 概念页无 no,只贡献出链
+        auto = t.split(bo.AUTO_BEGIN, 1)[1].split(bo.AUTO_END, 1)[0]
+        outs = {lk for lk in link_re_any.findall(auto)
+                if not src or lk != src}
+        if src:
+            outbound[src] = outs
+        inbound |= outs
+isolated = [no for no, outs in outbound.items()
+            if no in all_nos and not outs and no not in inbound]
+
 print("== 形态分布 ==")
 for k, v in sorted(stats.items()):
     print(f"  {k}: {v}")
@@ -127,4 +154,7 @@ for x in pure_tag_h1[:5]:
     print(f"  {x}")
 print(f"== 超长标题(>60字): {len(long_title)} 篇 ==")
 for x in long_title[:5]:
+    print(f"  {x}")
+print(f"== R214 孤立笔记(零入链+零出链): {len(isolated)} 条 ==")
+for x in sorted(isolated)[:15]:
     print(f"  {x}")
