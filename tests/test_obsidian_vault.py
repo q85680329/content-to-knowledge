@@ -7,8 +7,11 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -603,3 +606,50 @@ def test_r213_music_exempt_and_hard_gate():
     assert cov is not None and cov < cv.COVER_MIN
     # chars=4 < 100 → 不满足硬信号(soft/music 路径处理)
     assert cv.HARD_MIN_DURATION == 60.0 and cv.COVER_MIN == 0.70
+
+
+# ---- R204:KDocs API 客户端与云盘拉取(12-15 拍板走 API 路线) ----
+
+def _import_kdocs():
+    import kdocs_client
+    import pull_wps_cloud
+    return kdocs_client, pull_wps_cloud
+
+
+def test_r204_pull_norm_rel_and_mtime_defensive():
+    """flat 接口字段名未实测,norm_rel/mtime 多候选防御解析。"""
+    kc, pull = _import_kdocs()
+    # path 字段优先
+    assert pull.norm_rel({"path": "报表/销售.xlsx", "fname": "x.xlsx"}) == "报表/销售.xlsx"
+    # 无 path 退 fname
+    assert pull.norm_rel({"fname": "a.docx"}) == "a.docx"
+    # 全空退 file_token
+    assert pull.norm_rel({"file_token": "tok123"}) == "tok123"
+    assert pull.file_mtime_size({"mtime": 1700, "fsize": 5}) == (1700, 5)
+    assert pull.file_mtime_size({}) == (0, 0)
+
+
+def test_r204_pull_state_daily_reset(tmp_path, monkeypatch):
+    kc, pull = _import_kdocs()
+    monkeypatch.setattr(pull, "STATE", tmp_path / "pull-state.json")
+    st = pull.load_state()
+    st["downloads_today"] = 300
+    st["files"] = {"tok": {"name": "a.xlsx", "size": 1, "mtime": 1, "path": "x"}}
+    st["online_docs"] = ["a.khi"]
+    pull.save_state(st)
+    st2 = pull.load_state()
+    assert st2["downloads_today"] == 300          # 同日不重置
+    assert "tok" in st2["files"] and st2["online_docs"] == ["a.khi"]
+    # 跨天重置:改 state 里的 date 字段
+    raw = json.loads((tmp_path / "pull-state.json").read_text(encoding="utf-8"))
+    raw["date"] = "2000-01-01"
+    (tmp_path / "pull-state.json").write_text(json.dumps(raw), encoding="utf-8")
+    st3 = pull.load_state()
+    assert st3["downloads_today"] == 0            # 新一天额度回满
+    assert "tok" in st3["files"]                  # 但已拉清单保留(断点续传)
+
+
+def test_r204_kdocs_credentials_missing_message():
+    kc, _pull = _import_kdocs()
+    with pytest.raises(kc.KdocsError, match="developer.kdocs.cn"):
+        kc.load_credentials()          # 项目内未放凭证 → 报错带指引
