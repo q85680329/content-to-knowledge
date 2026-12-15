@@ -182,6 +182,64 @@ def md_quote(text: str, prefix: str = "> ") -> str:
     return "\n".join(prefix + ln if ln else prefix.rstrip() for ln in lines)
 
 
+def _title_bigrams(title: str) -> set[str]:
+    """标题 → 2-gram 集合（CJK/字母数字连续对）。纯函数，pytest 覆盖。"""
+    s = re.sub(r"[^\w\u4e00-\u9fff]+", "", title or "").lower()
+    return {s[i:i + 2] for i in range(len(s) - 1)} if len(s) >= 2 else set()
+
+
+def isolated_fallback_links(
+        planned: list[tuple], max_links: int = 2) -> dict[str, list[dict]]:
+    """R215：plan 未算出 related 的条目 → 标题重叠（同卷）+ 同卷相邻兜底。
+
+    返回 {no: [{"no": 目标编号, "title": 目标标题}]}，只给本来就要写
+    「相关条目」区渲染的形态（no/title 字段与 bk.plan 的 related 同构）。
+    规则：
+      1. 候选 = extra["related"] 为空的条目；
+      2. 强信号：同卷标题 bigram 重叠 ≥2 → 取重叠最大的前 max_links 条；
+      3. 弱兜底：强信号为空时，取同卷编号相邻（seq±1，采集流上下文）1 条；
+      4. 都没有 → 保持孤立（诚实残余，不硬凑噪声链接）。
+    纯函数（只读 planned，不改 extra），pytest 覆盖。
+    """
+    metas = []
+    for folder, row, extra, no in planned:
+        metas.append({
+            "no": no, "folder": folder, "seq": int(row["seq"]),
+            "title": row.get("title") or "",
+            "grams": _title_bigrams(row.get("title") or ""),
+            "has_related": bool(extra.get("related")),
+        })
+    by_folder: dict[object, list[dict]] = {}
+    for m in metas:
+        by_folder.setdefault(m["folder"], []).append(m)
+
+    out: dict[str, list[dict]] = {}
+    for m in metas:
+        if m["has_related"]:
+            continue
+        # 强信号：同卷 bigram 重叠 ≥2
+        scored: list[tuple[int, str, str]] = []
+        for o in by_folder[m["folder"]]:
+            if o["no"] == m["no"]:
+                continue
+            overlap = m["grams"] & o["grams"]
+            if len(overlap) >= 2:
+                scored.append((len(overlap), o["no"], o["title"]))
+        scored.sort(key=lambda x: -x[0])
+        picked = [{"no": n, "title": t} for _, n, t in scored[:max_links]]
+        # 弱兜底：同卷相邻编号（前一条优先，缺失再后一条）
+        if not picked:
+            sibs = sorted(by_folder[m["folder"]], key=lambda x: x["seq"])
+            idx = next(i for i, x in enumerate(sibs) if x["no"] == m["no"])
+            for j in (idx - 1, idx + 1):
+                if 0 <= j < len(sibs) and sibs[j]["no"] != m["no"]:
+                    picked = [{"no": sibs[j]["no"], "title": sibs[j]["title"]}]
+                    break
+        if picked:
+            out[m["no"]] = picked
+    return out
+
+
 def build_note(row: dict, extra: dict, no: str, domain: str,
                link_index: dict[str, str], faith: str) -> tuple[str, str, list[str]]:
     """返回 (文件名, 完整正文, 图片 URL 列表)。"""
@@ -1042,6 +1100,20 @@ def main() -> int:
     link_index: dict[str, str] = {}
     for _folder, _row, _extra, no in planned:
         link_index[no] = no
+
+    # R215（12-15 用户拍板「加双链」）：孤立笔记兜底互链。bk.plan 的
+    # related_map 只认夹内特异性标签重叠，实测 474 条零双链全是「无共同
+    # 标签」的漏网——用标题 bigram 重叠（同卷，≥2 个）+ 同卷相邻编号
+    # （采集流上下文）二级兜底，注入既有「相关条目」区，零改动渲染层。
+    fb_links = isolated_fallback_links(planned)
+    n_fb = 0
+    for folder, row, extra, no in planned:
+        extra_links = fb_links.get(no)
+        if extra_links and not extra.get("related"):
+            extra["related"] = extra_links
+            n_fb += 1
+    if n_fb:
+        print(f"R215 孤立兜底：{n_fb} 条补相关条目双链")
 
     stats: Counter = Counter()
     used: set[str] = set()
