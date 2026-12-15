@@ -3977,6 +3977,25 @@ def check_r35_render(conn) -> None:
         "99-规则/ 五文件文档化收录标准/领域定义/命名/排版/AI 协作入口，"
         "platform 字段化并新增失效收藏全局视图。",
     )
+    # R210b：分类二次修正层 + abstract 去重（用户 16:35 拍板后实施）
+    _ps210 = (ROOT / "scripts" / "plan_structure.py").read_text(encoding="utf-8")
+    _rules_doc210 = ""
+    try:
+        _rules_doc210 = (_vault210 / "99-规则" / "排版规范.md").read_text(
+            encoding="utf-8")
+    except OSError:
+        pass
+    check(
+        "Q210b 分类二次修正层(_r210_recorrect 三分规则/工具词收紧) + 排版规范已去 abstract",
+        "_r210_recorrect" in _ps210
+        and "_R210_PPT_BIZ" in _ps210
+        and '"软件", "下载"' in _ps210            # 工具词收紧后的形态
+        and "abstract] 一句话" not in _rules_doc210
+        and "讲了什么" in _rules_doc210,
+        "公众号收藏三类系统性误判（PPT 散三卷/软件工具混家居生活/商业职场混"
+        "足球攻略），修正层按用户拍板的三分规则重排 domains[0]；笔记「一句话」"
+        "与「讲了什么」逐字重复（抽查 300 条 297 条相同）已删 abstract 块。",
+    )
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",

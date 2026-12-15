@@ -456,6 +456,109 @@ def _as_model(domain: str, confidence: float) -> dict:
     }
 
 
+# ---- R210（2026-12-15）：领域二次修正层 --------------------------------
+# 背景：用户抽查公众号收藏，发现三类系统性误判（用户 16:35 拍板按此规则修正）。
+#   ① PPT 内容散在 ai/business/design 三卷 → 三分规则：
+#      汇报/述职场景 → business；模板/版式/设计 → design；AI 工具/提示词 → ai
+#   ② 软件工具类（App/下载器/NAS/插件…）被「神器」「家庭」字样带进家居生活 → hardware
+#   ③ 商业职场混入足球攻略/网盘工具/虚拟定位/Gemini 内容 → 各归各位
+#   ④ 个人信息（联系方式/电话/户名）不进任何领域卷 → 留待判断（用户处置）
+# 原则：只动「关键词组合明确指向另一领域」的条目，宁缺毋滥；人工裁定
+# （human_domain）优先级最高，修正层不碰；命中时在 cls["_r210"] 留痕。
+_R210_PPT_BIZ = ("汇报", "述职", "老板", "打工人", "年终", "周报",
+                 "销售汇报", "运营可视化", "职场", "会议纪要")
+_R210_PPT_DESIGN = ("模板", "版式", "排版", "美化", "审美", "设计")
+_R210_PPT_AI = ("AI", "ai", "提示词", "Gemini", "生成", "NotebookLM",
+                "Kimi", "Skill", "Agent", "GPT", "DeepSeek")
+# 注意：不放「神器」「工具」「打卡」「系统」「Star」「白嫖」——
+# 「系统学习」「Pol Star」「白嫖干货」首轮实测全误伤（16:41 收紧），
+# 系统类用复合词，Star 用 "k Star"（GitHub star 数格式）。
+_R210_TOOL = ("App", "APP", "app", "软件", "下载", "磁力", "直播源", "NAS",
+              "Docker", "插件", "安装包", "网盘", "浏览器", "脚本", "开源",
+              "GitHub", "k Star", "TVBox", "虚拟定位", "破解", "越狱",
+              "Windows", "Win10", "Win11", "win10", "PC端", "PC", "模拟器",
+              "网站", "Dism", "驱动", "重装系统", "系统优化", "管理系统",
+              "操作系统", "纯净系统", "系统镜像", "精简系统")
+_R210_SPORTS = ("实况足球", "PES", "pes", "球员", "阵型", "战术", "足球",
+                "妖人", "球探", "金童", "教练面板", "eFootball", "FIFA",
+                "fifa", "工资帽", "阵容搭配")
+_R210_PERSONAL = ("联系方式", "户名", "手机号")
+
+
+def _r210_recorrect(title: str, cls: dict) -> dict:
+    """R210 领域二次修正：只重排 domains[0]，不产生新结构。"""
+    if not cls.get("domains"):
+        return cls
+    cur = cls["domains"][0]
+    t = title or ""
+
+    # ④ 个人信息：电话/户名/联系方式 → 不进领域卷（domains 置空 → 待判断）
+    # 手机号用前后断言防抖音长数字 ID 误匹配（首轮实测 "Douyin favorite
+    # 7149…" 被误判，16:38 修正）。
+    if any(w in t for w in _R210_PERSONAL) or re.search(r"(?<!\d)1[3-9]\d{9}(?!\d)", t):
+        fixed = dict(cls)
+        fixed["domains"] = []
+        fixed["_r210"] = "personal-info → 待判断"
+        return fixed
+
+    # ① PPT 三分规则（用户拍板：工具看AI、场景看职场、模板看设计）
+    if "PPT" in t or "ppt" in t:
+        if any(w in t for w in _R210_PPT_BIZ) and cur != "business":
+            fixed = dict(cls)
+            fixed["domains"] = ["business"] + [d for d in cls["domains"][1:]]
+            fixed["_r210"] = f"PPT汇报场景: {cur} → business"
+            return fixed
+        if any(w in t for w in _R210_PPT_DESIGN) and cur != "design":
+            fixed = dict(cls)
+            fixed["domains"] = ["design"] + [d for d in cls["domains"][1:]]
+            fixed["_r210"] = f"PPT模板设计: {cur} → design"
+            return fixed
+        # AI 做PPT 的工具/提示词归 ai：已在 ai 则不动，在别卷也归 ai
+        if any(w in t for w in _R210_PPT_AI) and cur != "ai":
+            fixed = dict(cls)
+            fixed["domains"] = ["ai"] + [d for d in cls["domains"][1:]]
+            fixed["_r210"] = f"PPT工具提示词: {cur} → ai"
+            return fixed
+
+    # ③ 商业职场混入的非商业内容（足球攻略/工具/AI）
+    if cur == "business":
+        if any(w in t for w in _R210_SPORTS):
+            fixed = dict(cls)
+            fixed["domains"] = ["sports"] + [d for d in cls["domains"][1:]]
+            fixed["_r210"] = "足球攻略误入商业职场 → sports"
+            return fixed
+        if any(w in t for w in _R210_TOOL):
+            fixed = dict(cls)
+            fixed["domains"] = ["hardware"] + [d for d in cls["domains"][1:]]
+            fixed["_r210"] = "软件工具误入商业职场 → hardware"
+            return fixed
+        if any(w in t for w in _R210_PPT_AI):
+            fixed = dict(cls)
+            fixed["domains"] = ["ai"] + [d for d in cls["domains"][1:]]
+            fixed["_r210"] = "AI内容误入商业职场 → ai"
+            return fixed
+
+    # ② 家居生活混入的软件工具（NAS/App/下载器/直播源…）
+    if cur == "home" and any(w in t for w in _R210_TOOL):
+        fixed = dict(cls)
+        fixed["domains"] = ["hardware"] + [d for d in cls["domains"][1:]]
+        fixed["_r210"] = "软件工具误入家居生活 → hardware"
+        return fixed
+
+    # 音乐乐器里的盗版歌曲下载器（「VIP付费歌曲免费下载神器」不是乐器内容）。
+    # 注意不能放宽到「插件/安装包/破解」——混响插件、机架声卡调试是正经
+    # 音乐制作内容（首轮实测误伤 45 条，16:40 收窄）。
+    if cur == "music" and any(w in t for w in (
+            "付费歌曲", "免费下载", "无损下载", "VIP歌曲", "歌曲下载",
+            "破解版")):
+        fixed = dict(cls)
+        fixed["domains"] = ["hardware"] + [d for d in cls["domains"][1:]]
+        fixed["_r210"] = "下载工具误入音乐乐器 → hardware"
+        return fixed
+
+    return cls
+
+
 def classify_item_with_fallback(
     title: str,
     desc: str = "",
@@ -487,17 +590,18 @@ def classify_item_with_fallback(
 
     cls = classify_item(title, desc=desc, tags=tags)
     if cls["domains"]:
-        return cls
+        # R210：分类结果过二次修正层（人工裁定已在上面的 override 返回，不经修正）
+        return _r210_recorrect(title, cls)
     if extra_tags and media_kind != "image":
         base = list(tags) if tags is not None else list(extract_tags(f"{title} {desc or title}"))
         alt = classify_item(title, desc=desc, tags=base + list(extra_tags))
         if alt["domains"]:
-            return alt
+            return _r210_recorrect(title, alt)
     if uid:
         hit = load_model_classify().get(uid) or {}
         domain = hit.get("domain") or ""
         if domain in DOMAIN_KEYS:
-            return _as_model(domain, float(hit.get("confidence") or 0))
+            return _r210_recorrect(title, _as_model(domain, float(hit.get("confidence") or 0)))
     return cls
 
 

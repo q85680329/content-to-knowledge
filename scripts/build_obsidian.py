@@ -237,8 +237,9 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
 
     body: list[str] = [f"# {display_title(title)}", ""]
     lead = (extra.get("summary") or "").strip()
-    if show_derived and lead:
-        body += ["> [!abstract] 一句话", *md_quote(lead).splitlines(), ""]
+    # R210（2026-12-15）：删掉「> [!abstract] 一句话」——用户指出后抽查 300
+    # 条，297 条与「## 讲了什么」逐字相同（同用 lead 变量），纯重复零增益。
+    # 第一屏改为：速览（元信息）→ 讲了什么（一句话概括）。
 
     # 元信息 callout：比原来的两列表格更省空间，手机上也更窄
     metas = []
@@ -483,16 +484,17 @@ RULE_FILES: dict[str, str] = {
 每篇笔记自上而下（详见设计稿 `output/R210-知识库定版设计稿.md` §三）：
 
 1. **frontmatter**：title/aliases/tags/author/source/domain/no/seq/media/platform/layer/faith/status/collected/evidence/type/content_hash（失效条目另加 失效日期）
-2. `> [!abstract]` 一句话
-3. `> [!info]` 速览（作者 · 类型 · 字数 · 编号）
-4. `> [!warning]` 核对提示 / 失效提示（仅命中时出现）
-5. `## 图片`（图文类内联不折叠；视频类折叠在文末）
-6. `> [!quote]-` 口播原文（折叠）
-7. `> [!note]-` 画面文字 OCR（折叠）
-8. `## 相关条目`（双链最多 6 条）
-9. 尾部标签行 + 「我的笔记」手写区（生成器永不覆盖）
+2. `> [!info]` 速览（作者 · 类型 · 字数 · 编号）
+3. `> [!warning]` 核对提示 / 失效提示（仅命中时出现）
+4. `## 图片`（图文类内联不折叠；视频类折叠在文末）
+5. `## 讲了什么`（一句话概括，即原「一句话」；R210 起不再单列 abstract 块——与这里逐字重复）
+6. `## 可能问到` / `## 要点` / `## 适合谁`
+7. `> [!quote]-` 口播原文（折叠）
+8. `> [!note]-` 画面文字 OCR（折叠）
+9. `## 相关条目`（双链最多 6 条）
+10. 尾部标签行 + 「我的笔记」手写区（生成器永不覆盖）
 
-callout 仅 5 种：abstract / quote / example / warning / note（另有 info 速览行）。
+callout 仅 4 种：info / quote / example / warning / note。abstract 已于 R210 移除（与「讲了什么」重复）。
 """,
     "AI协作入口.md": """\
 # AI 协作入口

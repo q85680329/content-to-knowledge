@@ -245,3 +245,65 @@ def test_r210_gone_view_and_bases_migration_filters():
             assert 'file.hasTag("收藏/抖音")' in dy
         finally:
             bo.NAV = old_nav
+
+
+# ---- R210 二次修正层（用户 16:35 拍板的三分规则 + 三轮误伤收紧） ----
+
+import plan_structure as ps  # noqa: E402
+
+
+def _base_cls(domain):
+    return {"intent": "learn", "domains": [domain], "needs_review": False,
+            "intent_inferred": True, "intent_source": "fallback",
+            "d_score": 1, "i_score": 0}
+
+
+def test_r210_ppt_rule_three_way_split():
+    # 汇报场景 → business
+    got = ps._r210_recorrect(
+        "不会写PPT的我，如何用AI做出让老板惊艳的年终汇报", _base_cls("ai"))
+    assert got["domains"][0] == "business"
+    assert "_r210" in got
+    # 模板设计 → design
+    got = ps._r210_recorrect("AI一键美化ppt工具-PPTUP", _base_cls("ai"))
+    assert got["domains"][0] == "design"
+    # AI 工具/提示词 → ai
+    got = ps._r210_recorrect("封神！这个AI做PPT绝了！", _base_cls("design"))
+    assert got["domains"][0] == "ai"
+
+
+def test_r210_tool_words_not_marketing_words():
+    # 「神器」是带货万能词：擦窗器不能因它判成软件
+    got = ps._r210_recorrect("轻巧简易的擦窗器，特好上手#擦窗神器", _base_cls("home"))
+    assert got["domains"][0] == "home"
+    # 真软件信号要命中
+    got = ps._r210_recorrect("吊打某雷｜老司机私藏的磁力下载神器", _base_cls("home"))
+    assert got["domains"][0] == "hardware"
+    # 「系统学习」「Pol Star」「白嫖干货」不触发（三轮实测误伤样本）
+    got = ps._r210_recorrect(
+        "【财经公开课】股票投资入门30讲，系统学习股票投资", _base_cls("business"))
+    assert got["domains"][0] == "business"
+    got = ps._r210_recorrect("2000公里的BRZ就要清洁内饰？Pol Star使用体验", _base_cls("home"))
+    assert got["domains"][0] == "home"
+    got = ps._r210_recorrect("纯干货允许白嫖，KTV唱歌声乐教程", _base_cls("music"))
+    assert got["domains"][0] == "music"
+
+
+def test_r210_business_sports_and_music_piracy():
+    got = ps._r210_recorrect("工资帽和阵容搭配推荐", _base_cls("business"))
+    assert got["domains"][0] == "sports"
+    got = ps._r210_recorrect("各大音乐平台VIP付费歌曲免费下载神器", _base_cls("music"))
+    assert got["domains"][0] == "hardware"
+    # 音频插件是正经音乐内容，不能被误迁
+    got = ps._r210_recorrect("混响插件 iZotope Neoverb v1.2.0", _base_cls("music"))
+    assert got["domains"][0] == "music"
+
+
+def test_r210_personal_info_goes_unclassified():
+    got = ps._r210_recorrect("大连各派出所联系方式.xls", _base_cls("ai"))
+    assert got["domains"] == []
+    got = ps._r210_recorrect("辽宁沈阳和平区皮皮收 18842645558", _base_cls("estate"))
+    assert got["domains"] == []
+    # 抖音长数字 ID 不是手机号（首轮实测误伤样本）
+    got = ps._r210_recorrect("Douyin favorite 7149169992913800489", _base_cls("fashion"))
+    assert got["domains"] == ["fashion"]
