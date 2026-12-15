@@ -292,7 +292,7 @@ def ingest_sources(manifest_path: Path, args: argparse.Namespace) -> int:
             rc = subprocess.run(
                 [sys.executable, str(ROOT / "scripts" / "shadow_decision.py"),
                  "--apply", "--only-unmarked", "--db", args.db],
-                capture_output=True, text=True, timeout=180,
+                capture_output=True, text=True, timeout=900,
             )
             tail = (rc.stdout or "").strip().split("\n")[-1] if rc.stdout else ""
             print(f"\nA17 增量打标：{'OK' if rc.returncode == 0 else '失败'} {tail}")
