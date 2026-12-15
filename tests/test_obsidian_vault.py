@@ -684,3 +684,44 @@ def test_r204b_report_manifest_rows_shape():
     assert row["kind"] == "wps" and row["bucket"] == "公司报表"
     # 主循环口径:报表桶文件命中即 continue,不进 ima manifest —— 用函数单测验证
     assert wps.is_report(Path(row["target"]))
+
+
+# ---- R214:概念矛盾检测(LLM 批,内容级 lint 第三件) ----
+
+def _import_cc():
+    import detect_concept_conflicts as cc
+    return cc
+
+
+def test_r214_group_hits_alias_and_threshold():
+    cc = _import_cc()
+    hits = [
+        {"term": "智能体", "def": "自动执行的系统", "uid": "u1",
+         "title": "甲", "first_seen": "2026-01-01T00:00:00"},
+        {"term": "Agent", "def": "另一种说法", "uid": "u2",
+         "title": "乙", "first_seen": "2026-02-01T00:00:00"},
+        {"term": "RAG", "def": "检索增强", "uid": "u1",
+         "title": "甲", "first_seen": "2026-01-01T00:00:00"},
+        {"term": "MCP", "def": "协议", "uid": "u3",
+         "title": "丙", "first_seen": "2026-03-01T00:00:00"},
+    ]
+    groups, display = cc.group_hits(hits)
+    # 别名归并:智能体→Agent 同组;def/uid/时间关联保留
+    assert len(groups[cc.concept_key("Agent")]) == 2
+    assert groups[cc.concept_key("Agent")][0]["def"] == "自动执行的系统"
+    assert display[cc.concept_key("Agent")] == "Agent"
+    # 单次概念保留(不设门槛,门槛在 main 过滤 >=2)
+    assert len(groups[cc.concept_key("RAG")]) == 1
+
+
+def test_r214_self_retracted_detection():
+    cc = _import_cc()
+    # reason 含自我推翻措辞 → 弱信号
+    assert cc._self_retracted(
+        {"clean": False},
+        {"reason": "…故不构成确凿的 contradiction 或 outdated。因此，clean: true。"})
+    # 整组 clean=true 仍报条目 → 弱信号
+    assert cc._self_retracted({"clean": True}, {"reason": "说法不同"})
+    # 正常确凿问题 → 不降级
+    assert not cc._self_retracted(
+        {"clean": False}, {"reason": "两条定义对同一事实互斥。"})

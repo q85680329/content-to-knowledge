@@ -4087,6 +4087,23 @@ def check_r35_render(conn) -> None:
         "（bucket=公司报表，仍可检索）不产 ima md；关键词宁宽勿漏——误入"
         "报表桶只是不投 ima，误投是数据外流。",
     )
+    # R214：概念矛盾检测（12-15，Karpathy Lint 第三件，孤立笔记已扫描）
+    _cc214 = (ROOT / "scripts" / "detect_concept_conflicts.py").read_text(
+        encoding="utf-8")
+    check(
+        "Q214 概念矛盾检测：R211 归并口径复用 + 自我推翻分层 + 判定缓存",
+        "def group_hits" in _cc214
+        and "CONCEPT_ALIASES" in _cc214                # 与 R211 同口径归并
+        and "def _self_retracted" in _cc214            # 弱信号分层
+        and "clean: true" in _cc214                    # 推翻措辞识别
+        and "R214-judge-results.json" in _cc214        # 判定缓存可复现
+        and 'task="r214-conflict"' in _cc214,          # 成本记账独立路径
+        "矛盾/过时结论检测是内容级 lint 缺位的一件（孤立笔记已由"
+        "scan_vault_issues 覆盖）。同概念跨条目 def 由不同时间视频产出，"
+        "天然可能互斥/过时（实测变调夹两条 def 功能描述互斥）。LLM 按组"
+        "判定，自我推翻（reason 自己说无冲突却仍列入）降级弱信号不与确凿"
+        "问题混排；判定结果落缓存保证报告可复现。",
+    )
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",
