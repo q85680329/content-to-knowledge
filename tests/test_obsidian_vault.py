@@ -141,6 +141,10 @@ def test_r206_clean_title_strips_trailing_tags():
     assert bo.clean_title("#这个杀手不太冷 稍有难度 加油～ #吉他") == "#这个杀手不太冷 稍有难度 加油～"
     # 整条都是标签 → 兜底原标题
     assert bo.clean_title("#fifa23") == "#fifa23"
+    # R210d：中文话题带尾部 # 的连续标签串（「#A#B#C#」R206 正则剥不掉）
+    assert bo.clean_title(
+        "年会上，如何讲话显得你有领导力#企业管理#领导力#表达#") == \
+        "年会上，如何讲话显得你有领导力"
     assert bo.clean_title("") == "无标题"
 
 
@@ -339,6 +343,55 @@ def test_r210c_sweep_orphans(tmp_path, monkeypatch):
     gone_valid.write_text(note("12-0005"), encoding="utf-8")
     deleted2, _kept2 = bo.sweep_orphans({"11-0001", "11-0003"}, {"12-0005"})
     assert deleted2 == 1 and not stale.exists() and gone_valid.exists()
+
+
+# ---- R210d：无口播条目画面文字内联 + 相关条目 label 净化 ----
+
+
+def test_r210d_weak_speech_ocr_inline():
+    extra = _mk_extra()
+    extra["ocr"] = "[关键帧] 1) 「画面」：发言稿模板"
+    extra["weak_speech"] = True
+    extra["summary"] = "摘要仅供参考"
+    _fname, full, _imgs = bo.build_note(
+        _mk_row("video"), extra, "11-0001", "AI 与效率", {}, "ok")
+    # 画面文字是这类条目的正文主体：内联展开，不再折叠
+    assert "## 画面文字" in full
+    assert "[关键帧] 1) 「画面」：发言稿模板" in full
+    assert "> [!note]- 画面文字" not in full
+
+
+def test_r210d_no_verifiable_ocr_inline_outside_show_derived():
+    extra = _mk_extra()
+    extra["ocr"] = "唯一的画面文字内容"
+    extra["no_verifiable_body"] = True
+    _fname, full, _imgs = bo.build_note(
+        _mk_row("video"), extra, "11-0001", "AI 与效率", {}, "ok")
+    assert "## 画面文字" in full and "唯一的画面文字内容" in full
+    assert "> [!note]- 画面文字" not in full
+
+
+def test_r210d_normal_video_ocr_still_collapsed():
+    extra = _mk_extra()
+    extra["ocr"] = "字幕证据，补充性质"
+    _fname, full, _imgs = bo.build_note(
+        _mk_row("video"), extra, "11-0001", "AI 与效率", {}, "ok")
+    assert "> [!note]- 画面文字（9 字，点击展开）" in full
+    assert "## 画面文字" not in full          # 正常条目不内联
+
+
+def test_r210d_related_label_strips_tags():
+    extra = _mk_extra()
+    extra["related"] = [
+        {"no": "11-0002", "title": "年会上如何讲话显得你有领导力#企业管理#领导力"},
+        {"no": "11-0003", "title": "#AI免费生成视频#素材分享"},
+    ]
+    _fname, full, _imgs = bo.build_note(
+        _mk_row("video"), extra, "11-0001", "AI 与效率",
+        {"11-0002": "11-0002", "11-0003": "11-0003"}, "ok")
+    assert "[[11-0002|年会上如何讲话显得你有领导力]]" in full
+    # 纯标签串标题转可读形式
+    assert "[[11-0003|AI免费生成视频 · 素材分享]]" in full
 
 
 # ---- R210 二次修正层（用户 16:35 拍板的三分规则 + 三轮误伤收紧） ----

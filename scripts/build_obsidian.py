@@ -95,7 +95,10 @@ def safe_name(text: str, limit: int = 44) -> str:
 # R206：标题尾部的话题标签/账号提及（#xxx、@xxx，可紧贴汉字）是人读噪音，
 # 从文件名与大标题剥离；仅剥尾部，开头 #（如「#这个杀手不太冷」）是正文保留。
 # 两个分支：\s[#@]…（空白分隔）与 [#@]…（紧贴汉字）；纯词（加油～）绝不剥。
-_TRAILING_TAG_RE = re.compile(r"\s[#@][^\s#@]+$|[#@][^\s#@]+$")
+# R210d：抖音中文话题标签常见「#表达#」带尾部 # 的形态（R206 正则要求
+# 标签以非 # 字符结尾，连续标签串「#A#B#C#」一个都剥不掉——相关条目
+# label 实测残留整串标签）。允许可选的尾部 #，while 循环逐个剥。
+_TRAILING_TAG_RE = re.compile(r"\s[#@][^\s#@]+#?$|[#@][^\s#@]+#?$")
 
 
 def clean_title(title: str) -> str:
@@ -274,6 +277,11 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     if show_derived:
         if lead:
             body += ["## 讲了什么", "", lead, ""]
+        # R210d：无有效口播的条目，画面文字就是正文主体——内联展开不折叠
+        # （此前折叠在文末，打开笔记第一屏只有一条核对提示，正文藏起来看不见，
+        # 用户验收指出）。有口播的正常条目维持文末折叠不变。
+        if ocr and (extra.get("weak_speech") or extra.get("no_verifiable_body")):
+            body += ["## 画面文字", "", ocr, ""]
         # 与 build_kb.render_entry 同源：points 用 "|" 分隔（不是 "·"）
         pts = [re.sub(r"^[-·]\s*", "", p.strip())
                for p in (extra.get("points") or "").split("|") if p.strip()]
@@ -332,12 +340,17 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     if is_gallery and images:
         body += image_block(True)
 
+    # no_verifiable_body 条目 show_derived=False（互斥：hints 分支 elif），
+    # 画面文字是唯一内容，在外层补内联渲染
+    if ocr and extra.get("no_verifiable_body"):
+        body += ["## 画面文字", "", ocr, ""]
+
     # 口播原文：折叠 callout，默认不占版面，需要时点开
     text = (extra.get("text") or "").strip()
     if text:
         body += [f"> [!quote]- 口播原文（{chars or len(text)} 字，点击展开）",
                  *md_quote(text).splitlines(), ""]
-    if ocr:
+    if ocr and not (extra.get("weak_speech") or extra.get("no_verifiable_body")):
         body += [f"> [!note]- 画面文字（{len(ocr)} 字，点击展开）",
                  *md_quote(ocr).splitlines(), ""]
 
@@ -353,7 +366,10 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
             target = link_index.get(ref)
             if not target:
                 continue
-            label = re.sub(r"[\[\]|]", " ", str(rel.get("title") or ref)).strip()
+            # R210d：label 走 display_title——剥尾部话题标签、纯标签串转
+            # 「A · B · C」；再清一次链接保留字，防止 [[ ]] 破坏双链语法
+            label = re.sub(r"[\[\]|]", " ",
+                           display_title(str(rel.get("title") or ref))).strip()
             links.append(f"- [[{target}|{label}]]")
         if links:
             body += ["## 相关条目", ""] + links + [""]

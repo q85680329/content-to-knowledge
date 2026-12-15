@@ -3896,7 +3896,8 @@ def check_r35_render(conn) -> None:
     check(
         "Q206 文件名去序号：clean_title 剥尾部标签 + [[编号|标题]] alias 双链 + 重名消歧 + planned 索引防悬空",
         "def clean_title" in _bo206
-        and r"\s[#@][^\s#@]+$|[#@][^\s#@]+$" in _bo206  # 纯词不剥，防整串剥光
+        and r"\s[#@][^\s#@]+#?$|[#@][^\s#@]+#?$" in _bo206
+        # R210d：允许可选尾部 #（「#表达#」中文话题形态），纯词不剥防整串剥光
         and 'filename = safe_name(clean) + ".md"' in _bo206
         and "def unique_filename" in _bo206
         and "fname = unique_filename(fname, no, used)" in _bo206
