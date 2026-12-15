@@ -255,6 +255,17 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     # 折叠标题里的字数统计（原速览块遗留的唯一依赖）
     chars = extra.get("chars") or 0
     ocr = (extra.get("ocr") or "").strip()
+    # R210e：微信采集占位句防御剥离——「> 未取得文章正文，已保留原链接…」
+    # 混进口播原文尾部，读起来像内容实际是采集失败说明（DB 74 条已清，
+    # 此处防新采集回写 vault）。剥离后空壳不渲染 quote。
+    text = re.sub(r"\n*>{0,2}\s*未取得文章正文[^\n]*$",
+                  "", (extra.get("text") or "")).strip()
+    # 无有效口播（无原文/纯占位壳/无有效口播标记）：画面文字是正文主体。
+    # 图文类（media=image）除外——R208 定版图片本体已内联在第一屏，OCR
+    # 维持折叠，内联反而把文字墙提到图片前面。
+    no_speech = bool((extra.get("weak_speech")
+                      or extra.get("no_verifiable_body") or not text)
+                     and row.get("media_kind") != "image")
 
     # 第一屏风险提示（失效/核对）紧贴标题，读者第一时间看到
     hints = []
@@ -277,10 +288,10 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     if show_derived:
         if lead:
             body += ["## 讲了什么", "", lead, ""]
-        # R210d：无有效口播的条目，画面文字就是正文主体——内联展开不折叠
+        # R210d/e：无有效口播的条目，画面文字就是正文主体——内联展开不折叠
         # （此前折叠在文末，打开笔记第一屏只有一条核对提示，正文藏起来看不见，
         # 用户验收指出）。有口播的正常条目维持文末折叠不变。
-        if ocr and (extra.get("weak_speech") or extra.get("no_verifiable_body")):
+        if ocr and no_speech:
             body += ["## 画面文字", "", ocr, ""]
         # 与 build_kb.render_entry 同源：points 用 "|" 分隔（不是 "·"）
         pts = [re.sub(r"^[-·]\s*", "", p.strip())
@@ -342,15 +353,15 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
 
     # no_verifiable_body 条目 show_derived=False（互斥：hints 分支 elif），
     # 画面文字是唯一内容，在外层补内联渲染
-    if ocr and extra.get("no_verifiable_body"):
+    if ocr and no_speech and not show_derived:
         body += ["## 画面文字", "", ocr, ""]
 
-    # 口播原文：折叠 callout，默认不占版面，需要时点开
-    text = (extra.get("text") or "").strip()
+    # 口播原文：折叠 callout，默认不占版面，需要时点开；R210e 剥离后
+    # 空壳（纯占位句）不渲染
     if text:
         body += [f"> [!quote]- 口播原文（{chars or len(text)} 字，点击展开）",
                  *md_quote(text).splitlines(), ""]
-    if ocr and not (extra.get("weak_speech") or extra.get("no_verifiable_body")):
+    if ocr and not no_speech:
         body += [f"> [!note]- 画面文字（{len(ocr)} 字，点击展开）",
                  *md_quote(ocr).splitlines(), ""]
 

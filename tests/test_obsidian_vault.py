@@ -373,11 +373,12 @@ def test_r210d_no_verifiable_ocr_inline_outside_show_derived():
 
 def test_r210d_normal_video_ocr_still_collapsed():
     extra = _mk_extra()
+    extra["text"] = "有正常口播原文"
     extra["ocr"] = "字幕证据，补充性质"
     _fname, full, _imgs = bo.build_note(
         _mk_row("video"), extra, "11-0001", "AI 与效率", {}, "ok")
     assert "> [!note]- 画面文字（9 字，点击展开）" in full
-    assert "## 画面文字" not in full          # 正常条目不内联
+    assert "## 画面文字" not in full          # 有口播的条目 OCR 不内联
 
 
 def test_r210d_related_label_strips_tags():
@@ -392,6 +393,51 @@ def test_r210d_related_label_strips_tags():
     assert "[[11-0002|年会上如何讲话显得你有领导力]]" in full
     # 纯标签串标题转可读形式
     assert "[[11-0003|AI免费生成视频 · 素材分享]]" in full
+
+
+# ---- R210e：占位句防御剥离 + 无口播 OCR 内联扩展 ----
+
+
+def test_r210e_placeholder_stripped_from_quote():
+    extra = _mk_extra()
+    extra["text"] = "真实正文内容第一段。\n\n> 未取得文章正文，已保留原链接。文章可能需要在微信验证，或已被删除。"
+    _fname, full, _imgs = bo.build_note(
+        _mk_row("video"), extra, "11-0001", "AI 与效率", {}, "ok")
+    assert "真实正文内容第一段。" in full
+    assert "未取得文章正文" not in full
+    assert "口播原文（10 字" in full     # 字数按剥离后计
+
+
+def test_r210e_pure_shell_no_quote_and_ocr_inline():
+    extra = _mk_extra()
+    extra["text"] = "> 未取得文章正文，已保留原链接。文章可能需要在微信验证，或已被删除。"
+    extra["ocr"] = "画面里只有标题文字"
+    _fname, full, _imgs = bo.build_note(
+        _mk_row("video"), extra, "11-0001", "AI 与效率", {}, "ok")
+    # 纯壳：占位句剥光后不渲染 quote；OCR 内联为正文
+    assert "[!quote]" not in full
+    assert "## 画面文字" in full and "画面里只有标题文字" in full
+
+
+def test_r210e_no_text_no_marker_ocr_inline():
+    # 19-0009 类：faith=ok、无 weak 标记、无口播原文，OCR 短被折叠 → 空洞
+    extra = _mk_extra()
+    extra["ocr"] = "[关键帧] 画面：训练画面。文字：单欢欢"
+    _fname, full, _imgs = bo.build_note(
+        _mk_row("video"), extra, "11-0001", "AI 与效率", {}, "ok")
+    assert "## 画面文字" in full
+    assert "> [!note]- 画面文字" not in full
+
+
+def test_r210e_normal_text_keeps_collapsed_ocr():
+    extra = _mk_extra()
+    extra["text"] = "有正常口播原文"
+    extra["ocr"] = "字幕证据"
+    _fname, full, _imgs = bo.build_note(
+        _mk_row("video"), extra, "11-0001", "AI 与效率", {}, "ok")
+    assert "> [!quote]- 口播原文" in full          # 正常条目 quote 保留
+    assert "> [!note]- 画面文字" in full           # OCR 维持折叠
+    assert "## 画面文字" not in full
 
 
 # ---- R210 二次修正层（用户 16:35 拍板的三分规则 + 三轮误伤收紧） ----
