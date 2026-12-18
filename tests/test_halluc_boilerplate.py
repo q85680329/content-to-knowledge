@@ -49,16 +49,18 @@ def _add(conn, uid: str, native_id: str, title: str, text: str) -> None:
     conn.commit()
 
 
-def test_boilerplate_with_spaces_is_suspect():
+def test_boilerplate_with_spaces_is_clean_but_tracked():
+    """R249 永久化：整条求三连句认得出，但只留痕、不判 suspect。"""
     from core.hallucination import detect_text
 
     r = detect_text(BOILER)
-    assert r.status == "suspect"
-    assert any("幻觉句" in f for f in r.flags)
+    assert r.status == "clean"
+    assert r.flags == []
+    assert any("幻觉句" in s for s in r.skipped)
 
 
 def test_boilerplate_with_punctuation_variants():
-    """ASR 会换成顿号/逗号/换行，这些变体同样要认。"""
+    """ASR 会换成顿号/逗号/换行，这些变体同样要认（只留痕不判疑点）。"""
     from core.hallucination import detect_text
 
     for variant in (
@@ -66,7 +68,8 @@ def test_boilerplate_with_punctuation_variants():
         "请不吝点赞，订阅，转发，打赏支持明镜与点点栏目",
         "请不吝点赞\n订阅\n转发\n打赏支持明镜与点点栏目",
     ):
-        assert detect_text(variant).status == "suspect", variant
+        r = detect_text(variant)
+        assert r.status == "clean" and any("幻觉句" in s for s in r.skipped), variant
 
 
 def test_strip_boilerplate_keeps_real_content():

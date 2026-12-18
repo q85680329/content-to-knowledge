@@ -5,8 +5,8 @@
 本文件锁住三件事不再退化：
 
 1. 人工复核队列只认摘要忠实度疑点；转录质量另有独立口径。
-2. 局部噪声 / 平台常规口播（求三连、字幕组名、单段空转）不再判 suspect；
-   整条只有幻觉句、数字漂移、卡带等硬信号仍判 suspect。
+2. 已知幻觉句（含整条求三连）与局部噪声 / 平台常规口播一律不判 suspect
+   （R249 起整条只留痕）；数字漂移、卡带等硬信号仍判 suspect。
 3. 忠实度判定跟着证据更新，且人工「复核通过」永不被机器翻案。
 """
 from __future__ import annotations
@@ -66,15 +66,16 @@ def test_classify_flags_keeps_hard_signals():
     assert advisory == []
 
 
-def test_classify_flags_blacklist_only_critical_when_whole_transcript_is_it():
-    """「命中已知幻觉句」：整条几乎只有它 → critical；局部命中 → advisory。"""
+def test_classify_flags_blacklist_hit_advisory_whole_and_partial():
+    """R249 永久化：「命中已知幻觉句」整条/局部一律 advisory，不再进人工队列。"""
     boiler = "请不吝点赞订阅转发打赏支持明镜与点点栏目"
-    crit_all, _ = classify_flags(["命中已知幻觉句「明镜与点点栏目…」"], boiler)
-    assert len(crit_all) == 1, "整条只有幻觉句必须保留为硬信号"
+    crit_all, adv_all = classify_flags(["命中已知幻觉句「明镜与点点栏目…」"], boiler)
+    assert crit_all == [], "整条求三连句已降 advisory，不得再判 suspect"
+    assert len(adv_all) == 1
 
     body = "今天讲三件事：如何选琴、如何调音、如何练节拍。" * 5 + boiler
-    _, adv_local = classify_flags(["命中已知幻觉句「明镜与点点栏目…」"], body)
-    assert len(adv_local) == 1, "局部命中只是噪声"
+    crit_local, adv_local = classify_flags(["命中已知幻觉句「明镜与点点栏目…」"], body)
+    assert crit_local == [] and len(adv_local) == 1, "局部命中同样只是留痕"
 
 
 def test_detect_text_does_not_flag_advisory_patterns():
@@ -101,10 +102,11 @@ def test_detect_text_still_flags_real_hallucination():
     assert res.flags
 
 
-def test_detect_text_flags_whole_transcript_blacklist():
-    """整条只有幻觉句 → 仍判 suspect。"""
+def test_detect_text_tracks_whole_transcript_blacklist():
+    """R249 永久化：整条只有幻觉句 → clean + skipped 留痕，不判 suspect。"""
     res = detect_text("请不吝点赞订阅转发打赏支持明镜与点点栏目", "douyin")
-    assert res.status == "suspect"
+    assert res.status == "clean" and res.flags == []
+    assert any("幻觉句" in s for s in res.skipped)
 
 
 # ── 3. 证据口径（effective_speech_chars 不回退画面文字） ────────────────────

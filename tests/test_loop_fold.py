@@ -116,17 +116,17 @@ def test_wps_document_not_folded():
     assert folded != text and fnotes
 
 
-def test_wps_carrier_flags_skipped_but_blacklist_kept():
-    """文档跳过三条卡带规则，但黑名单等平台无关规则照常检出。"""
+def test_wps_carrier_flags_skipped_and_blacklist_tracked():
+    """文档跳过卡带规则；黑名单平台无关，R249 起也只留痕不判疑点。"""
     carrier = detect_text("说明" + "——" * 40 + "结束", "wps")
     assert carrier.status == "clean"
     assert not any("重复" in f for f in carrier.flags)
     assert any("文档类型" in s for s in carrier.skipped)
 
-    # 黑名单命中与平台无关，wps 仍应 suspect
+    # 黑名单命中与平台无关，wps 同样只留痕不判疑点（R249 永久化）
     boiler = detect_text("请不吝点赞 订阅 转发 打赏支持明镜与点点栏目", "wps")
-    assert boiler.status == "suspect"
-    assert any("幻觉句" in f for f in boiler.flags)
+    assert boiler.status == "clean" and boiler.flags == []
+    assert any("幻觉句" in s for s in boiler.skipped)
 
 
 def test_platform_none_and_speech_are_backward_compatible():
