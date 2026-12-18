@@ -215,7 +215,7 @@ def normalize_numeric_tokens(text: str) -> Counter:
 
 
 _BOTH_NUM = re.compile(
-    r"(\d+(?:\.\d+)?)|([" + _CN_CHARS + r"]{1,8})"
+    r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)|([" + _CN_CHARS + r"]{1,8})"
 )
 
 
