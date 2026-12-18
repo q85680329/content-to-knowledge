@@ -94,6 +94,7 @@ STATE_FILE = ROOT / "config" / "state" / "ima_upload_state.json"
 
 sys.path.insert(0, str(ROOT))
 from core import store  # noqa: E402
+from core import concept_filter  # noqa: E402  P2：Excel 错误值过滤（单源）
 from core import entry_format  # noqa: E402  2026-12-05：条目结构化呈现
 from core import image_link  # noqa: E402  2026-12-06：图片直链有效期判定（Q101）
 from core import md_design  # noqa: E402  2026-12-05：按 ima 实测的排版规范
@@ -296,7 +297,7 @@ def load_rows() -> list[dict]:
     store.ensure_seq(conn)  # Q59：稳定序号，一次性分配、只增不改
     items = conn.execute(
         "select uid, native_id, title, author, bucket, note_path, first_seen, "
-        "source_url, seq, media_kind, decision_layer, decision_status from items"
+        "source_url, seq, media_kind, platform, decision_layer, decision_status from items"
         # 【A17 切生产 2026-12-07】进卷口径从 keep_status 两态切到 decision_*：
         #   core/keep  → 主卷（正式分类卷）
         #   review/hold→ 30 弃权卷（进 ima，用户自己判断）
@@ -738,7 +739,8 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
     if row.get("collected"):
         meta_rows.append(("收录", str(row["collected"])[:10]))
     if extra.get("source_url"):
-        meta_rows.append(("来源", extra["source_url"]))
+        # B11/H6：本地 file:// 路径压成可读末段；库里的原值不动。
+        meta_rows.append(("来源", md_design.display_source(extra["source_url"])))
     if extra.get("chars"):
         meta_rows.append(("口播", f"{extra['chars']} 字"))
     if extra.get("media_kind") == "image":
@@ -880,7 +882,7 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
     if extra.get("concepts") and show_derived:
         pairs = [
             f"{c.get('term')}：{c.get('def')}"
-            for c in extra["concepts"]
+            for c in concept_filter.filter_concepts(extra["concepts"])
             if isinstance(c, dict) and c.get("term") and c.get("def")
         ]
         if pairs:
@@ -914,7 +916,7 @@ def render_entry(no: str, row: dict, extra: dict) -> str:
         # R32（2026-12-07）：ASR 卡带的兜底折叠。源头参数已加 no_repeat_ngram_size，
         # 存量能重转的也重转了（scripts/repair_transcripts.py）；剩下音频已删的
         # 只能在这里折叠——否则读者要翻几十屏「每天每夜每天每夜…」。
-        body, loop_notes = fold_loops(raw_body)
+        body, loop_notes = fold_loops(raw_body, row.get("platform"))
         # 2026-12-07：ASR 幻觉句剔除。whisper 在纯音乐/静音段会编出
         # 「请不吝点赞 订阅 转发 打赏支持明镜与点点栏目」——这句进正文，
         # 读者会以为视频里真有人这么说（实测 58 条命中，最长一篇 5170

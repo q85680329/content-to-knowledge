@@ -253,8 +253,12 @@ def test_short_title_truncates():
 
     long_title = "x" * 200
     out = short_title(long_title)
-    assert len(out) <= 81 and out.endswith("…")
+    # R245 批次 6：上限 80 → 150（R242 实测 80 字砍掉大量完整标题的后半段语义）
+    assert len(out) <= 151 and out.endswith("…")
+    assert len(out) == 151  # 150 字 + 省略号；钉住默认值，防改阈值不同步断言
     assert short_title("短标题") == "短标题"
+    # 100 字标题在旧上限 80 会被截断，新上限下应完整保留
+    assert short_title("中" * 100) == "中" * 100
 
 
 def test_split_paragraphs_breaks_long_text():

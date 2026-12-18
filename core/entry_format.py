@@ -280,6 +280,7 @@ def summary_after_lead(summary: str) -> str:
 # ---------------------------------------------------------------- 正文可读性
 
 
+# DEPRECATED (R245)：零调用，见 core/_deprecated/README.md；真相源=可读性旧口径；真相源 core/forms.speech_evidence_chars
 def is_low_readability(text: str) -> bool:
     """口播是否「外文为主 / ASR 乱码」，决定要不要把全文堆给读者。
 
@@ -464,8 +465,13 @@ def _wrap_long_item(text: str, limit: int = 160) -> list[str]:
 _HASHTAG = re.compile(r"[#＃][^\s#＃]+")
 
 
-def short_title(title: str, limit: int = 80) -> str:
+def short_title(title: str, limit: int = 150) -> str:
     """把过长的标题截断。
+
+    R245（2026-12-18 批次 6）：上限 80 → **150**。R242 实测卷内截断
+    347/4093 = 8.5%，其中大量标题是 80~150 字的完整文案，砍在 80 字
+    正好把后半段语义切掉。放宽到 150 保留大多数完整标题；仍不改成
+    「不截断」——超长口播文案整段塞进 `###` 行会变一堵墙（见下文 R26）。
 
     实测：有些抖音收藏的**标题字段就是整段口播文案**——实测 seq=2184
     的标题是 518 字的完整文稿。整段塞进 `### {编号}｜{标题}` 后面，
@@ -482,6 +488,11 @@ def short_title(title: str, limit: int = 80) -> str:
     正文里本来就有全文，不会丢信息。
     """
     title = (title or "").strip()
+    # R245（批次 6）：标题原文自带的 `**粗体**` 标记必须剥掉——ima 会剥标记，
+    # 留在标题行既渲染错又触发 H2 守卫。用 md_design 单源（与守卫共用 _BOLD_RE），
+    # 只去标记保留文字，不动库内 title 原值。
+    from core.md_design import strip_inline_bold
+    title = strip_inline_bold(title)
     bare = _HASHTAG.sub(" ", title)
     bare = re.sub(r"[ \t]{2,}", " ", bare).strip(" ，,、。；;")
     # R28：门槛从 10 字降到 2 字。实测 342 条标题残留话题标签，全是
@@ -526,8 +537,16 @@ def clean_body(text: str) -> str:
         # 强调标记剥掉（**先剥强调，再处理列表符号**——
         # 反过来的话 `- **Role**: x` 会在列表分支提前 continue，
         # 粗体标记永远剥不掉，实测就漏在这一处）
-        s = re.sub(r"\*\*([^*]{1,120})\*\*", r"\1", s)
-        s = re.sub(r"(?<![*\w])\*([^*\n]{1,120})\*(?![*\w])", r"\1", s)
+        #
+        # B11/H2（2026-12-16）：必须**反复剥到稳定**。WPS 表格里的日期
+        # 占位 `****-**-**` 剥一遍只剩 `**--**`，第二遍才干净；一遍版
+        # 会把残留粗体写进卷，ima 渲染时变成半截星号。
+        for _ in range(5):
+            n = re.sub(r"\*\*([^*]{1,120})\*\*", r"\1", s)
+            n = re.sub(r"(?<![*\w])\*([^*\n]{1,120})\*(?![*\w])", r"\1", n)
+            if n == s:
+                break
+            s = n
         # 列表符号 → 中点
         m = re.match(r"^([-*+])\s+(.*)$", s)
         if m:

@@ -22,11 +22,93 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import unquote
 
 # 内嵌图片的数量上限。实测 ima 会自己处理图片的下载/编码/OCR/尺寸，
 # 显示尺寸控制不了——能控制的是数量。一条最多 3 张，再多会把这条
 # 撑得比整卷还长，读者也会被图淹没。
 MAX_EMBED = 3
+
+# 字面星号串（WPS 表格里的日期占位）——见 escape_literal_stars。
+_STAR_CLUSTER_RE = re.compile(r"[*\-–|/.]+")
+_STAR_RUN_RE = re.compile(r"\*{3,}")
+_BOLD_RE = re.compile(r"(?<!\*)\*\*(?!\*)([^*\n]{1,40})(?<!\*)\*\*(?!\*)")
+
+
+def escape_literal_stars(text: str) -> str:
+    """把「3 个以上连续星号」转义成 Markdown 里的字面星号。
+
+    为什么需要
+    ----------
+    WPS 表格模板里日期格式常写成 `****-**-**`（`wps:2fe8a8813a98c7ea`
+    社报表格模板实测，原文自带几十处）。它**不是**粗体，但 Markdown 会把
+    `****` 当成一对空粗体渲染掉 → 读者只看到 `格式：-`，原文信息在渲染层
+    丢失；同时 `**-**` 又会被 H2 守卫（正文不用粗体）当成残留粗体误报。
+
+    规则
+    ----
+    判定「字面星号簇」：一段只由星号和分隔符（- – | / .）组成、且
+    **含 3 个以上连续星号、且含至少一个分隔符**的片段。三个条件缺一不可：
+      · 含 3+ 连续星号 → 不可能是合法粗体（粗体恰好 2 个）；
+      · 含分隔符 → `****-**-**` 这类日期占位是「星号+分隔符」的组合，
+        少了它就无法把 `****-**-**` 里的 2 星组一并转义（它们同属一个
+        占位，不是独立的粗体）；
+      · 整段无字母数字汉字 → 不会误伤 `***强调***` 这种（中文会把片段
+        断开，两侧各成纯星号段、没有分隔符 → 不转义）。
+
+    转义结果 `\\*\\*\\*\\*-\\*\\*-\\*\\*` 在 Obsidian/ima 里渲染回
+    `****-**-**`，字面保留。
+    """
+    if not text:
+        return text or ""
+
+    def sub(m: re.Match) -> str:
+        span = m.group(0)
+        if not _STAR_RUN_RE.search(span):
+            return span
+        if not any(ch in "-–|/" for ch in span):
+            return span
+        return span.replace("*", "\\*")
+
+    return _STAR_CLUSTER_RE.sub(sub, text)
+
+
+def strip_inline_bold(text: str) -> str:
+    """剥掉行内的成对粗体标记，保留其中的文字。
+
+    R245 批次 6（2026-12-18）：标题原文里可能自带 `**强调**`（如
+    douyin:7699001995475171466 标题里的 `**3 个设计 Skill**`）。旧上限 80
+    时它被截断遮住；放宽到 150 后暴露出来 → H2 守卫（ima 会剥粗体标记）
+    报红。这是**渲染层清洗**：只去掉 `#` 号标记，不动库内原文、不删内容。
+    与 `real_bold_spans()` 共用同一个 `_BOLD_RE`，判定口径单一来源——
+    能检测的粗体就能剥掉，不会出现「守卫报红但剥不掉」的死循环。
+    """
+    if not text:
+        return text or ""
+    return _BOLD_RE.sub(lambda m: m.group(1), text)
+
+
+def real_bold_spans(text: str) -> list[str]:
+    """找出**真正的粗体强调**，排除字面星号串。
+
+    为什么需要
+    ----------
+    H2 守卫要拦的是「正文里残留的 `**粗体**`」——ima 会剥掉标记，留着
+    只是噪音（见本模块头部的实测结论）。但字面星号串里的 `**-**` 不是
+    粗体：渲染层已由 escape_literal_stars 转义，这里再挡一道，
+    免得将来有别的路径漏转义时把守卫变成假警报（本次就误报过：
+    `24-商业与职场-46.md` 的 `****-**-**`，原文自带，不是生成缺陷）。
+
+    判据：粗体内容里至少有一个不是 `-*| ` 的字符。真粗体是
+    `**重点**` 这种有实义文字的；`**-**`（内容只有一个短横）不可能是
+    刻意强调，即使漏转义也不会在 ima 里变成可见噪音。
+    """
+    out: list[str] = []
+    for m in _BOLD_RE.finditer(text or ""):
+        inner = m.group(1)
+        if any(ch not in "-*| \t" for ch in inner):
+            out.append(m.group(0))
+    return out
 
 
 def _is_portrait(url: str) -> bool:
@@ -60,6 +142,29 @@ def embed_image(url: str, alt: str) -> str:
     """
     safe = (alt or "").replace("]", "）").replace("[", "（").replace("\n", " ")
     return f"![{safe}]({url})"
+
+
+def display_source(value: str, limit: int = 96) -> str:
+    """元信息「来源」的展示口径（B11/H6）。
+
+    远程 http(s) 链接原样保留（H6 本来就豁免长 URL，且链接本身有用）。
+    本地 ``file:///`` 路径不同：它是一串 URL 编码的 400+ 字绝对路径，
+    在 ima 里既点不开也读不动，只会把元信息表撑成一堵墙。库里的原始
+    source_url 一个字不改，这里只压成「…/末级目录/文件名」的末段。
+    """
+    s = (value or "").strip()
+    if not s.lower().startswith("file:"):
+        return s
+    raw = unquote(s.split("://", 1)[-1]).replace("\\", "/")
+    parts = [p for p in raw.split("/") if p]
+    # 去掉盘符和 C:/Users/<用户> 这层无信息量的前缀
+    if parts and re.fullmatch(r"[A-Za-z]:", parts[0]):
+        parts = parts[1:]
+    if len(parts) >= 2 and parts[0].lower() == "users":
+        parts = parts[2:]
+    tail = "/".join(parts[-2:]) if len(parts) >= 2 else (parts[0] if parts else raw)
+    shown = f"…/{tail}" if len(parts) > 2 else tail
+    return shown[:limit]
 
 
 def meta_table(rows: list[tuple[str, str]]) -> list[str]:
@@ -102,6 +207,7 @@ def bullet_list(items: list[str], max_items: int | None = None) -> list[str]:
     out: list[str] = []
     seq = 0
     for text in shown:
+        text = escape_literal_stars(text)
         if len(text) > 80:
             out.append(f"· {text}")
         else:
