@@ -5120,6 +5120,29 @@ def check_r35_render(conn) -> None:
         "→ numeric_drift 抛异常 → 漂移补扫整段崩溃（实测 1 条含「5,000亿」）。",
     )
 
+    # Q262（R261，2026-12-18）：数字**字符流**不得把千分位拆成多段。
+    # _BOTH_NUM 的阿拉伯数字分支若不含千分位分支，「5,000」会被 finditer
+    # 切成 "5" + "000" 两段 → 字符流变成 "50" → 与真数字 50 撞车 →
+    # numeric_diff 判「数字一个没改」，5,000→50 的真实改数被漏检。
+    # 修法：_BOTH_NUM 首个分支加 `\d{1,3}(?:,\d{3})+`。
+    _b2 = re.search(r"_BOTH_NUM = re\.compile\(\s*r?[\"'](.*?)[\"']", _nm_src, re.S)
+    _b2_pattern = _b2.group(1) if _b2 else ""
+    _b2_ok = bool(_b2_pattern) and "\\d{1,3}(?:,\\d{3})+" in _b2_pattern
+    _stream_ok = False
+    try:
+        from core.numeric import numeric_stream as _ns
+
+        _stream_ok = _ns("价格 5,000") == "5000" and _ns("1,234,567 元") == "1234567"
+    except Exception:  # noqa: BLE001
+        _stream_ok = False
+    check(
+        "Q262 数字字符流不把千分位拆成多段（5,000 不得变成 50）",
+        _b2_ok and _stream_ok,
+        "core/numeric.py 的 _BOTH_NUM 若不含千分位分支，「5,000」会被切成 "
+        "\"5\"+\"000\" → 字符流 \"50\" → 与真数字 50 撞车 → 5,000→50 的"
+        "真实改数被漏检（numeric_diff 判无漂移）。",
+    )
+
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",        'def _alert_level(line: str, source: str = "")' in _cs177
