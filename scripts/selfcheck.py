@@ -5028,6 +5028,54 @@ def check_r35_render(conn) -> None:
         "笔记时目标编号尚未入集 → 实测误报 1733 个/4719 处。R257 已挪到收齐后判定。",
     )
 
+    # Q258（R259，2026-12-18）：CDN 图片本地化的两个口径不得回退——
+    #   ① build_obsidian 写 image-manifest.json 时**必须保留**旧
+    #      url_status / last_download_at。旧实现整份覆盖写，每次重建 vault
+    #      都把下载脚本的状态冲掉，而替换环节按 `status.get(url) != "ok"`
+    #      过滤 → status 空 → 永远不替换链接。
+    #   ② all_urls 的取数口径**必须含 asset/keep**。旧口径只有
+    #      core/keep + review/hold，asset 层图文条目一样写「## 图片」进
+    #      vault，却从不在下载清单里（实测 58 篇残留 CDN 图全是 asset/keep，
+    #      manifest 覆盖 0/84）→ 签名过期图全丢。
+    # 只查源码结构，不依赖 vault 实物（vault 不在本机时守卫仍可跑）。
+    _bo_src = (ROOT / "scripts" / "build_obsidian.py").read_text(encoding="utf-8")
+    _man_keep = all(
+        k in _bo_src for k in ('"url_status"', '"last_download_at"', '"failed_detail"')
+    ) and "manifest_out[key] = prev[key]" in _bo_src
+    # INV_SQL 是多行续行字符串，不能按第一个 ")" 截断（那只是第一个条件的
+    # 右括号）。用「到行尾的赋值块」取整段：非贪婪 + 收尾必须是换行。
+    _inv_m = re.search(r"INV_SQL\s*=\s*\((.*?)\)\s*\n", _bo_src, re.S)
+    _inv_block = _inv_m.group(1) if _inv_m else ""
+    _inv_has_asset = "decision_layer='asset'" in _inv_block
+    check(
+        "Q258 CDN 图片本地化口径（manifest 保状态 + asset 层进清单）",
+        _man_keep and _inv_has_asset,
+        "build_obsidian 写 image-manifest.json 时若整份覆盖，url_status 会被冲掉 → "
+        "下载脚本永不替换链接；all_urls 口径若漏 asset/keep，asset 层图文条目的图"
+        "永远不在下载清单里（实测残留 58 篇、覆盖 0/84）。",
+    )
+
+    # Q259（R259，2026-12-18）：Q74 机械回溯必须能识别**跨行切词**。
+    # ASR 会把一个词断到两行（实测「WS\n2812」），严格归一只去 -_. 、保留
+    # 换行 → 查不到 → 被立 fabricated_entity「摘要写名称 WS2812…无依据」。
+    # 跨行兜底必须**保留大小写**（FILM\nStudio 拼不成 FILMSTUDIO，真编造
+    # 仍要抓）。只查源码结构，不依赖库与 vault 实物。
+    _fc_src = (ROOT / "scripts" / "faithfulness_check.py").read_text(encoding="utf-8")
+    _has_fn = "def _cross_line_hit(" in _fc_src
+    _has_call = "_cross_line_hit(evi, name)" in _fc_src
+    _norm_fn = _fc_src.find("def _tok_norm(")
+    _norm_body = _fc_src[_norm_fn:_norm_fn + 700] if _norm_fn > 0 else ""
+    # 只看**代码**是否调用 casefold()——docstring 里写着「不 casefold」是说明，
+    # 不该被当成违规；判据要精确到调用。
+    _no_casefold = "casefold()" not in _norm_body
+    check(
+        "Q259 Q74 跨行切词识别（保留大小写，不误放行合并名）",
+        _has_fn and _has_call and _no_casefold,
+        "faithfulness_check 缺跨行拼接匹配 → ASR 把词切断到两行时（如 WS\\n2812）"
+        "会被误判 fabricated_entity；若 _tok_norm 里用了 casefold，则 FILM\\nStudio "
+        "会拼成 FILMSTUDIO，真编造合并名被放过。",
+    )
+
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",        'def _alert_level(line: str, source: str = "")' in _cs177
