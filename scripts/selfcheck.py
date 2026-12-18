@@ -600,14 +600,17 @@ def check_numeric() -> None:
     check("C2 幻觉检测对正常文本零误报", not false_pos,
           f"误报 {len(false_pos)} 例")
 
-    # C3 幻觉检测必须能抓到已知幻觉句
+    # C3 幻觉检测必须仍能识别已知幻觉句（R249：识别≠判 suspect）。
+    # 求三连句降 advisory 只留痕、不进人工队列；重复句仍是硬信号必须 suspect。
+    # 两类各自断言，不能合并成「都 suspect」——那会把永久化改回去。
     from core.hallucination import detect_text
-    must_catch = [
-        "请不吝点赞订阅转发打赏支持明镜与点点栏目",
-        "这是一段话。" * 4,
-    ]
-    missed = [t for t in must_catch if detect_text(t).status != "suspect"]
-    check("C3 幻觉检测能抓到已知幻觉句", not missed, f"漏检 {len(missed)} 例")
+    boiler_r = detect_text("请不吝点赞订阅转发打赏支持明镜与点点栏目")
+    boiler_ok = (boiler_r.status == "clean" and boiler_r.flags == []
+                 and any("幻觉句" in s for s in boiler_r.skipped))
+    repeat_r = detect_text("这是一段话。" * 4)
+    check("C3 幻觉检测能识别已知幻觉句（求三连留痕 / 重复句仍 suspect）",
+          boiler_ok and repeat_r.status == "suspect",
+          f"求三连留痕 {boiler_ok}，重复句 status={repeat_r.status}")
 
 
 # ---------------------------------------------------------------- D. 交付闭环
@@ -2416,13 +2419,14 @@ def check_faith_evidence(conn: sqlite3.Connection) -> None:
 def check_boilerplate(conn) -> None:
     """Q114-Q117：ASR 固定幻觉句的识别、剔除与判定链。
 
+
     背景（2026-12-07 实测）：whisper 在纯音乐/静音段编出「请不吝点赞 订阅
     转发 打赏支持明镜与点点栏目」。黑名单存的是**无空格整句**，而 ASR 输出
     **带空格**，`phrase in text` 恒为假 —— 58 条命中里 18 条停在 clean 混进
     卷，其中 17 条正文只有这一句、摘要全靠标题编。这组检查锁住四处：
       ① 匹配前必须归一化（否则空格一变就漏）；
       ② 证据包/卷正文/摘要输入三处都要剔除（少一处就有一处脏）；
-      ③ 库里不能再有「整条幻觉却 clean」；
+      ③ R249 起整条幻觉句判 clean 是规则默认态，报红的是「仍 suspect 且非 drop」；
       ④ 正文为空时 faith 不能判 ok（否则标题能自证一切）。
     """
     from core.hallucination import is_boilerplate_only
@@ -2447,27 +2451,32 @@ def check_boilerplate(conn) -> None:
         )
 
     rows = conn.execute(
-        "select uid, text, halluc_status, halluc_note, native_id from transcripts"
-        " where status='ok' and text != ''"
+        "select t.uid, t.text, t.halluc_status, t.halluc_note, t.native_id, "
+        "i.decision_layer, i.decision_status from transcripts t "
+        "join items i on i.uid = t.uid where t.status='ok' and t.text != ''"
     ).fetchall()
     # 人工终审优先于机器规则：用户点过「通过」的条目，规则再判回 suspect
     # 就是冲销人工结论（rescan_hallucination 已按同一标记跳过）。
     # 实测 2026-12-12：这里挂着的 9 条全部已人工通过，属守卫本身过期。
+    # R249 二期永久化（2026-12-18 用户拍板 A）：规则源头已把「命中已知幻觉句」
+    # 降 advisory，整条求三连句判 clean 是**规则默认态**，不再是漏判。
+    # 守卫语义随之反转：报红的是「整条幻觉句仍 suspect 且不在 excluded/drop」——
+    # 那是规则没生效（旧标记没清/增量路径没接），必须抓。
+    # 6 条 excluded/drop 的 suspect 是拍板保留的历史标记，由 Q230 单独核对边界。
     bad = [
         r["uid"] for r in rows
-        if (r["halluc_status"] or "") == "clean" and is_boilerplate_only(r["text"])
-        and not is_human_approved(r["halluc_note"])
+        if (r["halluc_status"] or "") == "suspect" and is_boilerplate_only(r["text"])
+        and (r["decision_layer"], r["decision_status"]) != ("excluded", "drop")
     ]
-    approved_left = sum(
+    clean_left = sum(
         1 for r in rows
         if (r["halluc_status"] or "") == "clean" and is_boilerplate_only(r["text"])
-        and is_human_approved(r["halluc_note"])
     )
     check(
-        "Q116 整条只有 ASR 幻觉句的条目不得停在 clean（人工通过除外）",
+        "Q116 整条只有 ASR 幻觉句的条目不得停在 suspect（R249 规则永久化；drop 除外）",
         not bad,
-        f"{len(bad)} 条仍是 clean：{bad[:5]}（跑 scripts/rescan_hallucination.py）；"
-        f"另有 {approved_left} 条已人工通过，按终审结论保留 clean。",
+        f"{len(bad)} 条仍是 suspect：{bad[:5]}（跑 scripts/reclassify_transcript_quality.py --apply）；"
+        f"另有 {clean_left} 条整条幻觉句 clean（含 R248 降级 + 人工通过），规则默认态。",
     )
 
     fc = (ROOT / "scripts" / "faithfulness_check.py").read_text(encoding="utf-8")
@@ -4959,6 +4968,66 @@ def check_r35_render(conn) -> None:
         _q229_ok = False
         _q229_detail = f"{type(exc).__name__}: {exc}"
     check("Q229 body_retry 队列账实一致（R246）", _q229_ok, _q229_detail)
+
+    # Q230（R249 二期永久化，2026-12-18 用户拍板 A）：整条口播仅 ASR 求三连
+    # 模板句的全库分布锁死：进卷层 48 条 clean（36 机器降级 + 12 人工通过），
+    # excluded/drop 6 条保持 suspect 历史标记——规则放宽不代表追溯改存量。
+    # 判据用「整条只有幻觉句」的现码口径 + 四态，不依赖 R248 标记（那是历史留痕，
+    # 将来新转录不会带）。机器全量重判也不得冲销这 6 条 drop。
+    _q230_ok = True
+    _q230_detail = ""
+    try:
+        from core.hallucination import is_boilerplate_only as _q230_is_boiler
+        _q230_db = f"file:{(ROOT / 'config' / 'state' / 'catalog.sqlite3').as_posix()}?mode=ro"
+        _q230_conn = sqlite3.connect(_q230_db, uri=True)
+        _q230_conn.row_factory = sqlite3.Row
+        _q230_rows = _q230_conn.execute(
+            "select t.uid, t.text, t.halluc_status, "
+            "i.decision_layer, i.decision_status "
+            "from transcripts t join items i on i.uid=t.uid where t.status='ok'"
+        ).fetchall()
+        _q230_conn.close()
+        _q230_boiler = [r for r in _q230_rows if _q230_is_boiler(r["text"] or "")]
+        _q230_clean = [r for r in _q230_boiler if r["halluc_status"] == "clean"]
+        _q230_drop_suspect = [
+            r for r in _q230_boiler
+            if r["halluc_status"] == "suspect"
+            and (r["decision_layer"], r["decision_status"]) == ("excluded", "drop")
+        ]
+        _q230_wrong = [
+            r["uid"] for r in _q230_boiler
+            if (r["halluc_status"] == "suspect"
+                and (r["decision_layer"], r["decision_status"]) != ("excluded", "drop"))
+        ]
+        if _q230_wrong or len(_q230_drop_suspect) != 6 or len(_q230_clean) != 48:
+            _q230_ok = False
+            _q230_detail = (f"非 drop 却 suspect {len(_q230_wrong)}，"
+                            f"drop suspect {len(_q230_drop_suspect)}/6（应 6），"
+                            f"clean {len(_q230_clean)}/48（应 48）")
+        else:
+            _q230_detail = (f"整条幻觉句 {len(_q230_boiler)} 条："
+                            f"进卷 clean {len(_q230_clean)}、drop suspect {len(_q230_drop_suspect)}，"
+                            f"分布符合拍板")
+    except Exception as exc:  # noqa: BLE001
+        _q230_ok = False
+        _q230_detail = f"{type(exc).__name__}: {exc}"
+    check("Q230 整条幻觉句分布边界（R249 永久化，A 方案）", _q230_ok, _q230_detail)
+
+    # Q257（R257，2026-12-18）：scan_vault_issues 双链悬空必须两遍法——
+    # 判定挪回「边收集边判断」会重现 1733 个顺序误报（目标编号还没进 all_nos）。
+    # 只查源码结构，不依赖 vault 实物（vault 不在本机时守卫仍可跑）。
+    _sv = (ROOT / "scripts" / "scan_vault_issues.py").read_text(encoding="utf-8")
+    _sv_collect = _sv.find("notes_for_links.append((no, auto))")
+    _sv_judge = _sv.find("for lk in LINK_RE.findall(auto):", _sv.find("第二遍：全体编号已收齐"))
+    check(
+        "Q257 双链悬空两遍法（判定在编号收齐后）",
+        _sv_collect > 0
+        and _sv_judge > _sv_collect           # 判定行在登记行之后
+        and "第二遍：全体编号已收齐" in _sv,
+        "scan_vault_issues 旧实现边收集边判悬空：先遍历到的笔记引用后遍历到的"
+        "笔记时目标编号尚未入集 → 实测误报 1733 个/4719 处。R257 已挪到收齐后判定。",
+    )
+
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",        'def _alert_level(line: str, source: str = "")' in _cs177

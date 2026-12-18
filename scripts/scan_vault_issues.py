@@ -45,6 +45,11 @@ long_title: list[str] = []
 all_nos: set[str] = set()
 notes: list[dict] = []
 
+# 【R257 2026-12-18 修】两遍法：第一遍只收集全体编号与笔记内容，
+# 双链悬空判定挪到编号收齐之后（与下方 R214 孤立笔记同款）。
+# 旧实现边收集边判断：先遍历到的笔记引用后遍历到的笔记时，目标编号还没
+# 进 all_nos → 误报。实测旧口径 1733 个悬空 / 4719 处，收齐后真实悬空 0。
+notes_for_links: list[tuple[str, str]] = []
 for base in (bo.COLLECT, bo.PENDING, bo.ARCHIVE):
     for p in base.rglob("*.md"):
         try:
@@ -75,10 +80,8 @@ for base in (bo.COLLECT, bo.PENDING, bo.ARCHIVE):
             empty_fields["collected空"] += 1
 
         auto = t.split(bo.AUTO_BEGIN, 1)[1].split(bo.AUTO_END, 1)[0]
-        # 双链悬空
-        for lk in LINK_RE.findall(auto):
-            if lk != no and lk not in all_nos:
-                dangling[lk] += 1
+        # 双链悬空：只登记待判链接，判定统一放到编号收齐之后（见下方第二遍）
+        notes_for_links.append((no, auto))
         # CDN 图片残留(折叠区内也可能)
         if CDN_IMG_RE.search(auto):
             cdn_images.append(rel)
@@ -107,7 +110,13 @@ for base in (bo.COLLECT, bo.PENDING, bo.ARCHIVE):
         elif not inline_sections:
             first_screen_empty.append(f"{no} [{media or '?'}|{faith or '?'}] {rel}")
 
-# R214 孤立笔记:第二遍扫描(全部 nos 集齐后才能判定入链)。
+# 【R257】第二遍：全体编号已收齐，此时判双链悬空才是真口径。
+for no, auto in notes_for_links:
+    for lk in LINK_RE.findall(auto):
+        if lk != no and lk not in all_nos:
+            dangling[lk] += 1
+
+# R214 孤立笔记:第三遍扫描(全部 nos 集齐后才能判定入链)。
 # 概念页(04-概念/)指向条目的双链也是入链,一并计入,否则高估孤立数
 link_re_any = re.compile(r'\[\[(\d{2}-\d{4})')
 inbound: set[str] = set()
