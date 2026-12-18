@@ -1562,6 +1562,7 @@
         <button data-cat="rewrite" aria-pressed="false" title="机器可批量处理，已标记需重写的摘要">待重写<span class="c" id="qcRewrite">0</span></button>
         <button data-cat="no_body" aria-pressed="false" title="机器可批量处理，证据到货但仍是 no_body">无正文<span class="c" id="qcNobody">0</span></button>
         <button data-cat="faith_empty" aria-pressed="false" title="机器可批量抽检，ok 但尚无忠实度结论，非确认无问题">未抽检<span class="c" id="qcEmpty">0</span></button>
+        <button data-cat="insufficient" aria-pressed="false" title="证据不足：正文本身就没内容可核，不是待办，是留痕">证据不足<span class="c" id="qcInsufficient">0</span></button>
       </div>
       <input id="qSearch" class="input" type="search" placeholder="搜标题 / uid" style="flex:1;min-width:150px">
       <div class="spacer"></div>
@@ -2965,7 +2966,8 @@ $('#deadList').addEventListener('click', async ev => {
 
 /* ── 质量队列 / 体检 / 运维（2026-12-10 扩展）────────────────────────── */
 const QUALITY_LABEL = { suspect: '摘要疑点', no_body: '无正文',
-                        faith_empty: '未抽检', rewrite: '待重写' };
+                        faith_empty: '未抽检', rewrite: '待重写',
+                        insufficient: '证据不足' };
 
 async function loadQuality(reset) {
   const Q = S.quality;
@@ -2985,6 +2987,7 @@ async function loadQuality(reset) {
     $('#qcNobody').textContent = num(Q.counts.no_body || 0);
     $('#qcEmpty').textContent = num(Q.counts.faith_empty || 0);
     $('#qcRewrite').textContent = num(Q.counts.rewrite || 0);
+    $('#qcInsufficient').textContent = num(Q.counts.insufficient || 0);
     // 两页的口径关系必须写在页面上（2026-12-12）。质量页「摘要疑点」只数
     // 摘要忠实度，复核页还包括转录幻觉，两个数字天然不等——不说明的话，
     // 用户会当成「不同步」。数字现取自 /api/review 的 counts，与复核页同源，
