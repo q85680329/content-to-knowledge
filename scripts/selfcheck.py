@@ -4435,14 +4435,17 @@ def check_r35_render(conn) -> None:
                         asr_polished="好看", ocr_text="穿搭", media_kind="video")
         _s219b, _n219b = _fc219.check_pack(_p219b, "博主推荐了三套春季穿搭。")
         _fc219_src = (ROOT / "scripts" / "faithfulness_check.py").read_text(encoding="utf-8")
+        # 【R262，2026-12-18】非弹奏类证据不足 → 'insufficient'（证据不足），
+        # 不再是 'suspect'。它与「摘要可能有编造」性质不同（见 core/store.py
+        # FAITH_STATUS_INSUFFICIENT），不进人工复核队列。
         _q219_ok = (
             _s219 == "ok" and _n219.startswith(_fc219.PLAY_FAITH_EXEMPT_NOTE)
-            and _s219b == "suspect" and _n219b.startswith("正文无可核验内容")
+            and _s219b == "insufficient" and _n219b.startswith("正文无可核验内容")
             and "from core.performance_demo import" in _fc219_src
             and "is_performance_demo(" in _fc219_src
             and "play_exempt(pack)" in _fc219_src
         )
-        _q219_detail = f"弹奏类 {_s219} / 非弹奏类 {_s219b}，词面单源 ✓"
+        _q219_detail = (f"弹奏类 {_s219} / 非弹奏类 {_s219b}，词面单源 ✓")
     except Exception as exc:  # noqa: BLE001
         _q219_detail = f"{type(exc).__name__}: {exc}"
     check(
@@ -5141,6 +5144,67 @@ def check_r35_render(conn) -> None:
         "core/numeric.py 的 _BOTH_NUM 若不含千分位分支，「5,000」会被切成 "
         "\"5\"+\"000\" → 字符流 \"50\" → 与真数字 50 撞车 → 5,000→50 的"
         "真实改数被漏检（numeric_diff 判无漂移）。",
+    )
+
+    # Q263（R262，2026-12-18）：faith_status 第三值「证据不足」的口径。
+    #
+    # 病灶：人工复核队列里混着两种性质完全不同的事——「摘要可能有编造」
+    # （内容层出错，值得人判断）与「根本没有可核验的正文」（证据层缺失，
+    # 人看了也判不了）。实测全库 suspect 205 条里 203 条属后者，
+    # 进卷的 6 条**全部**属后者 → 队列 6 条里 6 条都是假待办。
+    #
+    # 守卫锁五点：
+    # ① 写入端：证据不足分支必须返回 'insufficient'（不是 'suspect'）
+    # ② 队列口径：人工队列只认 'suspect'，**不含** insufficient
+    # ③ 证据新鲜度：faith_freshness 的 SQL 必须覆盖 insufficient
+    #    （漏了这条 → 证据后来到货时不会重判，R240 的机制对新状态完全失效）
+    # ④ 人工终审入口：apply_review_decisions 的 keep 必须支持新值
+    #    （漏了 → 用户点「通过」静默无反应）
+    # ⑤ 行为断言：真实调用 check_pack，非弹奏类证据不足 → 'insufficient'
+    _q263_ok = False
+    _q263_detail = ""
+    try:
+        from core import store as _st263
+        from core.evidence import EvidencePack as _EP263
+        import faithfulness_check as _fc263
+
+        _p263 = _EP263(uid="probe", title="今日穿搭分享",
+                       asr_polished="好看", ocr_text="穿搭", media_kind="video")
+        _s263, _n263 = _fc263.check_pack(_p263, "博主推荐了三套春季穿搭。")
+
+        _ff263 = (ROOT / "core" / "faith_freshness.py").read_text(encoding="utf-8")
+        _ff_sql_ok = bool(re.search(
+            r"faith_status in \([^)]*'insufficient'[^)]*\)", _ff263))
+
+        _ard263 = (ROOT / "scripts" / "apply_review_decisions.py").read_text(
+            encoding="utf-8")
+        _ard_ok = bool(re.search(
+            r"faith_status in \('suspect', 'insufficient'\)", _ard263))
+
+        _q263_ok = (
+            _st263.FAITH_STATUS_INSUFFICIENT == "insufficient"
+            and "insufficient" in _st263.FAITH_STATUSES
+            and _s263 == "insufficient"
+            and _n263.startswith("正文无可核验内容")
+            # 队列口径只认 suspect —— 用 SQL 常量断言，不看字面量
+            and "faith_status = 'suspect'" in _st263.REVIEW_PENDING_JOINED_WHERE
+            and "insufficient" not in _st263.REVIEW_PENDING_JOINED_WHERE
+            and "insufficient" in _st263.INSUFFICIENT_JOINED_WHERE
+            and _ff_sql_ok
+            and _ard_ok
+        )
+        _q263_detail = (f"写入端 {_s263}；队列只认 suspect；"
+                        f"freshness 覆盖 {'✓' if _ff_sql_ok else '✗'}；"
+                        f"人工入口 {'✓' if _ard_ok else '✗'}")
+    except Exception as exc:  # noqa: BLE001
+        _q263_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q263 证据不足独立标记（不入人工队列，但证据到货仍会重判）",
+        _q263_ok,
+        "faith_status 缺第三值「证据不足」时，人工复核队列里混着"
+        "「摘要可能有编造」与「没有可核验正文」两种性质不同的事"
+        "（实测进卷 6 条全是后者＝纯假待办）；而若 faith_freshness 不覆盖"
+        "新值，证据后来到货就不会重判，R240 机制静默失效。",
     )
 
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")

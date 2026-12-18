@@ -38,13 +38,21 @@ def test_play_noevidence_is_exempt():
     assert "电吉他" in note
 
 
-def test_non_play_noevidence_still_suspect():
-    """非弹奏类证据不足照旧判 suspect，防编造守卫不能被这次豁免削弱。"""
+def test_non_play_noevidence_is_insufficient():
+    """非弹奏类证据不足 → 'insufficient'（证据不足），防编造守卫不削弱。
+
+    【R262，2026-12-18】口径从 'suspect' 改为 'insufficient'：
+    「没有可核验正文」与「摘要可能有编造」性质不同，前者不该占人工队列
+    （进卷的 6 条全是这一类＝纯假待办）。但**防编造守卫不能削弱**——
+    证据够的情况下仍必须判 suspect，本测试锁的正是「不够证据 ≠ 放行」。
+    """
     pack = _pack("今日穿搭分享 #好物推荐", speech="好看", ocr="穿搭")
     status, note = fc.check_pack(pack, "博主推荐了三套春季穿搭。")
-    assert status == "suspect"
+    assert status == "insufficient"
     assert note.startswith("正文无可核验内容")
     assert fc.PLAY_FAITH_EXEMPT_NOTE not in note
+    # 关键：证据不足**不是放行**——绝不能是 ok
+    assert status != "ok"
 
 
 def test_play_exempt_uses_single_word_source():
