@@ -1360,6 +1360,37 @@ FAITH_PENDING_WHERE = f"""
          or length(coalesce(i.ocr_text, '')) >= 20)
 """
 
+# ---------------------------------------------------------------- 忠实度状态词
+#
+# 【R262，2026-12-18 用户拍板】faith_status 的第三个取值：**证据不足**。
+#
+# 为什么要第三个值：原先只有 ok / suspect 两分，但「摘要可能有编造」与
+# 「根本没有可核验的正文」是**性质完全不同**的两件事：
+#   suspect     = 摘要写了原文没有的话（内容层出错）→ 值得人判断
+#   insufficient = 正文本身就没内容可核（证据层缺失）→ 人看了也判不了
+#
+# 实测（2026-12-18 生产库）：全库 suspect 205 条里 **203 条**属后者
+# （note 均为「正文无可核验内容…」，进卷的 6 条**全部**属此类），
+# 真正编造只有 2 条且都在 excluded/drop。两者混在一个状态里，
+# 结果是人工队列 6 条里 6 条都是「假待办」——用户点开也看不出该干什么。
+#
+# 新值语义：
+#   - **不进人工复核队列**（REVIEW_PENDING 只认 'suspect'）→ 告警不刷屏
+#   - **不等于放行**：faith_note 保留证据不足的完整判定文字与指纹，
+#     证据后来到货时由 core.faith_freshness 重新判定（见 INSUFFICIENT
+#     必须被证据新鲜度扫描覆盖，否则这个机制会失效）
+#   - **不改变四态与摘要正文**：只是忠实度结论的第三种表达
+FAITH_STATUS_OK = "ok"
+FAITH_STATUS_SUSPECT = "suspect"
+FAITH_STATUS_INSUFFICIENT = "insufficient"
+
+# 三个合法取值的全集（自检守卫与迁移脚本共用，避免各写一份字面量）。
+FAITH_STATUSES = (
+    FAITH_STATUS_OK,
+    FAITH_STATUS_SUSPECT,
+    FAITH_STATUS_INSUFFICIENT,
+)
+
 # 待复核队列的**唯一** JOIN 口径（控制台 / 首页快照 / 云端上报共用）。
 #
 # 2026-12-12 统一：此前控制台按 `keep_status != 'drop'` 取数，首页快照按
@@ -1386,6 +1417,16 @@ FAITH_PENDING_WHERE = f"""
 REVIEW_PENDING_JOINED_WHERE = f"""
     {in_volume_where("i")}
     and s.faith_status = 'suspect'
+"""
+
+# 【R262，2026-12-18】证据不足栏的**唯一** JOIN 口径（独立展示用）。
+# 与人工复核队列严格分离：进卷 + faith_status='insufficient'。
+# 这不是待办，是「这条摘要无法核验」的**留痕**——不占首页待办计数，
+# 但用户想查「哪些条目的摘要没证据支撑」时要有地方看。
+# 依赖别名：i（items）、s（summaries，status='ok'）。
+INSUFFICIENT_JOINED_WHERE = f"""
+    {in_volume_where("i")}
+    and s.faith_status = 'insufficient'
 """
 
 # 转录质量提示栏的**唯一** JOIN 口径（控制台「转录质量」页签用）。

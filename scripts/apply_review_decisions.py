@@ -117,8 +117,14 @@ def apply_local(uid: str, decision: str) -> bool:
             changed += cur.rowcount
         elif decision == "keep":
             # 清质检标记；保留摘要/转录正文
+            # 【R262，2026-12-18】'insufficient'（证据不足）也要能被人工通过。
+            # 人工在控制台点「通过」时，看到的可能是证据不足栏里的条目
+            # （它们不在 suspect 队列里，但同样需要人工表态「这条我认」）。
+            # 若这里只认 'suspect'，点下去**静默无反应**——用户以为通过了，
+            # 状态却没变，机器下轮照样按证据不足处理。这是最典型的
+            # 「点了没反应」型坑，必须支持。
             cur.execute("update summaries set faith_status='ok', faith_note='复核通过' "
-                        "where uid=? and faith_status='suspect'", (uid,))
+                        "where uid=? and faith_status in ('suspect', 'insufficient')", (uid,))
             # R25：人工判「通过」必须同时退出自动重写队列。此前只改 faith_status，
             # needs_rewrite 仍是 1 → 守护下一轮照样 claim 去重写，
             # 把人工确认过的摘要覆盖掉（人判的结果被机器推翻）。

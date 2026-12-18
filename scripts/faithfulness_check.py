@@ -381,7 +381,11 @@ def write_verdict(conn: sqlite3.Connection, uid: str, status: str, note: str,
             rewritable = _spc(_t["tx"], _t["po"]) >= NO_SPEECH_MIN_CHARS
     except Exception:                      # 读不到就按「可重写」处理，宁可多排
         rewritable = True
-    if status == "suspect":
+    # 【R262，2026-12-18】'insufficient'（证据不足）与 'suspect' 走**同一分支**。
+    # 这不是偷懒，是行为保持：这些条目改口径前就是 'suspect'，needs_rewrite
+    # 的取值口径不能因为换个状态词就变（否则「证据不足」会顺手改掉重写队列）。
+    # 区别只在**队列归属**：insufficient 不进人工复核队列。
+    if status in ("suspect", "insufficient"):
         _execute_locked(
             conn,
             "update summaries set needs_rewrite=? where uid=?",
@@ -475,7 +479,7 @@ def check_pack(pack: EvidencePack, summary: str) -> tuple[str, str]:
                 "——弹奏类按 12-11/12-18 拍板免核摘要忠实度"
                 f"｜证据={pack.basis()}(fp={pack.fingerprint})"
             )
-        return "suspect", (
+        return "insufficient", (
             f"正文无可核验内容（口播有效字 {speech} < {NO_SPEECH_MIN_CHARS}，"
             f"画面文字有效字 {ocr_chars} < {MIN_OCR_EVIDENCE}，"
             f"画面标签清单 {len(label_items)} < {MIN_LABEL_ITEMS}），"
@@ -484,6 +488,15 @@ def check_pack(pack: EvidencePack, summary: str) -> tuple[str, str]:
             # 带 "证据=...(fp=xxx)"，规则分支没带 → faith_evidence 是空的
             # → core.faith_freshness 无法比对，只能按「无从确认判定依据」
             # 处理，白白多跑一轮重判。补上后指纹机制对全部条目生效。
+            #
+            # 【R262，2026-12-18 用户拍板】返回 'insufficient'（证据不足）
+            # 而非 'suspect'：这两者是性质不同的事——suspect 是「摘要写了
+            # 原文没有的话」（内容层出错，值得人判），本分支是「根本没有
+            # 可核验的正文」（证据层缺失，人看了也判不了）。实测全库
+            # suspect 205 条里 203 条属本类，混在一个状态里就是纯假待办。
+            # 不进人工复核队列（REVIEW_PENDING 只认 'suspect'），
+            # 但保留完整判定文字与指纹——证据后来到货时由 core.faith_freshness
+            # 重新判定（该模块必须覆盖本状态，否则机制失效）。
             f"｜证据={pack.basis()}(fp={pack.fingerprint})"
         )
     evidence = render_for_judge(pack)

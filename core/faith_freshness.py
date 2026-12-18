@@ -118,7 +118,12 @@ def scan_stale(conn: sqlite3.Connection, limit: int | None = None) -> dict[str, 
     sql = (
         "select s.uid, i.title, s.faith_evidence, s.faith_note, s.faith_status "
         "from summaries s join items i on i.uid = s.uid "
-        f"where s.status = 'ok' and s.faith_status in ('suspect', 'ok') "
+        # 【R262，2026-12-18】'insufficient'（证据不足）**必须**进扫描范围。
+        # 本模块存在的意义就是「证据后来到货 → 结论过时 → 重判」。
+        # 证据不足这一类恰恰是「证据最可能后来到货」的（转录/OCR 后到），
+        # 漏掉它就等于 R240 的机制对新状态完全失效——证据到了也没人重判。
+        # 漏改的后果是静默的：条目永远停在 insufficient，摘要永远不可核验。
+        f"where s.status = 'ok' and s.faith_status in ('suspect', 'ok', 'insufficient') "
         f"and {in_volume_where('i')} "
         "order by s.uid"
     )
@@ -136,7 +141,7 @@ def scan_stale(conn: sqlite3.Connection, limit: int | None = None) -> dict[str, 
         if _human_approved(note):
             protected += 1
             continue
-        is_suspect = (row["faith_status"] or "") == "suspect"
+        is_suspect = (row["faith_status"] or "") in ("suspect", "insufficient")
         if not is_suspect:
             # ok 条目：只有「口径版本失配 且 新口径下证据不足」才需要重判。
             # 否则（fp 一致 / 新口径仍达标）一律不动——全库 ok 有 3793 条，

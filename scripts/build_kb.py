@@ -467,7 +467,7 @@ def load_content() -> dict[str, dict]:
         slot["tags"] = row["tags"] or ""
         slot["questions"] = [q for q in (row["questions"] or "").split("|") if q.strip()]
         slot["evidence"] = row["evidence"] or ""
-        if row["faith_status"] == "suspect":
+        if row["faith_status"] in ("suspect", "insufficient"):
             # 【2026-12-05 用户决定：「keep 优先」放回主卷】
             # 忠实度 suspect = 摘要里可能写了原文没有的话，但**正文（口播）本身
             # 是真的**。所以不再隔离，而是：
@@ -480,8 +480,14 @@ def load_content() -> dict[str, dict]:
             # 那类条目的正文只有音乐/画面，摘要**全部来自标题推测**，
             # 没有任何原文可核。一律写「待核」会让读者以为再核对一下就行，
             # 实际是根本无据可查。两种情况必须给不同的话。
+            #
+            # 【R262，2026-12-18】'insufficient'（证据不足）走**同一分支**。
+            # 状态词变了，但卷内呈现必须一字不变——否则读者会看到「原本有
+            # 提示、现在提示没了」的退化。判据仍用 note 字面量「正文无有效口播」
+            # （此处是**渲染层**选择文案，不是判定层分类，用字面量无妨；
+            # 判定层的分类已改用现码重算，见 scripts/mark_insufficient.py）。
             note = row["faith_note"] or ""
-            if "正文无有效口播" in note:
+            if "正文无有效口播" in note or "正文无可核验内容" in note:
                 slot["summary_warn"] = (
                     "本条无有效口播（以音乐/画面为主），摘要仅据标题推测，"
                     "不宜当事实引用")
