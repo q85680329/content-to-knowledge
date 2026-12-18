@@ -437,7 +437,7 @@ def validate_decision(decision: Decision) -> bool:
 def _decide(row: Any, *, form_aware: bool, display_gate: bool = True) -> Decision:
     """判定主链。``form_aware`` 只切换「证据算不算到了」这一个判断。
 
-    ``True``  = 现行生产口径（a17-form-3，六形态 + 有效字 40/20，与卷层同源）。
+    ``True``  = 现行生产口径（a17-form-10，六形态 + 有效字 40/20，与卷层同源）。
     ``False`` = 历史口径 a17-shadow-1（原始字宽筛 200/100）。**已不是生产口径**，
     只保留给回滚与历史对照；任何「用 False 才代表生产」的旧注释都作废。
 
@@ -648,9 +648,10 @@ def _decide(row: Any, *, form_aware: bool, display_gate: bool = True) -> Decisio
 
 
 def decide(row: Any) -> Decision:
-    """生产口径（a17-form-3）：六形态 + 严格证据 + 不做展示词前置门。
+    """生产口径（a17-form-10）：六形态 + 严格证据 + 不做展示词前置门。
 
-    2026-12-08 用户拍板 A+B 后转正。与上一版 ``a17-form-2`` 的两处差别：
+    基线是 2026-12-08 用户拍板 A+B 转正的 a17-form-3，与上一版
+    ``a17-form-2`` 的两处差别（后续 form-9/10 修正见模块头注释）：
 
       A. 证据只认「画面上的字」（``core.evidence.ocr_evidence_chars`` 接
          ``core.keyframe_text.onscreen_only``）。``[关键帧]「画面」：一位演奏者

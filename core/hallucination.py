@@ -358,8 +358,8 @@ def classify_flags(flags: list[str], text: str = "") -> tuple[list[str], list[st
 
     Args:
         flags: 一条转录的全部疑点（来自 halluc_note 的 flags 列表）。
-        text: 转录全文。仅在判断「命中已知幻觉句」是不是「整条只有它」时用；
-              传空串则一律按 advisory 处理（宁可降级，不可误升级）。
+        text: 转录全文。**R249 起不再参与分级**（保留签名兼容既有调用点）；
+              「命中已知幻觉句」无论整条/局部一律 advisory。
 
     Returns:
         (critical, advisory)：critical 进 flags 判 suspect；advisory 只留痕。
@@ -367,19 +367,19 @@ def classify_flags(flags: list[str], text: str = "") -> tuple[list[str], list[st
     判据（依据见 ADVISORY_PATTERNS 的注释）：
       · 「求三连」/「字幕由…提供」/「Amara 尾巴」→ advisory（平台常规口播）
       · 「单段只产出 N 字」/「连续低置信段」→ advisory（局部质量问题）
-      · 「命中已知幻觉句」→ 仅当整条几乎只有它才是 critical（NeMo 的 EXACT
-        模式）；否则 advisory
+      · 「命中已知幻觉句」→ 一律 advisory（R249 二期永久化，2026-12-18 用户
+        拍板：整条求三连句无口播内容但也不进人工队列，只留痕；存量 6 条
+        excluded/drop 的 suspect 由重判脚本显式保护，不在此函数按四态分叉）
       · 其余（单字重复/短语循环/同一句连说/请保留原名/外文伪词流/数字漂移/
         采样投票）→ critical
     """
-    boiler_only = bool(text) and is_boilerplate_only(text)
     critical: list[str] = []
     advisory: list[str] = []
     for flag in flags:
         f = str(flag)
         if any(p.search(f) for p in _ADVISORY_FLAG_RES):
             advisory.append(f)
-        elif f.startswith("命中已知幻觉句") and not boiler_only:
+        elif f.startswith("命中已知幻觉句"):
             advisory.append(f)
         else:
             critical.append(f)
@@ -613,27 +613,23 @@ def detect_text(text: str, platform: str | None = None) -> HallucResult:
 
     # 3. 黑名单（去空白标点后再比对：ASR 输出带空格，原句是不带的）
     #
-    # 【2026-12-18】黑名单命中分两档：
-    #   整条几乎只有它（is_boilerplate_only）→ 判 suspect（这条转录真的没内容）
-    #   局部命中 → 只留痕（skipped），不判 suspect
+    # 【R249 二期永久化 2026-12-18 用户拍板】黑名单命中一律只留痕、不判 suspect：
+    #   整条几乎只有它（旧版判 suspect）与局部命中（旧版 skipped）现在同路。
     # 依据：Scicom《Whisper-Hallucination》「不能只靠黑名单，否则会删掉真人
     # 真说的转录」；NeMo Curator 短语匹配只当候选、且支持二次转录后清除。
     # 生产库实测：队列里 16 条命中中 13 条幻觉短语占比 <2%、8 条在末尾，
-    # 摘要本身完全正常——判 suspect 是系统性误伤。
+    # 摘要本身完全正常——判 suspect 是系统性误伤。整条求三连句（23 字）
+    # 已由 Q115 的正文剔除链处理，摘要证据不受污染，无需再进人工队列。
+    # 注：存量 6 条 excluded/drop 的 suspect 是拍板保留的历史标记，由重判
+    # 脚本显式保护；is_boilerplate_only 仍保留给 Q114-Q116 守卫使用。
     compacted = compact(text)
     if compacted:
-        # is_boilerplate_only 要跑一遍全文正则，放循环外只算一次
-        # （生产库口播最长 26663 字 × 14 条短语 = 每条多扫 14 遍全文）。
-        boiler_only = is_boilerplate_only(text)
         for phrase, cph in zip(KNOWN_PHRASES, KNOWN_COMPACT):
             if cph in compacted:
-                if boiler_only:
-                    result.flags.append(f"命中已知幻觉句「{phrase[:20]}…」")
-                    result.review.append(phrase)
-                else:
-                    result.skipped.append(
-                        f"局部命中已知幻觉句「{phrase[:20]}…」（整条不只有它，不判可疑）"
-                    )
+                result.skipped.append(
+                    f"命中已知幻觉句「{phrase[:20]}…」（只留痕，不判可疑）"
+                )
+                result.review.append(phrase)
 
     # 3b. 句式级规则（黑名单挡不住的变体模板）
     #     CRITICAL 档进 flags（判 suspect），ADVISORY 档进 skipped（只留痕）。

@@ -1423,6 +1423,17 @@ def is_human_approved(*notes: str | None) -> bool:
     """任一备注含人工通过标记，即视为人工终审通过。"""
     return any(HUMAN_APPROVE_MARK in (n or "") for n in notes)
 
+
+# 机器规则降级的留痕标记（R248，2026-12-18 用户拍板方向2）。
+# 与「人工通过」严格区分：这是「整条口播只有 ASR 求三连模板句、
+# 无实际口播内容」这一形态的规则性降级，不是人工终审。
+# 【R251 定档】R249 规则永久化后，Q116/Q230 已改按「整条幻觉句分布」
+# 核对，不再依赖本标记。保留本常量仅为解读 36 条存量 note 里的历史标记
+# （及一次性脚本 downgrade_mingjing_boilerplate.py 的历史引用），只读留痕，
+# 不得用于新写入或新守卫判据。不要复用 HUMAN_APPROVE_MARK——那会把机器
+# 降级伪装成人工结论。
+MINGJING_DOWNGRADE_MARK = "R248 规则降级"
+
 _REWRITE_WHERE = (
     "s.needs_rewrite = 1 "
     "and coalesce(s.rewrite_attempts, 0) < ? "

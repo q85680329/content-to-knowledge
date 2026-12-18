@@ -15,6 +15,9 @@ critical / advisory 两档：
   · 全是 advisory → 状态改 clean，flags 清空，advisory 写进 skipped（留痕）
   · 混有 critical → 只保留 critical 在 flags，advisory 挪进 skipped
   · 人工「复核通过」→ 一律跳过（人工终审优先于机器规则）
+  · excluded/drop → 一律跳过（R249 二期永久化用户拍板：6 条整条求三连句
+    保持 suspect 历史标记不动，规则放宽不代表要追溯改存量；纯函数不分四态，
+    保护只加在本脚本的存量重判入口）
 
 分级判据与增量路径（detect_text）**共用同一个纯函数**，两处不会漂移。
 """
@@ -53,9 +56,11 @@ def main() -> int:
 
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
-    sql = ("select t.uid, t.native_id, t.text, t.halluc_status, t.halluc_note, i.platform "
+    sql = ("select t.uid, t.native_id, t.text, t.halluc_status, t.halluc_note, i.platform, "
+           "i.decision_layer, i.decision_status "
            "from transcripts t join items i on i.uid = t.uid "
-           "where t.status = 'ok' and t.halluc_status = 'suspect'")
+           "where t.status = 'ok' and t.halluc_status = 'suspect' "
+           "and not (i.decision_layer = 'excluded' and i.decision_status = 'drop')")
     params: tuple = ()
     if args.limit:
         sql += " limit ?"
