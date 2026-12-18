@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 from core import store  # noqa: E402
 from core.hallucination import detect_text, numeric_drift  # noqa: E402
 from core.selfcheck import check_consistency  # noqa: E402  Q47 采样一致性
+from core.store import is_human_approved  # noqa: E402  R260 人工终审保护单一口径
 
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 OUT_DIR = ROOT / "ima-export"
@@ -71,6 +72,10 @@ def _run_selfcheck(conn: sqlite3.Connection, limit: int = 0) -> dict:
     rows = conn.execute(sql).fetchall()
     # 先筛出真正有可疑点的（note 格式两种，见 _extract_flags）
     rows = [r for r in rows if _extract_flags((r["halluc_note"] or "").strip())]
+    # 【R260 修】人工终审条目不参与采样投票，也不被投票结果覆盖。
+    # 采样只是「模型意见」，人工看过拍板的结论优先于模型意见。
+    # 口径与 rescan_hallucination.py 一致（store.is_human_approved 单一口径）。
+    rows = [r for r in rows if not is_human_approved(r["halluc_note"])]
     if limit > 0:
         rows = rows[:int(limit)]
     checked = suspect = cleared = unstable = 0
@@ -182,23 +187,37 @@ def rescan(conn: sqlite3.Connection, limit: int = 0,
 
     # 纠错数字漂移补扫：纠错脚本上线数字校验前的存量（polish ok）没有这层
     # 检查。已标 suspect 的保留原标记（复合污染优先级更高），clean 才补标。
+    #
+    # 【R260 修】必须跳过**人工终审**条目，且不得覆盖它们的 note。
+    # 实测三条人工通过条目会被本段冲销：
+    #   douyin:7206106336805899531（note 含「用户复核通过」）
+    #   douyin:7717647329456688393 / douyin:7591462072031812954（note='复核通过'）
+    # 三条都是 clean + drift 非空 → 本段原本会重新标 suspect 并**整段覆盖**
+    # 人工备注，把「复核通过」四个字抹掉（人工终审结论就此丢失）。
+    # 口径与 scripts/rescan_hallucination.py 一致：store.is_human_approved
+    # 单一口径（不要自己写「用户复核通过」字面匹配，控制台/手机端写的
+    # 是「复核通过」，字面匹配会漏掉一批）。
     rows = conn.execute(
         """
-        select uid, text, polished from transcripts
+        select uid, text, polished, halluc_status, halluc_note from transcripts
         where status = 'ok' and chars > 0 and polish_status = 'ok'
           and polished is not null and polished != ''
         """
     ).fetchall()
     drift = 0
+    drift_skipped_human = 0
+    drift_skipped_suspect = 0
     for row in rows:
         note = numeric_drift(row["text"] or "", row["polished"] or "")
         if not note:
             continue
-        drift += 1
-        if (conn.execute(
-            "select halluc_status from transcripts where uid=?", (row["uid"],)
-        ).fetchone()[0]) == "suspect":
+        if row["halluc_status"] == "suspect":
+            drift_skipped_suspect += 1
             continue
+        if is_human_approved(row["halluc_note"]):
+            drift_skipped_human += 1
+            continue
+        drift += 1
         import json as _json
 
         conn.execute(
@@ -207,7 +226,8 @@ def rescan(conn: sqlite3.Connection, limit: int = 0,
                          ensure_ascii=False), row["uid"]),
         )
     conn.commit()
-    print(f"纠错数字漂移补扫 {len(rows)} 条：suspect {drift}")
+    print(f"纠错数字漂移补扫 {len(rows)} 条：suspect {drift}"
+          f"（已 suspect 跳过 {drift_skipped_suspect}，人工终审跳过 {drift_skipped_human}）")
     return suspect + drift
 
 
@@ -283,9 +303,17 @@ def rescan_clean(conn: sqlite3.Connection, limit: int = 0) -> dict[str, int]:
         sql += f" limit {int(limit)}"
     rows = conn.execute(sql).fetchall()
     upgraded = 0
+    skipped_human = 0
     for row in rows:
         result = detect_text(row["text"] or "", row["platform"])
         if result.status != "suspect":
+            continue
+        # 【R260 修】人工终审条目不得被规则升级冲销（与 rescan_hallucination.py
+        # 同口径）。实测 douyin:7591462072031812954 是 clean + note='复核通过'
+        # 且 detect_text 判 suspect → 本段原本会把它升级成 suspect 并覆盖
+        # 人工备注。人工看过拍板的结论优先于机器规则。
+        if is_human_approved(row["halluc_note"]):
+            skipped_human += 1
             continue
         try:
             old = json.loads(row["halluc_note"] or "{}")
@@ -302,8 +330,9 @@ def rescan_clean(conn: sqlite3.Connection, limit: int = 0) -> dict[str, int]:
         upgraded += 1
         conn.commit()   # 纯规则、无 LLM；短事务即可
     conn.commit()
-    print(f"clean 重审 {len(rows)} 条：升级 suspect {upgraded} 条（规则版本变化）")
-    return {"checked": len(rows), "upgraded": upgraded}
+    print(f"clean 重审 {len(rows)} 条：升级 suspect {upgraded} 条（规则版本变化），"
+          f"人工终审跳过 {skipped_human} 条")
+    return {"checked": len(rows), "upgraded": upgraded, "skipped_human": skipped_human}
 
 
 def main() -> int:

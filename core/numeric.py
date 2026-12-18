@@ -152,8 +152,17 @@ def normalize_numeric_tokens(text: str) -> Counter:
     text = to_simplified(text)
 
     # 1) 带单位的阿拉伯数字：4万 → 40000，20 步无关
+    #
+    # 【R260 修】千分位必须先去逗号再转 float：_AR_UNIT 的第一个分支
+    # `\d{1,3}(?:,\d{3})+` 会匹配到「5,000」，而 float("5,000") 直接抛
+    # ValueError（不能转成 float）。实测 wechatfav:4868d3898fe48be9 的
+    # 口播里有「5,000亿」→ numeric_drift 抛异常 → detect_hallucination.py
+    # 的漂移补扫整段崩掉（该行之后的 24 条本轮不再补扫）。
+    # 同文件 _AR_NUM 路径本来就有 .replace(",", "")，此处两处口径不一致，
+    # 现在统一。
     rest = _AR_UNIT.sub(
-        lambda m: " " + _fmt_num(float(m.group(1)) * _UNIT_SCALE[m.group(2)]) + " ",
+        lambda m: " " + _fmt_num(float(m.group(1).replace(",", ""))
+                                 * _UNIT_SCALE[m.group(2)]) + " ",
         text,
     )
     for token in _AR_NUM.findall(rest):
@@ -234,7 +243,8 @@ def numeric_stream(text: str) -> str:
         return ""
     text = to_simplified(text)
     rest = _AR_UNIT.sub(
-        lambda m: " " + _fmt_num(float(m.group(1)) * _UNIT_SCALE[m.group(2)]) + " ",
+        lambda m: " " + _fmt_num(float(m.group(1).replace(",", ""))
+                                 * _UNIT_SCALE[m.group(2)]) + " ",
         text,
     )
     parts: list[str] = []
