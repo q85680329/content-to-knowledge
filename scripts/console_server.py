@@ -895,6 +895,10 @@ def _quality_cats() -> dict[str, str]:
         "no_body": "s.status = 'no_body'",
         "faith_empty": "s.status = 'ok' and ifnull(s.faith_status, '') = ''",
         "rewrite": "ifnull(s.needs_rewrite, 0) = 1",
+        # 【R262，2026-12-18】证据不足栏：与 suspect 分列，不占人工待办。
+        # 这不是待办，是「这条摘要无法核验」的留痕——用户想查时要有地方看，
+        # 但它不该混在告警里刷屏（实测进卷 6 条全是这一类，混在一起就是纯假待办）。
+        "insufficient": (f"s.faith_status = 'insufficient' and s.status = 'ok' and {iv}"),
     }
 
 
