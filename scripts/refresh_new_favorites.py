@@ -296,6 +296,39 @@ def _offline_env() -> dict[str, str]:
     return apply_offline()
 
 
+def restore_gone_mark(sync_payload: dict | None) -> list[str]:
+    """用户「加回收藏」→ 自动清 gone_at，返回恢复的 uid 列表。
+
+    【为什么必须有这一步】
+    抖音笔记的 md 是**档案**：取消收藏不删 md，所以宿主靠「md 在不在」永远
+    判不出失效、也判不出恢复（core/catalog.py 有完整说明）。采集侧是唯一
+    权威信号——它这一轮在收藏夹里又看到了这条，说明用户把它加回去了。
+
+    【安全边界】
+    - 只清 gone_at，不动四态/归卷/摘要；恢复后由正常判定链重新归位。
+    - 纯增量：seen 里没有的条目一律不动，绝不因为「没抓到」就判失效
+      （B站 411 条误杀案底，见 core/catalog.py 注释）。
+    - 失败只记日志不抛：恢复是锦上添花，绝不能拖垮同步主流程。
+    """
+    if not sync_payload:
+        return []
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from core import gone
+        from core.cli import DB_PATH
+        from core import store
+
+        with store.connect(DB_PATH) as conn:
+            restored = gone.restore_from_sync_payload(conn, sync_payload)
+    except Exception as exc:
+        log(f"gone 恢复失败（不影响同步）: {type(exc).__name__}", level="error")
+        return []
+    if restored:
+        log(f"重新加回收藏的条目已自动恢复 {len(restored)} 条: {restored[:10]}")
+    return restored
+
+
 def rebuild_catalog() -> dict:
     """同步后把新写出的 md 收进编目（2026-12-14 P1）。
 
@@ -353,6 +386,11 @@ def main() -> int:
     promoted = int(sync_out.get("promoted_count") or 0) if sync_out else 0
     skipped = int(sync_out.get("skipped_count") or 0) if sync_out else 0
     warning = extract_truncation_warning(result.stdout or "")
+    # 【R244 2026-12-18】用户「加回收藏」→ 自动清 gone_at（重新回到主卷）。
+    # 采集侧的 seen_aweme_ids 是唯一权威信号（抖音 md 是档案，取消收藏不删 md；
+    # 采集侧还会因账本命中跳过重新收藏的条目，宿主从文件系统拿不到收藏夹现状）。
+    # 纯增量恢复：只清 gone_at，不动四态/归卷/摘要。
+    restored_gone = restore_gone_mark(sync_out)
 
     if result.returncode != 0:
         human = humanize(tail)
@@ -368,14 +406,17 @@ def main() -> int:
         else:
             human = f"同步成功：新增接入 {promoted} 条新收藏，跳过 {skipped} 条（之前已整理过，不重复处理）。"
             status = "ok"
+        if restored_gone:
+            human += f" 另有 {len(restored_gone)} 条重新加回收藏的条目已自动恢复入卷。"
         meta = json.dumps({"new_titles": titles}, ensure_ascii=False)
         cloud_report({"kind": "sync", "status": status, "message": human,
                       "tech": tail[:500], "promoted_count": promoted,
                       "skipped_count": skipped, "meta": meta})
         # 编目补齐：本脚本绕过 knowledge.cmd，cmd_sync 里的 rebuild 不会执行。
-        # 只要有新条目（promoted>0）就必须重建，否则新 md 当天不进 catalog。
+        # 只要有新条目（promoted>0）就必须重建，否则新 md 当天不进 catalog；
+        # 恢复的条目（restored>0）同理——清掉 gone_at 后要重建才能回到卷面。
         # 失败告警但不中断后续守护/复核流程——同步本身已成功，编目可下轮补。
-        if promoted > 0:
+        if promoted > 0 or restored_gone:
             try:
                 rebuild_catalog()
             except Exception as exc:

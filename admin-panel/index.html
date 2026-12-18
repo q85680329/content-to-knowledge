@@ -131,6 +131,10 @@
   .rv-btn:disabled { opacity: 0.5; cursor: default; }
   .rv-keep { background: #15803D; }
   .rv-drop { background: #DC2626; }
+  /* R244（2026-12-18）：「保留 · 仅清转录标记」——中性色，夹在通过与丢弃之间。
+     它是「转录核查」行的第三条出路：用户要表达的是「这条我留着」，不是
+     「把摘要也判通过」，更不是「把它扔掉」。 */
+  .rv-hold { background: #475569; }
   .rv-done { font-size: 12px; color: var(--muted); margin-top: 10px; }
   .rv-empty { text-align: center; color: var(--muted); font-size: 14px; padding: 24px 0; }
   .rv-detail { font-size: 11px; color: var(--muted); background: rgba(0,0,0,0.25);
@@ -551,9 +555,10 @@
       </details>` : ""}
       <div class="rv-label">来源：${esc(src)}${row.url ? ` · <a href="${esc(row.url)}" target="_blank" style="color:var(--muted)">打开原视频</a>` : ""}</div>
       ${done
-        ? `<div class="rv-done">已${row.decision === "keep" ? "通过（回主卷）" : row.decision === "auto_cleared" ? "自动判定为误报，无需处理" : "丢弃（不入库）"} · ${esc(fmtTime(row.decided_at))}</div>`
+        ? `<div class="rv-done">已${row.decision === "keep" ? "通过（回主卷）" : row.decision === "keep_transcript" ? "保留（仅清转录标记）" : row.decision === "auto_cleared" ? "自动判定为误报，无需处理" : "丢弃（不入库）"} · ${esc(fmtTime(row.decided_at))}</div>`
         : `<div class="rv-actions">
-            <button class="rv-btn rv-keep" onclick="decide('${esc(row.uid)}','keep',this)">✓ 通过 · 回主卷</button>
+            <button class="rv-btn rv-keep" onclick="decide('${esc(row.uid)}','keep',this)">✓ 通过 · ${row.source === "halluc" ? "清标记保留" : "回主卷"}</button>
+            ${row.source === "halluc" ? `<button class="rv-btn rv-hold" onclick="decide('${esc(row.uid)}','keep_transcript',this)">◐ 保留 · 仅清转录标记</button>` : ""}
             <button class="rv-btn rv-drop" onclick="decide('${esc(row.uid)}','drop',this)">✗ 丢弃 · 不入库</button>
           </div>`}
     </div>`;
@@ -569,7 +574,15 @@
   }
 
   async function decide(uid, decision, btn) {
-    if (!confirm(decision === "keep" ? "确认通过？这条会回到正式知识库。" : "确认丢弃？这条不会进入知识库。")) return;
+    // R244（2026-12-18）：三种动作各自说清后果。
+    // 「丢弃」是**真的**把条目从知识库排除（excluded/drop），
+    // 「保留 · 仅清转录标记」才是「这条我留着、只是转录有瑕疵」。
+    const msg = decision === "keep"
+      ? "确认通过？这条会回到正式知识库。"
+      : decision === "keep_transcript"
+        ? "确认保留？只清除「转录疑似幻觉」的质量标记：条目保留、层级不变、摘要不动。"
+        : "确认丢弃？这条不会进入知识库。";
+    if (!confirm(msg)) return;
     btn.disabled = true;
     btn.textContent = "提交中…";
     try {
@@ -592,7 +605,9 @@
       loadReview();
     } catch (e) {
       btn.disabled = false;
-      btn.textContent = decision === "keep" ? "✓ 通过 · 回主卷" : "✗ 丢弃 · 不入库";
+      btn.textContent = decision === "keep" ? "✓ 通过 · 回主卷"
+        : decision === "keep_transcript" ? "◐ 保留 · 仅清转录标记"
+        : "✗ 丢弃 · 不入库";
       alert("提交失败：" + (e && e.message ? e.message : "网络异常") + "，稍后重试");
     }
   }

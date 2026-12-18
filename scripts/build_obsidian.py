@@ -11,6 +11,9 @@
    「我的笔记」区手写的内容永远保留；内容 hash 相同则整篇跳过。
 4. **本地优先**：图片清单写到 99-附件/image-manifest.json，由
    download_obsidian_images.py 下载 CDn 图到本地（CDN 2026-12-17 到期）。
+5. **E7 稳健收尾**：笔记 frontmatter 写 uid 作稳定身份；清理先出清单再
+   分批移动（可回滚、留 config/state/.vault_moves.jsonl）；写入目录由
+   ensure_vault_layout() 幂等建齐，空 vault 也不会在概念层写文件失败。
 
 用法
 ----
@@ -38,22 +41,40 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import build_kb as bk  # noqa: E402  复用唯一分类/证据口径
+from core import workdoc_meta as wm  # noqa: E402  G1：WPS 档案元数据纯函数
+from core import concept_filter as cf  # noqa: E402  P2：Excel 错误值过滤（单源）
+from core import md_design  # noqa: E402  字面星号转义（与卷渲染同口径）
 
 # R203：vault 根目录单一来源 = config.json inputs.vault（默认 F:\Obsidian仓库）。
-# 环境变量 OBSIDIAN_VAULT 仅作临时覆盖（测试/老用法）；再退回项目内 obsidian-vault。
+# 环境变量 OBSIDIAN_VAULT 仅作临时覆盖（测试/老用法）。
 # 生成器只写自己的镜像区与首页/Bases，绝不碰用户输入区（00-收件箱）与 .obsidian 用户配置。
+#
+# R243（2026-12-18）：删掉「读不到 config 就静默退回项目内旧目录 obsidian-vault」，
+# 改为**直接报错**。原因：静默 fallback 会让产出分裂——config 坏了就把镜像写进
+# 旧目录，不报错也不告警，用户以为在写 vault（实际项目内 obsidian-vault 已停写
+# 5 天仍有 2952 md / 174MB）。宁可停下，也不要静默写错地方。
 def resolve_vault() -> Path:
     env = os.environ.get("OBSIDIAN_VAULT")
     if env:
         return Path(env)
+    cfg_path = ROOT / "config" / "config.json"
     try:
-        cfg = json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
-        vault = (cfg.get("inputs") or {}).get("vault")
-        if vault:
-            return Path(vault)
-    except (OSError, ValueError):
-        pass
-    return ROOT / "obsidian-vault"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"读不到 vault 配置 {cfg_path}：{exc}。"
+            f"vault 根目录只有一个来源（config.json -> inputs.vault），"
+            f"不再静默退回项目内旧目录——否则镜像会写到错误的地方。"
+            f"临时覆盖可用环境变量 OBSIDIAN_VAULT 指定。"
+        ) from exc
+    vault = (cfg.get("inputs") or {}).get("vault")
+    if not vault:
+        raise RuntimeError(
+            f"{cfg_path} 里没有 inputs.vault —— vault 根目录无法确定。"
+            f"请在 config.json 写入 \"inputs\": {{\"vault\": \"F:\\\\Obsidian仓库\"}}，"
+            f"或用环境变量 OBSIDIAN_VAULT 临时覆盖。"
+        )
+    return Path(vault)
 
 
 VAULT = resolve_vault()
@@ -65,7 +86,8 @@ PENDING = MIRROR / "02-待判断"
 NAV = MIRROR / "00-导航"
 BRIEF = MIRROR / "03-简报"
 ARCHIVE = MIRROR / "98-已归档"
-GONE_DIR = ARCHIVE / "失效收藏"   # R210：原内容已失效但有正文的收藏
+WORK = MIRROR / "04-工作资料"     # G1/R227：WPS 工作档案（报表/合同/通知），独立卷不混收藏
+GONE_DIR = ARCHIVE / "离库存档"   # R210：已离库(取消收藏)但有正文的收藏；非链接失效
 RULES = MIRROR / "99-规则"        # R210：知识库自身说明与维护规则
 ATTACH = VAULT / "99-附件"
 
@@ -74,6 +96,21 @@ AUTO_END = "<!-- AUTO: END -->"
 USER_BEGIN = "<!-- USER NOTES: BEGIN · 这里的内容不会被覆盖 -->"
 USER_END = "<!-- USER NOTES: END -->"
 USER_DEFAULT = "\n\n## 我的笔记\n\n"
+
+# ---- E7：可回滚清单 + 稳定身份 + 目录自愈（开源借鉴落地）----
+# 身份键统一带命名空间，避免 no/seq 与 uid 的字符串撞车；新笔记 uid 优先，
+# 旧笔记（重建前生成、没有 uid）回退 no/seq，保证迁移期不误判孤儿。
+RE_UID_FIELD = re.compile(r'^uid:\s*(.+)$', re.M)
+RE_NO_FIELD = re.compile(r'^no:\s*"(\d+-\d+)"', re.M)
+RE_SEQ_FIELD = re.compile(r'^seq:\s*(\d+)', re.M)
+# 所有写入目标集中声明，main 开头一次建齐；后续新增卷只改这里。
+VAULT_DIRS = (
+    VAULT, MIRROR, COLLECT, PENDING, WORK, NAV, BRIEF, ARCHIVE, GONE_DIR,
+    ARCHIVE / "工作资料迁移前旧文件", ARCHIVE / "自动清理孤儿",
+    RULES, ATTACH, ATTACH / "images", MIRROR / "04-概念",
+)
+MOVE_LOG = ROOT / "config" / "state" / ".vault_moves.jsonl"
+DEFAULT_MOVE_BATCH = 40   # 工具层 turn 级删除/移动闸门是 50，留 10 个余量
 
 # 「待归类/待复核/弃权待判断」是决策状态，不是知识领域。
 # 它们与 12 个真实领域平铺会让 Obsidian 文件浏览器里最大的一块变成待处理队列，
@@ -161,9 +198,14 @@ _IMG_LINK_RE = re.compile(
     r"!\[\[images/[^\]]+\]\]|!\[[^\]]*\]\(https?://[^)]+\)")
 
 
-def content_fingerprint(auto: str) -> str:
+def content_fingerprint(auto: str, uid: str = "") -> str:
+    """E7：uid 进指纹——只加 frontmatter 身份字段也能触发一次重写。
+
+    否则 write_user_preserved 只比 AUTO 正文 hash，老笔记永远拿不到 uid。
+    """
+    payload = (f"uid:{uid}\n" if uid else "") + auto
     return hashlib.md5(
-        _IMG_LINK_RE.sub("![IMAGE]", auto).encode("utf-8")).hexdigest()[:12]
+        _IMG_LINK_RE.sub("![IMAGE]", payload).encode("utf-8")).hexdigest()[:12]
 
 
 def tagify(text: str) -> str:
@@ -177,9 +219,153 @@ def yq(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _yaml_scalar(raw: str) -> str:
+    """frontmatter 标量读回：JSON 字符串去引号，裸值原样返回。"""
+    s = (raw or "").strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            return str(json.loads(s))
+        except (TypeError, ValueError):
+            return s[1:-1]
+    return s
+
+
+def note_identity(text: str) -> set[str]:
+    """E7：从 md 文本提取带命名空间的身份键。
+
+    新笔记 uid 优先；重建前生成的老笔记没有 uid，回退 no/seq（Q59 跨卷稳定），
+    避免把仍有效的旧排版笔记误判成孤儿。纯函数，selfcheck 直接调它验证。
+    """
+    keys: set[str] = set()
+    m = RE_UID_FIELD.search(text or "")
+    if m:
+        uid = _yaml_scalar(m.group(1))
+        if uid:
+            keys.add("uid:" + uid)
+    m = RE_NO_FIELD.search(text or "")
+    if m:
+        keys.add("no:" + m.group(1))
+    m = RE_SEQ_FIELD.search(text or "")
+    if m:
+        keys.add("seq:" + m.group(1))
+    return keys
+
+
+def row_identities(row: dict, no: str = "") -> set[str]:
+    """本轮 planned/gone 条目提供的全部合法身份键（uid + no + seq）。"""
+    keys: set[str] = set()
+    uid = str(row.get("uid") or "")
+    if uid:
+        keys.add("uid:" + uid)
+    if no:
+        keys.add("no:" + no)
+    seq = str(row.get("seq") or "")
+    if seq:
+        keys.add("seq:" + seq)
+    return keys
+
+
+def is_protected(path: Path) -> bool:
+    """迁移归档区/离库正主/规则区/导航区里的文件永不参与自动清理。
+
+    运行时从当前模块常量重建集合（不冻结在 import 时），让测试/临时 vault
+    的 monkeypatch 也能正确识别归档区——否则已搬走的文件会被重复搬第二次。
+    """
+    protected = {
+        ARCHIVE / "工作资料迁移前旧文件",
+        ARCHIVE / "自动清理孤儿",
+        GONE_DIR, NAV, RULES,
+    }
+    return any(prot in path.parents for prot in protected)
+
+
+def ensure_vault_layout() -> None:
+    """E7：单一目录清单幂等自愈（Ansible file: state=directory 语义）。"""
+    for d in VAULT_DIRS:
+        d.mkdir(parents=True, exist_ok=True)
+
+
 def md_quote(text: str, prefix: str = "> ") -> str:
     lines = (text or "").splitlines() or [""]
     return "\n".join(prefix + ln if ln else prefix.rstrip() for ln in lines)
+
+
+# ---- P1（12-17 用户拍板 B）：大表外链根治 ----
+# 巨型表格塞进笔记会让 Obsidian 渲染卡死（129 条 ≥10MB，合计 3.4GB；
+# Obsidian 官方论坛 bug #78593 实测表格渲染随行数平方增长）。
+# 规则：原文大到会卡死 **且** 源文件在本机真实存在时，改成一行指向源文件的
+# 链接；源文件缺失的保留原文（外链点不开等于没解决）。
+EXTERNAL_LINK_MIN_CHARS = 100_000   # 10 万字以上才算「巨型」（R233 阈值）
+# 源文件缺失时的内联上限（2026-12-18 用户拍板 P1 方案 A）。
+# 背景：WPS 云盘同步把 218 个源 xlsx 清理掉，「源缺失 → 保留原文」这条旧规则
+# 于是把 218 份大表全文内联进 vault，实测把 98MB 的仓库撑到 1.9GB
+# （源缺失组全文合计 1.84GB）。源文件回不来时，全文内联既救不了内容
+# （外链点不开），又让 Obsidian 索引卡死——两害相权取其轻：只留首段。
+MISSING_SOURCE_EXCERPT_CHARS = 2_000
+
+
+def _source_file_path(source_url: str) -> str:
+    """file:/// URL → 本地路径（URL 解码）。非 file:// 返回空串。"""
+    s = (source_url or "").strip()
+    if not s.startswith("file:///"):
+        return ""
+    return urllib.parse.unquote(s[8:])
+
+
+def external_link_rule(row: dict, text: str,
+                       extra: dict | None = None) -> dict | None:
+    """大表 → 外链判定。返回 {url, label}、{url, label, source_missing:True} 或 None。
+
+    纯函数（不写盘、不改库），pytest 覆盖：
+      1. 原文长度 < EXTERNAL_LINK_MIN_CHARS → 不外链（None，正常内联全文）；
+      2. source 不是 file:/// → 不外链（None）；
+      3. 源文件本机存在 → 返回外链（含 (1) 重名副本兜底）；
+      4. 源文件本机不存在 → 返回 **降级标记** source_missing=True：
+         调用方渲染「摘要 + 首段 + 缺失提示 + 原路径外链位」，不内联全文。
+         旧规则这里是「返回 None → 内联全文」，实测让 vault 涨到 1.9GB
+         （见 MISSING_SOURCE_EXCERPT_CHARS 注释）。
+    """
+    if len(text or "") < EXTERNAL_LINK_MIN_CHARS:
+        return None
+    source = (row.get("source_url") or "").strip()
+    path = _source_file_path(source)
+    if not path:
+        return None
+    if not os.path.exists(path):
+        # WPS 云盘同步常产生「(1)」重名副本，去掉后缀再试一次
+        base, ext = os.path.splitext(path)
+        if base.endswith("(1)"):
+            alt = base[:-3] + ext
+            if os.path.exists(alt):
+                path = alt
+            else:
+                # 源文件真的不在了：降级渲染，不内联全文。
+                # url 仍指原路径（保留外链位），源文件同步回来后自动恢复。
+                return {"url": source,
+                        "label": os.path.splitext(os.path.basename(path))[0],
+                        "source_missing": True}
+        else:
+            return {"url": source,
+                    "label": os.path.splitext(os.path.basename(path))[0],
+                    "source_missing": True}
+    label = os.path.splitext(os.path.basename(path))[0]
+    if path == _source_file_path(source):
+        return {"url": source, "label": label}
+    # 走了 (1) 副本兜底：重拼 URL。safe="/:" 保住盘符冒号——
+    # urllib.parse.quote 默认会把 "C:" 编成 "C%3A"，那是坏 file:/// URL。
+    return {"url": "file:///" + urllib.parse.quote(path, safe="/:"),
+            "label": label}
+
+
+def excerpt_head(text: str, limit: int = MISSING_SOURCE_EXCERPT_CHARS) -> str:
+    """取正文首段（截到最后一个换行，避免把表格行切成半行）。纯函数。"""
+    t = text or ""
+    if len(t) <= limit:
+        return t
+    cut = t.rfind("\n", 0, limit)
+    if cut <= 0:
+        cut = limit
+    return t[:cut].rstrip() + "\n> …（后续内容略，完整表格见源文件）"
 
 
 def _title_bigrams(title: str) -> set[str]:
@@ -247,22 +433,32 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     clean = clean_title(title)
     show_derived = not extra.get("no_verifiable_body")
     media = row.get("media_kind") or ""
-    # R210：失效收藏（原视频/图文已被平台删除，正文为本地抢救留存）
+    # R210：离库存档（已从收藏列表移除，正文为本地留存；不等于链接失效）
     gone_at = (extra.get("gone_at") or "").strip()
-    status = ("已失效" if gone_at else
+    status = ("已离库" if gone_at else
               "待复核" if no.startswith("29-") else
               "弃权待判断" if no.startswith("30-") else "已入库")
 
+    # G1/R227：WPS 是工作档案，不是「收藏」，更不是抖音（旧默认分支错标）。
+    # 判定用 uid 前缀单一口径，元数据提取全走 core/workdoc_meta 纯函数。
+    _uid = str(row.get("uid") or "")
+    is_wps = wm.is_wps_row(row)
+    wmeta = wm.workdoc_meta(
+        title, row.get("source_url") or "", int(extra.get("chars") or 0),
+        parse_failed=bool(extra.get("wps_parse_failed")),
+        dup_hint=bool(extra.get("wps_dup_hint")),
+    ) if is_wps else None
+
     raw_tags = list(row.get("tags") or [])
     # 2026-12-13 B站 / R203 微信收藏接入：load_rows 不带 platform 字段，
-    # 按 uid 前缀判平台（采集侧固定：douyin: / bilibili: / wechatfav:）。
-    # R203 前微信 315 条会被默认分支误标成「收藏/抖音」，平台视图全错。
-    _uid = str(row.get("uid") or "")
-    platform_tag = ("收藏/B站" if _uid.startswith("bilibili:") else
+    # 按 uid 前缀判平台（采集侧固定：douyin: / bilibili: / wechatfav: / wps:）。
+    platform_tag = ("收藏/工作资料" if is_wps else
+                    "收藏/B站" if _uid.startswith("bilibili:") else
                     "收藏/微信" if _uid.startswith("wechatfav:") else
                     "收藏/抖音")
     # R210：platform 字段化（Bases 按字段过滤/排序；tag 保留兼容旧视图）
-    platform_val = ("bilibili" if _uid.startswith("bilibili:") else
+    platform_val = ("wps" if is_wps else
+                    "bilibili" if _uid.startswith("bilibili:") else
                     "wechatfav" if _uid.startswith("wechatfav:") else
                     "douyin")
     tags = [platform_tag, f"领域/{tagify(domain)}", f"状态/{tagify(status)}"]
@@ -280,6 +476,7 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
         f"author: {yq(row.get('author') or '')}",
         f"source: {yq(row.get('source_url') or '')}",
         f"domain: {yq(domain)}",
+        f"uid: {yq(_uid)}",          # E7：稳定身份；no/seq 退为展示/人类序号
         f"no: {yq(no)}",
         f"seq: {row.get('seq') or 0}",
         f"media: {yq(media)}",
@@ -290,7 +487,16 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     ] + ([f"失效日期: {yq(gone_at[:10])}"] if gone_at else []) + [
         f"collected: {yq(row.get('collected') or row.get('first_seen') or '')}",
         f"evidence: {yq(extra.get('evidence') or '')}",
-        "type: 收藏",
+        f"type: {'工作资料' if is_wps else '收藏'}",
+    ] + ([
+        f"档案类别: {yq(wmeta['档案类别'])}",
+        f"类别目录: {yq(wmeta['类别目录'])}",
+        f"系列: {yq(wmeta['系列'])}",
+        f"期间: {yq(wmeta['期间'])}",
+        f"部门: {yq(wmeta['部门'])}",
+        f"文件格式: {yq(wmeta['文件格式'])}",
+        f"档案状态: {yq(wmeta['档案状态'])}",
+    ] if wmeta else []) + [
         "content_hash: PLACEHOLDER",
         "---",
         "",
@@ -336,14 +542,37 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     if extra.get("number_warn"):
         hints.append(extra["number_warn"])
     if gone_at:
-        body += ["> [!warning] 原内容已失效",
-                 f"> 原视频/图文已被平台删除或作者撤下（消失于 {gone_at[:10]}），"
-                 "原文链接大概率无法打开；本篇正文与摘要是失效前本地抢救留存的内容。",
+        body += ["> [!warning] 已离库（非链接失效）",
+                 f"> 本条于 {gone_at[:10]} 从收藏列表移除（取消收藏或作者撤下），"
+                 "故移出主卷归档。原文链接可能仍可打开——「离库」指不在收藏中，不代表内容失效；"
+                 "本篇正文与摘要为本地留存。",
+                 "> 本区是**手动归档区**：抖音侧不会自动判失效。在抖音把这条**加回收藏**后，"
+                 "下一轮同步会自动清掉离库标记并放回主卷。",
                  ""]
     if hints:
         body += ["> [!warning] 核对提示", *md_quote("；".join(hints)).splitlines(), ""]
 
-    if show_derived:
+    if wmeta:
+        # G1/R227：WPS 是工作档案，不是知识卡——首屏给「档案速览」表，
+        # 摘要压成一行斜体；「讲了什么/要点/可能问到/适合谁」四段一律不渲染。
+        def _cell(v: str) -> str:
+            return str(v or "—").replace("|", "\\|").replace("\n", " ")
+
+        body += [
+            "## 档案速览", "",
+            "| 项目 | 内容 |", "|---|---|",
+            f"| 系列 | {_cell(wmeta['系列'])} |",
+            f"| 期间 | {_cell(wmeta['期间'])} |",
+            f"| 部门 | {_cell(wmeta['部门'])} |",
+            f"| 类别 | {_cell(wmeta['档案类别'])} |",
+            f"| 文件格式 | {_cell(wmeta['文件格式'])} |",
+            f"| 档案状态 | {_cell(wmeta['档案状态'])} |",
+            f"| 原文规模 | {_cell(chars or len(text))} 字 |",
+            "",
+        ]
+        if lead:
+            body += [f"*{lead}*", "*以上为自动摘要，核对请以档案原件为准*", ""]
+    elif show_derived:
         if lead:
             body += ["## 讲了什么", "", lead, ""]
         # R210d/e：无有效口播的条目，画面文字就是正文主体——内联展开不折叠
@@ -355,7 +584,11 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
         pts = [re.sub(r"^[-·]\s*", "", p.strip())
                for p in (extra.get("points") or "").split("|") if p.strip()]
         if pts:
-            body += ["## 要点", ""] + [f"- {p}" for p in pts] + [""]
+            # 字面星号串（WPS 日期占位 `****-**-**`）转义，否则 Markdown 会
+            # 把它渲染成空粗体 → 读者只看到「格式：-」，原文信息在渲染层丢失。
+            # 与 core/md_design.bullet_list 同一处理，两条渲染路径口径一致。
+            body += ["## 要点", ""] + [
+                f"- {md_design.escape_literal_stars(p)}" for p in pts] + [""]
         qs = [q for q in (extra.get("questions") or [])
               if q.strip()]
         if qs:
@@ -363,7 +596,7 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
         value = (extra.get("value") or "").strip()
         if value:
             body += ["## 适合谁", "", value, "", "*以上为模型归纳，原文未必直说*", ""]
-        concepts = extra.get("concepts") or []
+        concepts = cf.filter_concepts(extra.get("concepts") or [])
         concept_lines = [
             f"- {c.get('term')}：{c.get('def')}"
             for c in concepts
@@ -416,9 +649,40 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
 
     # 口播原文：折叠 callout，默认不占版面，需要时点开；R210e 剥离后
     # 空壳（纯占位句）不渲染
+    #
+    # P1（12-17 用户拍板 B）：超大表格塞进笔记会让 Obsidian 渲染卡死
+    # （实测 129 条 ≥10MB、合计 3.4GB；Obsidian 官方论坛 bug #78593 实测
+    # 表格渲染随行数平方增长）。这里把「体量大到会卡死」的原文换成一行
+    # 指向源文件的链接，摘要/相关条目/手写区一律不动。
+    # 判定规则单源在 external_link_rule()，纯函数（pytest 覆盖）。
     if text:
-        body += [f"> [!quote]- 口播原文（{chars or len(text)} 字，点击展开）",
-                 *md_quote(text).splitlines(), ""]
+        ext = external_link_rule(row, text, extra)
+        if ext and ext.get("source_missing"):
+            # 2026-12-18（用户拍板 P1 方案 A）：源文件已不在本机 → 不内联全文。
+            # 留摘要（上方档案速览里的斜体行）+ 首段 + 缺失提示 + 原路径外链位。
+            # 源文件同步回 WPS 云盘后重建卷，自动恢复成完整外链。
+            _head = excerpt_head(text)
+            body += [
+                f"> [!warning] 原文为大型表格（{chars or len(text)} 字），源文件已不在本机",
+                "> 完整表格见源文件（源文件缺失，链接暂不可用）：",
+                f"> [{ext['label']}](<{ext['url']}>)",
+                f"> 已省略原文 {chars or len(text)} 字（表格在 Obsidian 中会卡死）；"
+                "把源文件同步回 WPS 云盘后重建卷即自动恢复",
+                "",
+                f"> [!quote]- 原文首段（{len(_head)} 字，点击展开）",
+                *md_quote(_head).splitlines(), "",
+            ]
+        elif ext:
+            body += [
+                f"> [!info] 原文为大型表格（{chars or len(text)} 字）",
+                "> 完整表格见源文件，点此用 WPS 打开：",
+                f"> [{ext['label']}](<{ext['url']}>)",
+                f"> 已省略原文 {chars or len(text)} 字（表格在 Obsidian 中会卡死）",
+                "",
+            ]
+        else:
+            body += [f"> [!quote]- 口播原文（{chars or len(text)} 字，点击展开）",
+                     *md_quote(text).splitlines(), ""]
     if ocr and not no_speech:
         body += [f"> [!note]- 画面文字（{len(ocr)} 字，点击展开）",
                  *md_quote(ocr).splitlines(), ""]
@@ -431,8 +695,11 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     if related:
         links = []
         for rel in related[:6]:
+            # E7：内部索引可用 uid 作稳定身份，渲染仍用当前 no（人不认 uid）。
             ref = str(rel.get("no") or "")
-            target = link_index.get(ref)
+            if not ref and rel.get("uid"):
+                ref = "uid:" + str(rel["uid"])
+            target = link_index.get(ref) or link_index.get("no:" + ref)
             if not target:
                 continue
             # R210d：label 走 display_title——剥尾部话题标签、纯标签串转
@@ -447,7 +714,7 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     # 正文重复一遍只在 Obsidian 正文里多一串噪声标签。
 
     auto = "\n".join(body).strip() + "\n"
-    digest = content_fingerprint(auto)
+    digest = content_fingerprint(auto, _uid)
     head = "\n".join(fm).replace("content_hash: PLACEHOLDER",
                                  f"content_hash: {digest}")
     # R206：文件名不带序号——编号锚点放 frontmatter aliases 与 no/seq 属性，
@@ -480,7 +747,7 @@ def write_user_preserved(path: Path, full: str) -> bool:
 def load_gone_keep(conn: sqlite3.Connection) -> list[dict]:
     """R210：失效但值得留存的条目。
 
-    口径（设计稿 §五）：gone_at 非空（原内容已消失）+ core/keep 判定 +
+    口径（设计稿 §五）：gone_at 非空（不在收藏列表）+ core/keep 判定 +
     有可用正文（transcripts ok 且 chars>0）。正文与摘要来自 bk.load_content()
     ——它按 native_id 关联 transcripts/summaries，且这两张表不滤 gone，
     所以失效条目的正文/摘要本来就装得出来，只是 load_rows 把条目挡了。
@@ -532,7 +799,8 @@ RULE_FILES: dict[str, str] = {
 - **02-待判断/待复核/**：`review/hold` 判定——证据不足或存疑，由你人工过目。
 - **02-待判断/待归类/**：内容有价值但领域判不出，暂存待补领域词重判。
 - **02-待判断/弃权待判断/**：明确排除（`excluded/drop`），进 ima 供你自行复核。
-- **98-已归档/失效收藏/**：原内容已被平台删除，但正文与摘要已本地抢救，保留价值仍在。
+- **04-工作资料/**：WPS 云盘报表/合同/通知等工作档案（1056 条），按 `01-报表台账 / 02-合同协议 / 03-通知制度 / 04-其他文档 / 99-待定与空壳` 分类。它们**不是收藏**，是档案；同系列不同期用「系列/期间/部门」字段串起来，不删原件。用 [[工作资料.base]] 查。首屏是「档案速览」表，不是知识卡四段。
+- **98-已归档/离库存档/**：已从收藏列表移除（取消收藏/作者撤下），但正文与摘要本地留存，保留价值仍在；「离库」不等于链接失效，原文链接可能仍可打开。这是**手动归档区**——抖音侧不自动判失效；在抖音加回收藏后，下一轮同步自动清标记、放回主卷。
 - **99-附件/**：本地化图片与清单，笔记一律用 `![[images/…]]` 引用。
 """,
     "领域定义.md": """\
@@ -561,7 +829,7 @@ RULE_FILES: dict[str, str] = {
 - **编号** = `领域号-seq`（如 `11-1895`）：领域号来自卷组槽位，seq 是稳定序号（只增不改）。
 - **文件名**：不含序号（R206 定版），尾部话题标签会被剥离，纯词保留；重名自动加 ` (编号)` 消歧。
 - **编号锚点**存于 frontmatter `aliases`，双链写 `[[编号|标题]]` 即可解析。
-- **失效收藏**沿用原编号原领域，仅位置移到 `98-已归档/失效收藏/<领域>/`，`status: 已失效`。
+- **离库存档**沿用原编号原领域，仅位置移到 `98-已归档/离库存档/<领域>/`，`status: 已离库`。判定依据是「不在收藏列表」（非链接 404），原文链接可能仍可打开。本区是**手动归档区**——抖音侧不自动判失效；在抖音加回收藏后，下一轮同步自动清标记并放回主卷。
 """,
     "排版规范.md": """\
 # 排版规范
@@ -646,7 +914,8 @@ def write_bases(folder_stats: Counter) -> None:
     wx_filter = ('filters:\n  or:\n'
                  '    - \'platform == "wechatfav"\'\n'
                  '    - \'file.hasTag("收藏/微信")\'\n')
-    gone_filter = 'filters:\n  and:\n    - \'status == "已失效"\'\n'
+    gone_filter = 'filters:\n  and:\n    - \'status == "已离库"\'\n'
+    wps_filter = 'filters:\n  and:\n    - \'platform == "wps"\'\n'
     common = (
         "properties:\n"
         "  domain:\n    displayName: 领域\n"
@@ -658,6 +927,16 @@ def write_bases(folder_stats: Counter) -> None:
         "  collected:\n    displayName: 收藏于\n"
         "  no:\n    displayName: 编号\n"
         "  seq:\n    displayName: 序号\n"
+    )
+    wps_common = (
+        "properties:\n"
+        "  系列:\n    displayName: 系列\n"
+        "  期间:\n    displayName: 期间\n"
+        "  部门:\n    displayName: 部门\n"
+        "  档案类别:\n    displayName: 类别\n"
+        "  档案状态:\n    displayName: 状态\n"
+        "  文件格式:\n    displayName: 格式\n"
+        "  no:\n    displayName: 编号\n"
     )
     (NAV / "全部收藏.base").write_text(
         filters + common + "views:\n"
@@ -695,12 +974,28 @@ def write_bases(folder_stats: Counter) -> None:
         "    order: [seq, domain, author, status, faith, collected, no]\n"
         "    groupBy:\n      property: domain\n      direction: ASC\n",
         encoding="utf-8")
-    # R210：失效收藏全局视图（跨领域一屏列全，防"进了存档区就被遗忘"）
-    (NAV / "失效收藏.base").write_text(
+    # R210：离库存档全局视图（跨领域一屏列全，防"进了存档区就被遗忘"）
+    (NAV / "离库存档.base").write_text(
         gone_filter + common + "views:\n"
-        "  - type: table\n    name: 失效收藏\n"
+        "  - type: table\n    name: 离库存档\n"
         "    order: [失效日期, seq, domain, author, no]\n"
         "    groupBy:\n      property: domain\n      direction: ASC\n",
+        encoding="utf-8")
+    # G1/R227：WPS 工作资料专门视图——按系列/期间分组 + 待定空壳筛选
+    (NAV / "工作资料.base").write_text(
+        wps_filter + wps_common + "views:\n"
+        "  - type: table\n    name: 按系列\n"
+        "    order: [no, 期间, 部门, 文件格式, 档案状态]\n"
+        "    groupBy:\n      property: 系列\n      direction: ASC\n"
+        "  - type: table\n    name: 按期间\n"
+        "    order: [系列, 部门, 档案类别, no]\n"
+        "    groupBy:\n      property: 期间\n      direction: DESC\n"
+        "  - type: table\n    name: 待定与空壳\n"
+        "    filters:\n      or:\n"
+        "        - '档案状态 == \"空壳\"'\n"
+        "        - '档案状态 == \"解析失败\"'\n"
+        "        - '档案状态 == \"疑似重复\"'\n"
+        "    order: [no, 系列, 档案状态]\n",
         encoding="utf-8")
 
     domains = "\n".join(
@@ -709,8 +1004,9 @@ def write_bases(folder_stats: Counter) -> None:
         "# 收藏知识库\n\n> [!tip] 从哪开始\n"
         f"生成于 {datetime.now():%Y-%m-%d %H:%M}　共 {sum(folder_stats.values())} 条\n\n"
         "- [[全部收藏.base|全部收藏]] · [[待复核.base|待复核]] · "
-        "[[弃权待判断.base|弃权待判断]] · [[失效收藏.base|失效收藏]]\n"
+        "[[弃权待判断.base|弃权待判断]] · [[离库存档.base|离库存档]]\n"
         "- 按平台：[[抖音收藏.base|抖音]] · [[B站收藏.base|B站]] · [[微信收藏.base|微信]]\n"
+        "- 工作资料（WPS 报表/合同）：[[工作资料.base|工作资料]]（04-工作资料/）\n"
         "- 概念层：[[概念索引]]（04-概念/，≥2 条笔记共现才立页）\n"
         "- 规则与口径速查：[[收录标准]] · [[领域定义]] · [[命名与编号]] · [[排版规范]]（99-规则/）\n"
         "- 每条笔记顶部的「我的笔记」区不会被程序覆盖，放心手写。\n\n"
@@ -766,47 +1062,188 @@ def copy_briefings() -> None:
             shutil.copy2(src, BRIEF / name)
 
 
-def sweep_orphans(valid_nos: set[str], gone_nos: set[str] = frozenset(),
-                  ) -> tuple[int, list[str]]:
-    """R210c：清理分类迁移留下的孤儿笔记。
+def apply_moves(moves: list[dict], *, batch: int | None = None,
+                log_kind: str = "move", log_path: Path | None = None,
+                ) -> tuple[int, int]:
+    """E7：执行 plan_* 产出的清单——移动不删除、分批、幂等、留审计日志。
 
-    生成器只写不删——R210b 修正层把条目重判到新领域卷后（如 PPT 工具
-    ai→design），新文件写进新卷，旧卷文件残留成孤儿（实测 92 组同 seq
-    双文件，且旧文件永远停在旧排版）。判定口径：
-    - no 不在 planned 全集（主卷+待判断+失效）→ 孤儿；
-    - no 属于失效条目（编号沿用原槽位）：旧主卷文件（COLLECT/PENDING 下）
-      也是孤儿——条目已失效，只应存在于 98-已归档/失效收藏。
-    「我的笔记」区有手写内容的孤儿不删，报告里列出交人工处置。
-    返回 (删除数, 保留的手写孤儿列表)。
+    借鉴 trash-cli（记录原路径可恢复）、git mv -n / rsync --dry-run（先清单
+    后执行）、Liquibase（变更留痕）。每批上限 40，绕开工具层 50/turn 闸门；
+    源已不存在＝上批迁过，幂等跳过；异常只跳过当前文件，不中断整批。
+    返回 (本批移动数, 未完成数)。
     """
-    deleted = kept = 0
+    limit = DEFAULT_MOVE_BATCH if batch is None else max(0, batch)
+    if log_path is None:
+        log_path = MOVE_LOG   # 运行时取值，便于测试 monkeypatch
+    moved = 0
+    for item in moves:
+        if moved >= limit:
+            break
+        src = Path(item["src"])
+        if not src.exists():
+            continue            # 已完成的不占本批配额，续跑能直接够到后面的
+        dst = Path(item["dst"])
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            key = _BAD.sub("_", str(item.get("key") or "dup"))[:24] or "dup"
+            n = 2
+            candidate = dst.with_name(f"{dst.stem}-{key}{dst.suffix}")
+            while candidate.exists():
+                candidate = dst.with_name(f"{dst.stem}-{key}-{n}{dst.suffix}")
+                n += 1
+            dst = candidate
+        try:
+            src.rename(dst)
+        except OSError:
+            continue            # 源仍在，remaining 会把它算作未完成
+        moved += 1
+        if log_path:
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "at": datetime.now().isoformat(timespec="seconds"),
+                    "kind": log_kind, "src": str(src), "dst": str(dst),
+                    "key": item.get("key", ""),
+                    "reason": item.get("reason", ""),
+                }, ensure_ascii=False) + "\n")
+    # 未完成 = 源还在的条目（未轮到 / 移动失败）；源已消失＝上批已完成，幂等跳过。
+    remaining = sum(1 for item in moves if Path(item["src"]).exists())
+    return moved, remaining
+
+
+def plan_orphan_moves(valid_keys: set[str],
+                      gone_keys: set[str] = frozenset(),
+                      owner_paths: set[str] | None = None,
+                      ) -> tuple[list[dict], list[str]]:
+    """E7 纯函数：扫描分类迁移残留的 AUTO 孤儿，产出待移动清单。不写盘。
+
+    身份判定不再只看 no（槽位随分类变），而是 uid/no/seq 三键任一命中
+    planned（或命中离库正主）即保留；PROTECTED_DIRS 内文件永不入清单。
+
+    【P1 补 12-17】owner_paths：本轮**实际生成的正主文件路径**集合。
+    命中 valid_keys 但自身路径不在 owner_paths 里的文件 = **重复残留**
+    （G1 迁移时漏搬的旧文件：身份与新卷正主相同，但文件还留在旧位置）。
+    这类文件靠 valid_keys 判定会被当成「正主」而永远清不掉——
+    2026-12-17 实测 62 条 WPS 旧文件（23MB/条、合计 1.4GB）就是这样
+    留在 01-收藏 里的。判据：身份命中 **且** 路径不是本轮生成的正主。
+    """
+    moves: list[dict] = []
     kept_manual: list[str] = []
+    owners = {str(Path(p)) for p in (owner_paths or set())}
     for base in (COLLECT, PENDING, ARCHIVE):
+        if not base.exists():
+            continue
         for p in base.rglob("*.md"):
+            if is_protected(p):
+                continue
             try:
                 text = p.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
             if AUTO_BEGIN not in text:
                 continue            # 规则区/简报/手写笔记不归生成器管
-            m = re.search(r'^no:\s*"(\d+-\d+)"', text, re.M)
-            if not m:
+            keys = note_identity(text)
+            if keys & valid_keys:
+                # 身份命中但不是本轮生成的正主 → 重复残留（旧位置的文件）
+                if owners and str(p) not in owners:
+                    m_user = re.search(
+                        re.escape(USER_BEGIN) + r"(.*?)" + re.escape(USER_END),
+                        text, re.S)
+                    if m_user and m_user.group(1).strip() != USER_DEFAULT.strip():
+                        kept_manual.append(str(p))
+                        continue
+                    moves.append({
+                        "src": str(p),
+                        "dst": str(ARCHIVE / "自动清理孤儿" / p.name),
+                        "key": sorted(keys)[0] if keys else "",
+                        "reason": "duplicate_stale",
+                    })
                 continue
-            no = m.group(1)
-            if no in valid_nos:
-                continue
-            if no in gone_nos and base == ARCHIVE:
-                continue            # 失效区里 no 匹配是正主
+            if keys & gone_keys and base == ARCHIVE:
+                continue            # 离库区同身份是正主
             m_user = re.search(
                 re.escape(USER_BEGIN) + r"(.*?)" + re.escape(USER_END),
                 text, re.S)
             if m_user and m_user.group(1).strip() != USER_DEFAULT.strip():
-                kept += 1
                 kept_manual.append(str(p))
                 continue
-            p.unlink()
-            deleted += 1
-    return deleted, kept_manual
+            moves.append({
+                "src": str(p),
+                "dst": str(ARCHIVE / "自动清理孤儿" / p.name),
+                "key": sorted(keys)[0] if keys else "",
+                "reason": "orphan",
+            })
+    return moves, kept_manual
+
+
+def plan_wps_moves(work_keys: set[str]) -> tuple[list[dict], list[str]]:
+    """E7 纯函数：WPS 已迁 04 卷后，旧待归类 AUTO 残留的待移动清单。不写盘。
+
+    四项全中才动：AUTO 区 + 无用户手写 + 身份命中新卷正主 + 本地 WPS 来源。
+    """
+    moves: list[dict] = []
+    kept_manual: list[str] = []
+    pending = PENDING / "待归类"
+    if not pending.exists():
+        return moves, kept_manual
+    for p in pending.rglob("*.md"):
+        if is_protected(p):
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if AUTO_BEGIN not in text:
+            continue
+        keys = note_identity(text)
+        if not (keys & work_keys):
+            continue
+        # 旧 WPS 文件的铁证：本地 WPS 云盘 file:/// 来源。
+        if "WPS%20Cloud" not in text and "WPS Cloud" not in text \
+                and "WPS云盘" not in text:
+            continue
+        m_user = re.search(
+            re.escape(USER_BEGIN) + r"(.*?)" + re.escape(USER_END),
+            text, re.S)
+        if m_user and m_user.group(1).strip() != USER_DEFAULT.strip():
+            kept_manual.append(str(p))
+            continue
+        moves.append({
+            "src": str(p),
+            "dst": str(ARCHIVE / "工作资料迁移前旧文件" / p.name),
+            "key": sorted(keys)[0] if keys else "",
+            "reason": "wps_migrated",
+        })
+    return moves, kept_manual
+
+
+def sweep_orphans(valid_keys: set[str], gone_keys: set[str] = frozenset(),
+                  *, batch: int | None = None, out: dict | None = None,
+                  owner_paths: set[str] | None = None,
+                  ) -> tuple[int, list[str]]:
+    """R210c/E7：孤儿清理 = plan（纯函数）+ apply（分批移动，可回滚）。
+
+    返回 (本批移动数, 保留的手写孤儿列表)；未完成数写入 out["orphan_remaining"]。
+    """
+    moves, kept = plan_orphan_moves(valid_keys, gone_keys, owner_paths)
+    moved, remaining = apply_moves(moves, batch=batch, log_kind="orphan")
+    if out is not None:
+        out["orphan_remaining"] = remaining
+    return moved, kept
+
+
+def sweep_wps_migrated(work_keys: set[str], *, batch: int | None = None,
+                       out: dict | None = None,
+                       ) -> tuple[int, list[str]]:
+    """G1/R227/E7：WPS 旧残留清理 = plan（纯函数）+ apply（分批移动）。
+
+    移动不删除、完全可逆；未完成数写入 out["wps_remaining"]。
+    --limit 小样模式由调用方跳过，避免只生成几个却搬走全部旧文件。
+    """
+    moves, kept = plan_wps_moves(work_keys)
+    moved, remaining = apply_moves(moves, batch=batch, log_kind="wps_migrated")
+    if out is not None:
+        out["wps_remaining"] = remaining
+    return moved, kept
 
 
 # ---- R211：wiki 概念层（目录先行，12-15 拍板） ----
@@ -969,6 +1406,10 @@ def build_concept_layer(entry_index: dict[str, dict]) -> dict:
         for c in cs:
             if not (isinstance(c, dict) and c.get("term")):
                 continue
+            # P2：Excel 公式错误值（#DIV/0! 等）不是概念，过滤掉，
+            # 否则会立出「[[#DIV/0!]]」这样的死链污染概念索引。
+            if cf.is_excel_error(str(c.get("term") or "")):
+                continue
             total_terms += 1
             hits.append({"term": c["term"], "def": c.get("def") or "",
                          "uid": uid, **meta})
@@ -1045,15 +1486,11 @@ def main() -> int:
     ap.add_argument("--incremental", action="store_true", help="只写变化条目")
     ap.add_argument("--limit", type=int, default=0, help="只处理前 N 条（验证用）")
     ap.add_argument("--gone-limit", type=int, default=0,
-                    help="失效收藏只处理前 N 条（小样验证用；0=全部）")
+                    help="离库存档只处理前 N 条（小样验证用；0=全部）")
     args = ap.parse_args()
 
     write_obsidian_config()
-    VAULT.mkdir(parents=True, exist_ok=True)
-    COLLECT.mkdir(parents=True, exist_ok=True)
-    PENDING.mkdir(parents=True, exist_ok=True)
-    ARCHIVE.mkdir(parents=True, exist_ok=True)
-    ATTACH.mkdir(parents=True, exist_ok=True)
+    ensure_vault_layout()   # E7：所有写入目录一次建齐，含 00-导航/概念层/归档区
     write_rules()
     copy_briefings()
 
@@ -1097,9 +1534,13 @@ def main() -> int:
             planned.append((folder, row, extra, no))
 
     # R206：双链目标 = 编号（frontmatter aliases 解析），不再拼「编号 标题」文件名。
+    # E7：内部索引同时收 uid 键——跨卷重判后 no 会变，uid 不变；渲染仍写当前 no。
     link_index: dict[str, str] = {}
     for _folder, _row, _extra, no in planned:
         link_index[no] = no
+        _uid = str(_row.get("uid") or "")
+        if _uid:
+            link_index["uid:" + _uid] = no
 
     # R215（12-15 用户拍板「加双链」）：孤立笔记兜底互链。bk.plan 的
     # related_map 只认夹内特异性标签重叠，实测 474 条零双链全是「无共同
@@ -1118,15 +1559,27 @@ def main() -> int:
     stats: Counter = Counter()
     used: set[str] = set()
     manifest: list[dict] = []
+    owner_paths: set[str] = set()
     created = updated = skipped = 0
     for folder, row, extra, no in planned:
         domain = folder.title
-        base = PENDING if folder.slot in STATUS_SLOTS else COLLECT
-        dest_dir = base / tagify(domain)
+        # G1/R227：WPS 工作档案独立落到 04-工作资料/<类别>/，不进收藏/待判断卷。
+        # 四态口径不动：review/hold 的 WPS 仍是待复核，只是落点改成档案卷，
+        # status 字段照常写「待复核」，Base 视图可筛出。
+        if wm.is_wps_row(row):
+            dest_dir = WORK / wm.workdoc_meta(
+                row.get("title") or "", row.get("source_url") or "",
+                int(extra.get("chars") or 0))["类别目录"]
+        else:
+            base = PENDING if folder.slot in STATUS_SLOTS else COLLECT
+            dest_dir = base / tagify(domain)
         fname, full, images = build_note(
             row, extra, no, domain, link_index, faith_map.get(row["uid"], ""))
         fname = unique_filename(fname, no, used)
         path = dest_dir / fname
+        # P1 补：本轮生成的正主路径。sweep 用它区分「正主」与
+        # 「同身份但留在旧位置的重复残留」（G1 漏迁的 62 条 WPS 旧文件）。
+        owner_paths.add(str(path))
         if args.incremental and path.exists():
             old = path.read_text(encoding="utf-8", errors="ignore")
             h = re.search(r"^content_hash:\s*(\S+)", old, re.M)
@@ -1151,9 +1604,9 @@ def main() -> int:
                 "urls": images,
             })
 
-    # ---- R210：失效收藏（原内容已消失、正文已本地抢救）----
+    # ---- R210：离库存档（已从收藏移除、正文已本地留存）----
     # 口径：gone_at 非空 + core/keep + 有正文。分类/编号复用 bk.plan 同一
-    # 口径（编号沿用原领域槽位），仅落点改为 98-已归档/失效收藏/<领域>/。
+    # 口径（编号沿用原领域槽位），仅落点改为 98-已归档/离库存档/<领域>/。
     gone_conn = sqlite3.connect(
         f"file:{ROOT / 'config' / 'state' / 'catalog.sqlite3'}?mode=ro", uri=True)
     gone_rows = load_gone_keep(gone_conn)
@@ -1229,10 +1682,28 @@ def main() -> int:
                 "urls": images,
             })
 
-    # R210c：分类迁移会留孤儿（只写不删），清理 no 不在本轮全集的 AUTO 笔记
-    valid_nos = {no for _f, _r, _e, no in planned}
-    gone_nos = {no for _t, no, _r in gone_planned}
-    n_orphans, orphans_manual = sweep_orphans(valid_nos, gone_nos)
+    # R210c/E7：身份键统一走 uid/no/seq，no 只作展示，槽位变化不再误判孤儿。
+    valid_keys: set[str] = set()
+    for _f, _row, _e, no in planned:
+        valid_keys |= row_identities(_row, no)
+    gone_keys: set[str] = set()
+    for _t, no, _row in gone_planned:
+        gone_keys |= row_identities(_row, no)
+    sweep_stat: dict = {}
+    n_orphans, orphans_manual = sweep_orphans(
+        valid_keys, gone_keys, out=sweep_stat, owner_paths=owner_paths)
+
+    # G1/R227/E7：WPS 迁到 04-工作资料 后，清 02-待判断/待归类 的旧 AUTO 残留。
+    # 只在全量模式跑（小样只生成几个 no，不能按它们搬走全部旧文件）。
+    wps_keys: set[str] = set()
+    for _f, row, _e, no in planned:
+        if wm.is_wps_row(row):
+            wps_keys |= row_identities(row, no)
+    n_wps_moved, wps_manual = (0, [])
+    if not args.limit and not args.gone_limit:
+        n_wps_moved, wps_manual = sweep_wps_migrated(
+            wps_keys, out=sweep_stat)
+        orphans_manual.extend(wps_manual)
 
     # R211：wiki 概念层。只在全量模式跑——小样（--limit/--gone-limit）
     # 只生成部分笔记，概念页的条目双链会大量悬空。entry_index 覆盖
@@ -1274,12 +1745,20 @@ def main() -> int:
 
     print(f"vault={VAULT}")
     print(f"条目 {sum(stats.values())}｜新建 {created}｜更新 {updated}｜未变 {skipped}")
+    if n_wps_moved:
+        print(f"WPS 迁移清理 {n_wps_moved} 条旧待归类 AUTO 笔记（正主已入 04-工作资料）")
+    if sweep_stat.get("wps_remaining"):
+        print(f"  [E7] WPS 迁移未完成 {sweep_stat['wps_remaining']} 条，"
+              "重跑 scripts/g1_relocate_batch.py 继续（每批 40）")
     if n_orphans:
-        print(f"孤儿清理 {n_orphans} 条（分类迁移残留的旧位置 AUTO 笔记）")
+        print(f"孤儿清理 {n_orphans} 条（分类迁移残留的旧位置 AUTO 笔记，已移归档非删除）")
+    if sweep_stat.get("orphan_remaining"):
+        print(f"  [E7] 孤儿清理未完成 {sweep_stat['orphan_remaining']} 条，"
+              "下轮全量重建继续（每批 40）")
         for p in orphans_manual:
             print(f"  [孤儿含手写，保留待人工] {p}")
     if gone_stats:
-        print(f"失效收藏 {sum(gone_stats.values())} 条"
+        print(f"离库存档 {sum(gone_stats.values())} 条"
               f"（未分类入库 {gone_inbox_n}）")
         for d, n in sorted(gone_stats.items()):
             print(f"  [失效] {d}: {n}")

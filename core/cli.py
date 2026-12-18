@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import catalog, store
+from . import catalog, gone, store
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -263,6 +263,19 @@ def cmd_sync(args: argparse.Namespace) -> int:
     status = str(payload.get("status", "unknown"))
     drift = int(payload.get("content_drift_count") or 0)
 
+    # 【R244 2026-12-18】用户「加回收藏」→ 自动清 gone_at。
+    # 采集侧是唯一权威信号（抖音 md 是档案，取消收藏不删 md；采集侧还会因
+    # 账本命中跳过重新收藏的条目，所以宿主从文件系统拿不到「收藏夹现状」）。
+    # 用**第一次**同步的 payload：下面的漂移明细查询会另开一次浏览器，
+    # 那次只列漂移、不做入库，用它判恢复会让「谁触发恢复」变得不可预测。
+    # 只清 gone_at，不动四态/归卷/摘要（core/gone.py 里有完整说明）。
+    restored_gone: list[str] = []
+    try:
+        with store.connect(DB_PATH) as conn:
+            restored_gone = gone.restore_from_sync_payload(conn, payload)
+    except Exception as exc:  # 恢复失败绝不能中断同步主流程
+        print(f"警告：gone 恢复失败（不影响同步）: {type(exc).__name__}", file=sys.stderr)
+
     # 普通同步只报漂移条数、不给 ID；一旦有漂移，补一次明细查询，
     # 换取可执行的 uid 列表（只在出问题时多花一次采集时间）。
     # 明细查询要再开一次浏览器：上一轮 Edge 往往还没退干净，立刻重启会拿不到
@@ -308,9 +321,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
         "content_drift_count": drift,
         "deadletter_recorded": recorded,
         "deadletter_auto_resolved": auto_resolved,
+        "gone_restored": len(restored_gone),
         "catalog": index,
         "notes_on_disk": len(list(knowledge_dir().glob("*.md"))),
     }
+    if restored_gone:
+        result["gone_restored_uids"] = restored_gone[:20]
     if drift_detail_missing:
         result["content_drift_detail"] = "unavailable"
         print(

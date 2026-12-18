@@ -1598,7 +1598,7 @@
     <div class="card" id="trendBox"><div class="empty">—</div></div>
   </section>
 
-  <!-- 运维（2026-12-10 扩展）：心跳 / 计划任务 / 备份 / 失效收藏 -->
+  <!-- 运维（2026-12-10 扩展）：心跳 / 计划任务 / 备份 / 离库存档 -->
   <section id="view-ops" role="tabpanel" hidden>
     <div class="sec-title">流水线心跳 · 计划任务（每 5 分钟拉起一轮）</div>
     <div class="flow-2">
@@ -1607,7 +1607,7 @@
     </div>
     <div class="sec-title">备份</div>
     <div class="card" id="backupBox"><div class="empty">—</div></div>
-    <div class="sec-title">失效收藏 · gone（加回收藏自动恢复，控制台不改此标记）</div>
+    <div class="sec-title">离库存档 · gone（手动归档区：在抖音加回收藏后，下一轮同步自动恢复；控制台不改此标记）</div>
     <div class="card" id="goneBox"><div class="empty">—</div></div>
   </section>
 
@@ -2623,6 +2623,7 @@ function rvCard(row, idx) {
       </div>
       <div class="rv-acts">
         <button class="btn ok small" data-do="keep">✓ 通过 · 入库</button>
+        ${src.includes('halluc') ? '<button class="btn ghost small" data-do="keep_transcript">◐ 保留 · 仅清转录标记</button>' : ''}
         <button class="btn danger small" data-do="drop">✗ 丢弃 · 不入库</button>
         <button class="btn ghost small" data-do="toggle">${open ? '收起全文' : '查看全文'}</button>
       </div>
@@ -2759,6 +2760,17 @@ function detailHTML(d) {
 async function decideOne(uid, decision) {
   if (decision === 'drop') {
     const ok = await askDialog('丢弃这一条？', '它会从知识库与后续重建中完全排除（keep_status=drop），但原始记录仍保留在库里。', '丢弃', true);
+    if (!ok) return;
+  }
+  if (decision === 'keep_transcript') {
+    // R244（2026-12-18）：这个按钮的语义是「保留这条」，不是「丢弃」。
+    // 必须把后果说清：只清转录质量标记，层级与摘要都不动；
+    // 对本来就在主卷的条目，清完标记后下次建卷就回到主卷。
+    const ok = await askDialog(
+      '保留这一条？',
+      '只清除「转录疑似幻觉」的质量标记：条目保留、层级不变、摘要不动。' +
+      '本来就在主卷的条目，清完标记后下次重建就回到主卷。',
+      '保留', false);
     if (!ok) return;
   }
   try {
@@ -2991,23 +3003,23 @@ async function loadQuality(reset) {
         : '这一类当前没有待处理条目。';
       return;
     }
-    // 整类都是已失效 / 已排除时，动作按钮会全部禁用，必须在页头说明原因，
+    // 整类都是已离库 / 已排除时，动作按钮会全部禁用，必须在页头说明原因，
     // 否则用户只会看到一排点不动的按钮（实测待重写 2 条都属此列）。
     const allDead = Q.rows.every(r =>
       (r.gone_at && String(r.gone_at).trim()) || r.decision_layer === 'excluded');
     $('#qInfo').textContent = allDead
-      ? '这一类当前只有已失效 / 已排除的条目：重写、重摘都不会进卷，恢复收藏或改回可投递层级后才有意义。'
+      ? '这一类当前只有已离库 / 已排除的条目：重写、重摘都不会进卷；在抖音加回收藏（下一轮同步自动恢复）或改回可投递层级后才有意义。'
       : '每张卡片已标出「建议」动作（蓝色徽标 + 实心按钮）：待重写→重写，疑点/未抽检→先重判（判实违才转重写），无正文→暂不处理。点击按钮先预览（dry-run，不写库），确认后执行；也可勾选批量。一次最多 20 条。';
     box.innerHTML = Q.rows.map((r, i) => {
       const sel = Q.selected.has(r.uid);
       const layer = (r.decision_layer || '') + '/' + (r.decision_status || '');
       const goneFlag = r.gone_at && String(r.gone_at).trim();
       const excluded = r.decision_layer === 'excluded';
-      // 失效 / 已排除的条目重写或重摘都不进卷，动作按钮禁用并说明原因，
+      // 离库 / 已排除的条目重写或重摘都不进卷，动作按钮禁用并说明原因，
       // 避免用户批量点了半天、卷里什么都没变。
       const dead = Boolean(goneFlag || excluded);
       const why = goneFlag
-        ? '已失效（取消收藏），处理后不会进卷'
+        ? '已离库（不在收藏列表），处理后不会进卷'
         : excluded ? '已排除（不进卷），处理后不会进卷' : '';
       const dis = dead ? ' disabled' : '';
       const dt = dead ? ' title="这条不会进卷，处理了也看不到"' : '';
@@ -3024,7 +3036,7 @@ async function loadQuality(reset) {
           <div style="flex:1;min-width:0">
             <div class="qt">${esc(r.title || '（无标题）')}</div>
             <div class="qmeta">
-              <span>${esc(r.native_id)}</span><span>${esc(layer)}${goneFlag ? ' · 已失效' : ''}</span>
+              <span>${esc(r.native_id)}</span><span>${esc(layer)}${goneFlag ? ' · 已离库' : ''}</span>
               <span>${esc(r.media_kind || '')}</span>
               <span>摘要 ${num(r.summary_len || 0)} 字 · ${esc(r.status || '')}/faith=${esc(r.faith_status || '(空)')}</span>
             </div>
@@ -3343,7 +3355,7 @@ async function loadOps() {
       </div>`).join('') || '<div class="empty">没有记录</div>'}
       <div class="pager" id="gonePager">${pagerHTML(G.page, G.pages, 0, { total: false })}</div>`;
   } catch (e) {
-    $('#goneBox').innerHTML = `<div class="empty">失效收藏读取失败：${esc(e.message)}</div>`;
+    $('#goneBox').innerHTML = `<div class="empty">离库存档读取失败：${esc(e.message)}</div>`;
   }
 }
 

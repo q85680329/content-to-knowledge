@@ -143,15 +143,12 @@ def mentions_boilerplate(text: str, min_chars: int = 4) -> bool:
 
 # 句式级规则：黑名单挡不住变体，但这些模板的「字幕组尾巴/求三连」结构
 # 在纯音乐/静音段出现时几乎必是幻觉。命中同样只标不删，进人工清单。
+#
+# 【2026-12-18 用户拍板：机制+分级都做】这里分成两档：
+#   CRITICAL —— 命中即判 suspect（整条不可信或解码故障）
+#   ADVISORY —— 只留痕、不判 suspect（局部噪声 / 平台常规口播）
+# 依据见下方 ADVISORY_PATTERNS 注释。
 SUSPICIOUS_PATTERNS = (
-    # 字幕由 XXX 提供/制作（X 为短 token）——正常口播极少念字幕组名单
-    (re.compile(r"字幕由[\w\s\.]{2,20}(?:提供|制作)"), "疑似字幕组幻觉句式「字幕由…提供/制作」"),
-    # 请(不吝/记得)…支持 XX 栏目 —— 明镜与点点的变体模板。
-    # 跨度 15→30（2026-12-07）：实测「请不吝点赞 订阅 转发 打赏支持明镜与
-    # 点点栏目」中间三个分隔符加空格就 17 字，15 拦不住，短变体反而能中。
-    (re.compile(r"请(?:不吝|记得|别忘).{0,12}(?:点赞|订阅|打赏).{0,30}栏目"), "疑似「求三连」幻觉句式"),
-    # 英文 Amara 社区尾巴
-    (re.compile(r"subtitles? (?:by|and translation by).{0,40}amara", re.I), "疑似 Amara 幻觉句式"),
     # R71（2026-12-11）：「请保留原名」meta 模板。Whisper 在纯音乐/带英文
     # BGM 的视频上会编出「请保留原名：内容可能涉及人工智能、编程、音乐
     # 演奏…其中英文产品名是．」这类描述自己输出的元话语——没有任何真人
@@ -160,6 +157,36 @@ SUSPICIOUS_PATTERNS = (
     # 同性质：只说明「这条转录沾了幻觉」，正文其余部分可能是真的。
     (re.compile(r"请保留原名"), "疑似「请保留原名」幻觉模板"),
 )
+
+# —— ADVISORY 档：命中只留痕，不判 suspect（2026-12-18 用户拍板）——
+#
+# 依据（2026-12-18 联网核实的开源做法）：
+#   ① Scicom《Whisper-Hallucination》数据集的结论：**不能只靠文本黑名单
+#      解决幻觉，否则会删掉真人真说的转录**——他们把每条黑名单短语分成
+#      safe_candidate / unsafe / weak_evidence 三档，unsafe 的（如
+#      「thank you」）在真人语料里也高频出现，含 substring 匹配会额外牺牲
+#      真实转录。
+#   ② NVIDIA NeMo Curator 的 WhisperHallucinationStage：短语匹配只当
+#      「候选」，且支持 overwrite=True 让二次转录恢复后清除标记。
+#
+# 本项目对应的三条：
+#   a) 「求三连」句式：中文视频平台口播结尾的**标配**（真人真的会说
+#      「请不吝点赞订阅转发打赏」）。队列实测 16 条命中里 13 条幻觉短语
+#      占比 <2%、8 条在转录末尾，摘要本身完全正常（如「USB Repair 工具」
+#      「Hermes Agent 安装避坑」）——判 suspect 属于系统性误伤。
+#   b) 黑名单短语**局部**命中：只有整条几乎只有它（is_boilerplate_only）
+#      才判 suspect；局部命中按 NeMo 的 EXACT 模式思路降为提示。
+#   c) 「字幕由…提供/制作」/Amara 尾巴：字幕组名，真人偶尔会念；命中即
+#      判 suspect 同样是误伤（NeMo 的 common_hall_file 也是候选而非判决）。
+ADVISORY_PATTERNS = (
+    (re.compile(r"请(?:不吝|记得|别忘).{0,12}(?:点赞|订阅|打赏).{0,30}栏目"),
+     "疑似「求三连」幻觉句式"),
+    (re.compile(r"字幕由[\w\s\.]{2,20}(?:提供|制作)"),
+     "疑似字幕组幻觉句式「字幕由…提供/制作」"),
+    (re.compile(r"subtitles? (?:by|and translation by).{0,40}amara", re.I),
+     "疑似 Amara 幻觉句式"),
+)
+
 
 # —— R71（2026-12-11）：外文伪词流 ——
 # Whisper 在纯音乐/BGM 上还会编出大段「外文词表」：3~6 字母的英文伪词
@@ -183,6 +210,118 @@ SENT_REPEAT_N = 3         # 同句紧邻重复次数
 PHRASE_REPEAT_N = 6       # 短语循环重复次数（ASR 卡带，R30）
 PHRASE_MIN_LEN = 2        # 短语最短字数（单字交给 CHAR_REPEAT_N）
 PHRASE_MAX_LEN = 12       # 短语最长字数
+# 2026-12-16 #2 性能闸门：短语循环扫描上限。生产库实测口播最长 26663 字
+# （bilibili 462 条），douyin 3435 条最长 17699；WPS 文档最长 2498 万字、
+# 230 条超 10 万字，不是 ASR 产物、不可能有口播卡带。超阈值直接跳过扫描，
+# 一处保护 fold_loops 渲染与 detect_text 检测两条路径。需要补扫超长文本时
+# 走下方 _scan_phrase_loops 显式入口（#1 兜底），默认路径不触发。
+LOOP_SCAN_MAX_CHARS = 100_000
+
+# ── R244（2026-12-18）尾部 ASR 卡带清洗 ─────────────────────────────────
+#
+# 为什么要清洗而不只是标记：实测 bilibili:BV1MG41127Po「这样做PPT封面，肯定让
+# 领导眼前一亮！」——正文 500 字是一份完整的 PPT 封面教程，卡带「读完了」×10
+# 只占**末尾 30 字（5%）**。但因为这个标记，build_kb 把整条隔离进 29-待复核卷：
+# 一条好内容因为尾部噪声被踢出主卷。尾部噪声是**可以确定的垃圾**，洗掉比隔离划算。
+#
+# 为什么只动尾部：中间的循环段可能是作者真的重复讲（洗掉会丢信息）；
+# 只有贴着文末的循环段才是「音频收尾时的 ASR 复读」，删掉必然是噪声。
+TAIL_LOOP_SLACK = 80        # 循环段末尾离文末多远仍算「尾部」
+TAIL_MAX_TRIM = 240        # 单条最多截掉多少字
+TAIL_MIN_KEEP_RATIO = 0.6  # 清洗后至少保留原文的多少比例
+TAIL_MIN_TEXT = 40         # 原文太短就不动（那种整条都是循环，删了等于删条目）
+
+
+def _is_repeat_run(seg: str) -> bool:
+    """这段是不是「一串同首字短词」的复读体（读完了/读到了/读得了…）。
+
+    判据（刻意保守，宁可不扩展也不吃掉真内容）：
+      - 贪心切成 2~5 字的短词；
+      - 至少 3 个短词；
+      - 所有短词**首字相同**——真内容里连续几句几乎不会都以同一个字开头。
+    """
+    if len(seg) < 6:
+        return False
+    phrases: list[str] = []
+    i = 0
+    while i < len(seg):
+        for L in range(5, 1, -1):
+            if i + L <= len(seg):
+                phrases.append(seg[i:i + L])
+                i += L
+                break
+        else:  # pragma: no cover - 剩余不足 2 字
+            phrases.append(seg[i:])
+            break
+    if len(phrases) < 3:
+        return False
+    return len({p[0] for p in phrases}) == 1
+
+
+def _extend_tail_back(text: str, cut: int) -> int:
+    """向前扩展截断点：把复读的「同首字短词族」整段吃掉。
+
+    ASR 复读很少是「同一句重复 N 次」，而是「同一批词反复变体」：
+    读完读完了读了读好了读到了读到读得了读的读出来读完了读完了…
+    严格重复单元只占最后一段，前面是变体；只截严格重复单元会留一地残渣。
+    """
+    best = cut
+    moved = True
+    while moved:
+        moved = False
+        for L in range(30, 5, -1):
+            s = best - L
+            if s < 0:
+                break
+            if _is_repeat_run(text[s:best]):
+                best = s
+                moved = True
+                break
+    return best
+
+
+def trim_repeat_tail(text: str, min_count: int = PHRASE_REPEAT_N) -> tuple[str, str]:
+    """截掉转录**尾部**的 ASR 卡带段，返回 (清洗后文本, 说明)。
+
+    没命中时原样返回，说明为空串。
+
+    【安全边界】
+    - 必须命中「短语循环」规则（同一短语无间隔连说 N 次）；
+    - 循环段必须贴着文末（尾部余量 ≤ TAIL_LOOP_SLACK）；
+    - 截掉的量有上限（TAIL_MAX_TRIM / TAIL_MIN_KEEP_RATIO），超限就**不动**；
+    - 原文太短（< TAIL_MIN_TEXT）不动——那种整条都是循环，删了等于删条目。
+    """
+    if not text or len(text) < TAIL_MIN_TEXT:
+        return text, ""
+    loops = [
+        hit for hit in _phrase_loops(text, min_count)
+        if len(text) - hit[3] <= TAIL_LOOP_SLACK
+    ]
+    if not loops:
+        return text, ""
+    unit, count, start, end = min(loops, key=lambda h: h[2])
+    cut = _extend_tail_back(text, start)
+    if len(text) - cut > TAIL_MAX_TRIM:
+        return text, ""
+    if cut < len(text) * TAIL_MIN_KEEP_RATIO:
+        return text, ""
+    cleaned = text[:cut].rstrip()
+    if not cleaned:
+        return text, ""
+    return cleaned, (
+        f"尾部 ASR 卡带：截掉末尾 {len(text) - len(cleaned)} 字"
+        f"（{unit!r} 连说 {count} 次）"
+    )
+
+# 2026-12-16 #1 方案 A：文档平台不跑 ASR 卡带类规则。
+# 卡带是语音转写（whisper）独有的解码循环幻觉；文档平台没有音频流，
+# 不可能产生口播卡带。生产库实测：wps 1056 条 play_urls 全空（无音频），
+# 其中 826 条 ≤10 万字——#2 长度闸门挡不到它们，仍被表格/下划线填空
+# 误判为「单字/短语循环」（B8 复扫 11 条 wps 误报即此类）。
+# 注意：只跳过卡带类规则，黑名单/句式/外文伪词等平台无关规则照常跑。
+# 默认 platform=None 时行为完全不变——所有不显式传 platform 的调用点零回归。
+DOCUMENT_PLATFORMS = frozenset({"wps"})
+
 LONG_SEG_SECONDS = 20     # 单段时长上限
 LOW_LOGPROB = -1.0        # avg_logprob 下限
 SEGMENT_MIN_CHARS = 2     # 长段里至少要有几个字才算"含字"
@@ -199,18 +338,71 @@ class SegmentSignal:
     no_speech_prob: float = 0.0
 
 
+# —— advisory 档的 flag 文本特征（供 classify_flags 复用）——
+#
+# 「哪些 flag 属于提示级」必须只有一处表述：增量路径（detect_text）直接
+# 决定不生成这些 flag；存量路径（重分类脚本）靠同一套特征把历史 flag
+# 重新分级。两边各写一套必然漂移——库里 229 条 suspect 会有一半被误判成
+# 「硬信号」而留在人工队列。
+_ADVISORY_FLAG_RES = (
+    re.compile(r"^疑似「求三连」幻觉句式"),
+    re.compile(r"^疑似字幕组幻觉句式"),
+    re.compile(r"^疑似 Amara 幻觉句式"),
+    re.compile(r"^单段 .*只产出 \d+ 字"),
+    re.compile(r"^连续 \d+ 段置信度异常低"),
+)
+
+
+def classify_flags(flags: list[str], text: str = "") -> tuple[list[str], list[str]]:
+    """把疑点分成 (critical, advisory) 两档。**纯函数**，增量与存量共用。
+
+    Args:
+        flags: 一条转录的全部疑点（来自 halluc_note 的 flags 列表）。
+        text: 转录全文。仅在判断「命中已知幻觉句」是不是「整条只有它」时用；
+              传空串则一律按 advisory 处理（宁可降级，不可误升级）。
+
+    Returns:
+        (critical, advisory)：critical 进 flags 判 suspect；advisory 只留痕。
+
+    判据（依据见 ADVISORY_PATTERNS 的注释）：
+      · 「求三连」/「字幕由…提供」/「Amara 尾巴」→ advisory（平台常规口播）
+      · 「单段只产出 N 字」/「连续低置信段」→ advisory（局部质量问题）
+      · 「命中已知幻觉句」→ 仅当整条几乎只有它才是 critical（NeMo 的 EXACT
+        模式）；否则 advisory
+      · 其余（单字重复/短语循环/同一句连说/请保留原名/外文伪词流/数字漂移/
+        采样投票）→ critical
+    """
+    boiler_only = bool(text) and is_boilerplate_only(text)
+    critical: list[str] = []
+    advisory: list[str] = []
+    for flag in flags:
+        f = str(flag)
+        if any(p.search(f) for p in _ADVISORY_FLAG_RES):
+            advisory.append(f)
+        elif f.startswith("命中已知幻觉句") and not boiler_only:
+            advisory.append(f)
+        else:
+            critical.append(f)
+    return critical, advisory
+
+
 @dataclass
 class HallucResult:
     status: str                      # clean / suspect
     flags: list[str] = field(default_factory=list)
     review: list[str] = field(default_factory=list)   # 给人工看的片段
+    # 2026-12-16 #1 方案 A：平台不适用的规则留痕。不加 status 第三态——
+    # 下游（复扫/B6 守卫/复核队列）全按 clean/suspect 二分，加第三态会静默
+    # 漏进/漏出；改为挂 note 的可追溯 key，status 仍是 clean（零口径冲击）。
+    skipped: list[str] = field(default_factory=list)
 
     @property
     def note(self) -> str:
-        return json.dumps(
-            {"flags": self.flags, "review": self.review[:6]},
-            ensure_ascii=False,
-        )
+        obj = {"flags": self.flags, "review": self.review[:6]}
+        if self.skipped:
+            # 截断：ASR 卡带类提示可能几十条，全写进去会让 note 膨胀到几 KB
+            obj["skipped"] = self.skipped[:8]
+        return json.dumps(obj, ensure_ascii=False)
 
 
 def _normalize_sentence(s: str) -> str:
@@ -222,12 +414,11 @@ def _sentences(text: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
-def _phrase_loops(text: str, min_count: int = PHRASE_REPEAT_N):
-    """找出「同一短语无间隔连说 N 次」的循环段，yield (短语, 次数, 起, 止)。
+def _scan_phrase_loops(text: str, min_count: int = PHRASE_REPEAT_N):
+    """无闸门的短语循环扫描，仅供超长文本显式补扫（#1 兜底）。
 
-    性能：先比首字 `text[i] == text[i+p]`，中文文本里这一步就能滤掉绝大多数
-    (i, p) 组合，只有真循环才做切片比较；单条 1 万字转录是毫秒级。
-    单字型（len(set(unit))<2）跳过，交给 CHAR_REPEAT_N 规则，避免重复标注。
+    正常路径请用 `_phrase_loops`——它带 LOOP_SCAN_MAX_CHARS 闸门。
+    本函数保留闸门前的原始扫描逻辑，签名与行为完全不变。
     """
     n = len(text)
     i = 0
@@ -257,6 +448,23 @@ def _phrase_loops(text: str, min_count: int = PHRASE_REPEAT_N):
             i += count * p
         else:
             i += 1
+
+
+def _phrase_loops(text: str, min_count: int = PHRASE_REPEAT_N):
+    """找出「同一短语无间隔连说 N 次」的循环段，yield (短语, 次数, 起, 止)。
+
+    性能：先比首字 `text[i] == text[i+p]`，中文文本里这一步就能滤掉绝大多数
+    (i, p) 组合，只有真循环才做切片比较；单条 1 万字转录是毫秒级。
+    单字型（len(set(unit))<2）跳过，交给 CHAR_REPEAT_N 规则，避免重复标注。
+
+    2026-12-16 #2 性能闸门：超过 LOOP_SCAN_MAX_CHARS 的文本直接跳过扫描——
+    生产库里这类文本全是 WPS 文档（非 ASR 产物、不可能有口播卡带），
+    最长 2498 万字单条曾耗时 58 秒，拖死 vault 重建。默认路径不触发；
+    确有超长文本需要扫描时显式调用 `_scan_phrase_loops`（#1 兜底）。
+    """
+    if len(text) > LOOP_SCAN_MAX_CHARS:
+        return
+    yield from _scan_phrase_loops(text, min_count)
 
 
 # 纠错数字漂移检测：LLM 编造最爱动数字（改价格、改参数、加数据）。
@@ -338,47 +546,109 @@ def drift_only_note(note: str) -> bool:
     return all(f.startswith(SOFT_PREFIXES) for f in flags)
 
 
-def detect_text(text: str) -> HallucResult:
-    """纯文本检测：对已入库、没有段级信号的转录也适用。"""
+# 结构化排版行：WPS 报表的 Markdown 表格（| a | b | / |---|---|）、公众号
+# 图文的装饰分割线（==== / ----）。这些不是口播，ASR 卡带规则套上去必然
+# 误报——实测 2026-12-16 全量复扫近千条 clean→suspect 全是这类。
+# 只屏蔽排版行，不碰正常叙述；等长空格替换以保留 review 的字符偏移。
+_STRUCT_LINE_RE = re.compile(r"^\s*(?:\|.*\|+|[=_\-*~+]{8,})\s*$")
+
+
+def _mask_structure_lines(text: str) -> str:
+    """把结构化排版行换成等长空白，供卡带类（1/1b/2）规则扫描。"""
+    out = []
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        if body and _STRUCT_LINE_RE.match(body):
+            out.append(" " * len(body) + line[len(body):])
+        else:
+            out.append(line)
+    return "".join(out)
+
+
+def detect_text(text: str, platform: str | None = None) -> HallucResult:
+    """纯文本检测：对已入库、没有段级信号的转录也适用。
+
+    `platform` 为可选参数（默认 None = 完全保持旧行为，老调用点零回归）。
+    文档平台（见 DOCUMENT_PLATFORMS）跳过三条 ASR 卡带规则——单字重复 /
+    短语循环 / 同句重复——因为文档没有音频流，表格/合同下划线/破折号填空
+    的重复是排版而非卡带；黑名单、句式、外文伪词流与平台无关，照常检测。
+    跳过的原因写进 `skipped`，随 note 落库，可追溯但不改 status 口径。
+    """
     result = HallucResult(status="clean")
+    skip_carrier = (platform in DOCUMENT_PLATFORMS)
+    if skip_carrier:
+        result.skipped.append("文档类型不检 ASR 卡带（单字重复/短语循环/同句重复）")
+
+    # 卡带规则只对口播有意义；表格/装饰线用原文摘 review，用屏蔽版做匹配。
+    # 文档平台整体跳过这三条（1 / 1b / 2），平台无关规则（3 / 3b / 3c）照常跑。
+    scan = _mask_structure_lines(text)
 
     # 1. 单字连续重复
-    for match in re.finditer(r"(.)\1{%d,}" % (CHAR_REPEAT_N - 1), text):
-        ch = match.group(1)
-        result.flags.append(f"单字 {ch!r} 连续重复 {len(match.group(0))} 次")
-        result.review.append(text[max(0, match.start() - 10): match.end() + 10])
+    if not skip_carrier:
+        for match in re.finditer(r"(.)\1{%d,}" % (CHAR_REPEAT_N - 1), scan):
+            ch = match.group(1)
+            if ch.isspace():  # 排版缩进/屏蔽后的等长空白不是口播卡带
+                continue
+            result.flags.append(f"单字 {ch!r} 连续重复 {len(match.group(0))} 次")
+            result.review.append(text[max(0, match.start() - 10): match.end() + 10])
 
-    # 1b. 短语循环重复（无标点 ASR 卡带）：单字/同句两条规则都抓不到它。
-    for phrase, count, start, end in _phrase_loops(text):
-        result.flags.append(
-            f"短语 {phrase!r} 连续重复 {count} 次（疑似 ASR 卡带，阈值 {PHRASE_REPEAT_N}）"
-        )
-        result.review.append(text[max(0, start - 12):min(len(text), end + 12)])
+        # 1b. 短语循环重复（无标点 ASR 卡带）：单字/同句两条规则都抓不到它。
+        for phrase, count, start, end in _phrase_loops(scan):
+            result.flags.append(
+                f"短语 {phrase!r} 连续重复 {count} 次（疑似 ASR 卡带，阈值 {PHRASE_REPEAT_N}）"
+            )
+            result.review.append(text[max(0, start - 12):min(len(text), end + 12)])
 
-    # 2. 同句紧邻重复 ≥3 次（合并相邻相同句后数连续段）
-    sents = [_normalize_sentence(s) for s in _sentences(text)]
-    run = 1
-    for prev, cur in zip(sents, sents[1:]):
-        if cur and cur == prev:
-            run += 1
-            if run == SENT_REPEAT_N:
-                result.flags.append(f"同一句连说 {run} 次（阈值 {SENT_REPEAT_N}）")
-                result.review.append(cur[:60])
-        else:
-            run = 1
+        # 2. 同句紧邻重复 ≥3 次（合并相邻相同句后数连续段）
+        sents = [_normalize_sentence(s) for s in _sentences(scan)]
+        run = 1
+        for prev, cur in zip(sents, sents[1:]):
+            if cur and cur == prev:
+                run += 1
+                if run == SENT_REPEAT_N:
+                    result.flags.append(f"同一句连说 {run} 次（阈值 {SENT_REPEAT_N}）")
+                    result.review.append(cur[:60])
+            else:
+                run = 1
 
     # 3. 黑名单（去空白标点后再比对：ASR 输出带空格，原句是不带的）
+    #
+    # 【2026-12-18】黑名单命中分两档：
+    #   整条几乎只有它（is_boilerplate_only）→ 判 suspect（这条转录真的没内容）
+    #   局部命中 → 只留痕（skipped），不判 suspect
+    # 依据：Scicom《Whisper-Hallucination》「不能只靠黑名单，否则会删掉真人
+    # 真说的转录」；NeMo Curator 短语匹配只当候选、且支持二次转录后清除。
+    # 生产库实测：队列里 16 条命中中 13 条幻觉短语占比 <2%、8 条在末尾，
+    # 摘要本身完全正常——判 suspect 是系统性误伤。
     compacted = compact(text)
     if compacted:
+        # is_boilerplate_only 要跑一遍全文正则，放循环外只算一次
+        # （生产库口播最长 26663 字 × 14 条短语 = 每条多扫 14 遍全文）。
+        boiler_only = is_boilerplate_only(text)
         for phrase, cph in zip(KNOWN_PHRASES, KNOWN_COMPACT):
             if cph in compacted:
-                result.flags.append(f"命中已知幻觉句「{phrase[:20]}…」")
-                result.review.append(phrase)
+                if boiler_only:
+                    result.flags.append(f"命中已知幻觉句「{phrase[:20]}…」")
+                    result.review.append(phrase)
+                else:
+                    result.skipped.append(
+                        f"局部命中已知幻觉句「{phrase[:20]}…」（整条不只有它，不判可疑）"
+                    )
 
     # 3b. 句式级规则（黑名单挡不住的变体模板）
+    #     CRITICAL 档进 flags（判 suspect），ADVISORY 档进 skipped（只留痕）。
     for pattern, label in SUSPICIOUS_PATTERNS:
         for match in pattern.finditer(text):
             result.flags.append(label)
+            result.review.append(match.group(0)[:60])
+
+    # 3b-2. ADVISORY 档句式：命中只留痕，不判 suspect。
+    #      「求三连」是中文平台口播结尾的标配，字幕组名真人偶尔会念——
+    #      判 suspect 会把整条正常教程拖进人工队列（实测队列 65 条里
+    #      有 24 条是这一类，摘要本身毫无问题）。
+    for pattern, label in ADVISORY_PATTERNS:
+        for match in pattern.finditer(text):
+            result.skipped.append(f"{label}（局部提示，不判可疑）")
             result.review.append(match.group(0)[:60])
 
     # 3c. 外文伪词流（R71）：外文 token 用中文顿号/逗号串接的独立 run 数。
@@ -413,26 +683,42 @@ def detect_segments(segments, batched: bool = False) -> HallucResult:
         duration = (seg.end or 0.0) - (seg.start or 0.0)
 
         # 3. 单段占满 ≥20 秒且含字（批量模式下跳过：切块长度是算法决定不是语流决定）
+        #
+        # 【2026-12-18】这一条降为「提示级」：它说明**某一段**可能空转，
+        # 不说明整条转录不可信。实测队列里 8 条是这一类，整条正文都在
+        # 1051~1844 字之间（如「NAS 内网穿透」全文正常，只是有两段
+        # 各 22s 只出 8~11 字）。按 NeMo Curator 的「片段级定位、只让
+        # critical 进人工」思路，局部质量问题不该把整条拖进人工队列。
         if not batched and duration >= LONG_SEG_SECONDS and len(text.strip()) >= SEGMENT_MIN_CHARS:
-            result.flags.append(
+            result.skipped.append(
                 f"单段 {duration:.0f}s 只产出 {len(text.strip())} 字（{seg.start:.0f}s 起）"
+                "（局部提示，不判可疑）"
             )
             result.review.append(text[:60])
 
         # 4. 置信度异常低的段，连续出现才算（孤立的低分段常是正常的唱段）
+        #    【2026-12-18】同 3：连续低置信是「这段可能没转好」的局部信号，
+        #    降为提示级。
         if getattr(seg, "avg_logprob", 0.0) is not None and seg.avg_logprob < LOW_LOGPROB:
             low_prob_run.append(f"{seg.start:.0f}s({seg.avg_logprob:.2f})")
         else:
             if len(low_prob_run) >= 3:
-                result.flags.append(f"连续 {len(low_prob_run)} 段置信度异常低: {' '.join(low_prob_run[:4])}…")
+                result.skipped.append(
+                    f"连续 {len(low_prob_run)} 段置信度异常低: {' '.join(low_prob_run[:4])}…"
+                    "（局部提示，不判可疑）"
+                )
             low_prob_run = []
     if len(low_prob_run) >= 3:
-        result.flags.append(f"连续 {len(low_prob_run)} 段置信度异常低: {' '.join(low_prob_run[:4])}…")
+        result.skipped.append(
+            f"连续 {len(low_prob_run)} 段置信度异常低: {' '.join(low_prob_run[:4])}…"
+            "（局部提示，不判可疑）"
+        )
 
     # 文本层规则同样跑一遍（黑名单、重复字、重复句）
     text_result = detect_text(full_text)
     result.flags.extend(text_result.flags)
     result.review.extend(text_result.review)
+    result.skipped.extend(text_result.skipped)
 
     result.status = "suspect" if result.flags else "clean"
     return result

@@ -5,7 +5,12 @@
          弃权卷（review/hold）条目同时挪回主卷 core/keep 并登记人工裁定
          （R83，2026-12-12 用户拍板 1B）；asset 维持素材层只清疑点
   drop → items.keep_status='drop' + 四态 excluded/drop + 登记人工裁定
-执行后把云端 decision 改成 applied_keep / applied_drop，避免重复执行。
+  keep_transcript → **只清转录质量标记**（R244，2026-12-18）：
+         不动摘要忠实度、不动四态、不丢弃、不挪层。给「转录核查」栏用——
+         用户看到的是「转录疑似幻觉」，他要表达的是「这条我要留着，
+         正文没问题」，而不是「把摘要也判通过」或「把它扔掉」。
+执行后把云端 decision 改成 applied_keep / applied_drop / applied_keep_transcript，
+避免重复执行。
 
 用法：python scripts/apply_review_decisions.py [--dry-run] [--limit N]
 """
@@ -28,6 +33,7 @@ DB = ROOT / "config" / "state" / "catalog.sqlite3"
 # 下一轮再拉同一条 → 用户点了通过永远不生效。模块级导入一次，两处共用。
 from core import decision_policy as dp
 from core import human_decide as hd
+from core.store import HUMAN_TRANSCRIPT_OK_NOTE  # noqa: E402  人工确认备注单一来源
 ENDPOINT = "https://douyin-kb-admin.app.workbuddy.host"
 KEY = "wbpk_XwqGmW7zA25MSYh9jmIuEK_zimQFJ7oE5vhMn7l2Pnu0M7hPoAHILVs"
 
@@ -55,8 +61,10 @@ def cloud_request(path: str, method: str = "GET", payload=None):
 
 def fetch_decisions(limit: int) -> list[dict]:
     # 只取用户已决定、尚未执行的
+    # 【R244 2026-12-18】取值集合加 keep_transcript——云端「转录核查」行新增的
+    # 「保留 · 仅清转录标记」按钮，落回本机走同一个执行通道。
     rows = cloud_request(
-        "review_queue?decision=in.(keep,drop)&select=uid,decision,title&limit=" + str(limit)
+        "review_queue?decision=in.(keep,drop,keep_transcript)&select=uid,decision,title&limit=" + str(limit)
     )
     return rows or []
 
@@ -72,17 +80,42 @@ def apply_local(uid: str, decision: str) -> bool:
     decision 支持 keep / drop / redo（Q79）：
     - redo = 强制重摘要一次：删 summaries + summary_chunks，摘要脚本
       按「不存在 summaries 行」的口径自动重挑，faith 标记随之清空重检。
+    - keep_transcript = 只清转录质量标记（R244，2026-12-18）：
+      不动摘要忠实度、不动 needs_rewrite、不动四态、不丢弃。
     任何成功落库的决定都会置位 needs_rebuild（Q79），守护轮末重建卷。
     """
-    if decision not in ("keep", "drop", "redo"):
+    if decision not in ("keep", "drop", "redo", "keep_transcript"):
         # 兜底：未知 decision 绝不能落到 else 分支被当成 drop——
         # 那会把用户的条目误标丢弃。宁可报错也不能猜。
-        raise ValueError(f"decision 必须是 keep / drop / redo，收到 {decision!r}")
+        raise ValueError(
+            f"decision 必须是 keep / drop / redo / keep_transcript，收到 {decision!r}")
     conn = sqlite3.connect(DB, timeout=30)
     try:
         cur = conn.cursor()
         changed = 0
-        if decision == "keep":
+        if decision == "keep_transcript":
+            # 【R244 2026-12-18】「转录核查」栏的用户动作：**保留这条**。
+            #
+            # 为什么要单开一个 decision：转录质量标记（halluc_status）是
+            # **质量留痕**，不是内容门禁（R220 用户拍板：转录质量独立于摘要
+            # 忠实度，两栏分开）。用户在这一栏看到的提示是「转录疑似有幻觉」，
+            # 他要表达的是「这条我要留着，正文没问题」——既不是「把摘要也判
+            # 通过」（那是 keep 的语义），更不是「把它扔掉」（drop 会写
+            # excluded/drop，内容真的从库里消失）。
+            #
+            # 之前没有这个出口，用户只有两个按钮：「通过·回主卷」（实际不会
+            # 回主卷，asset/core 条目只清标记）和「丢弃·不入库」（真的会丢）。
+            # 后者对「我想要的留着的」条目是危险操作。
+            #
+            # 备注里带「复核通过」= store.HUMAN_APPROVE_MARK → 机器复扫
+            # （rescan_hallucination / reclassify_transcript_quality）认得
+            # 这是人工终审，不会把它重判回 suspect。
+            cur.execute(
+                "update transcripts set halluc_status='clean', halluc_note=? "
+                "where uid=? and halluc_status='suspect'",
+                (HUMAN_TRANSCRIPT_OK_NOTE, uid))
+            changed += cur.rowcount
+        elif decision == "keep":
             # 清质检标记；保留摘要/转录正文
             cur.execute("update summaries set faith_status='ok', faith_note='复核通过' "
                         "where uid=? and faith_status='suspect'", (uid,))
@@ -151,6 +184,8 @@ def apply_local(uid: str, decision: str) -> bool:
                 detail += ";layer=" + ("core" if moved_to_core else "unchanged")
             elif decision == "drop":
                 detail += ";layer=excluded"
+            elif decision == "keep_transcript":
+                detail += ";layer=unchanged;仅清转录质量标记"
             store.log_event(conn, "review", uid, detail, ok=True)
         conn.commit()
         return changed > 0

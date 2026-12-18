@@ -251,6 +251,88 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
 SCHEMA_VERSION = 17
 
+# ---------------------------------------------------------------------------
+# E5（2026-12-16）：热路径计数查询的覆盖索引。
+#
+# 病根：items 5231 条后 selfcheck 慢到 25~35 分钟、守护每轮自带自检
+# 180s 超时被跳过。实测 `pending_counts()` 单次 42~44 秒——不是连接慢，
+# 是三个 count 查询走了**非覆盖**索引：idx_transcripts_status(status) 命中
+# 4563 条 ok 行后，为了取 chars/halluc_status/polish_status 回表，而
+# transcripts.text 里躺着 1056 条 WPS 巨型文本（最长 2498 万字、平均
+# 37 万字），回表 = 把整块 blob 从磁盘读出来。生产实测：
+#   count_pending 25.5s / count_pending_halluc 16.7s / count_rewrites 8.2s
+#   → 加覆盖索引后 0.11s / 0.00s / 0.11s（666 倍）。
+#
+# 为什么放进独立函数而不是 SCHEMA/VERSIONED_MIGRATIONS：
+#   ① 这些列（halluc_status/polish_status/needs_rewrite 等）由 MIGRATIONS
+#      动态 ALTER，写进 SCHEMA 会在 executescript 阶段报 no such column；
+#   ② 不改 SCHEMA_VERSION——索引是纯性能项、不动表结构，升版本会让
+#      还跑着旧代码的守护进程（内存里 v17）误判「库版本高于代码」而拒写；
+#   ③ 幂等 + 每次 connect 自愈：缺列的老库跳过，下次 migrate 补齐后再建；
+#      锁争用时跳过不阻塞主流程，下次 connect 自然重试。
+PERF_INDEXES: tuple[tuple[str, str, str, frozenset[str]], ...] = (
+    ("idx_th_count_cover", "transcripts",
+     "create index if not exists idx_th_count_cover "
+     "on transcripts(status, chars, halluc_status, polish_status)",
+     frozenset({"status", "chars", "halluc_status", "polish_status"})),
+    ("idx_th_uid_sc", "transcripts",
+     "create index if not exists idx_th_uid_sc on transcripts(uid, status, chars)",
+     frozenset({"uid", "status", "chars"})),
+    ("idx_s_status_uid", "summaries",
+     "create index if not exists idx_s_status_uid on summaries(status, uid)",
+     frozenset({"status", "uid"})),
+    ("idx_s_rewrite", "summaries",
+     "create index if not exists idx_s_rewrite "
+     "on summaries(needs_rewrite, rewrite_attempts, uid)",
+     frozenset({"needs_rewrite", "rewrite_attempts", "uid"})),
+    # Q-E5B（2026-12-18）：控制台进度页与复核页的两个聚合扫描。
+    # 这两条不是 pending-count 热路径，是「看面板」的两条重查询，
+    # 2026-12-18 用户在控制台看到「请求超时：/api/progress」时定位到的。
+    #   idx_th_created_at —— 「转录条/时」是 transcripts 全表 SCAN：
+    #     created_at 无索引，transcripts 表 3.7GB（存全量转录正文），
+    #     冷缓存实测单条 7.3s；/api/progress 整体 28.5s，
+    #     而前端等待窗口只有 8s（getJSON 默认 ms=8000）→ 首页永远超时。
+    #   idx_th_uid_halluc —— 复核队列的 LEFT JOIN transcripts 取
+    #     halluc_status：uid 索引不含该列 → 5234 次回表读巨型 blob，
+    #     冷缓存实测聚合查询 15.8s；/api/review 合计 21.7s。
+    # 同样按「纯性能项」处理：不改 SCHEMA_VERSION，幂等，锁争用跳过。
+    ("idx_th_created_at", "transcripts",
+     "create index if not exists idx_th_created_at on transcripts(created_at)",
+     frozenset({"created_at"})),
+    ("idx_th_uid_halluc", "transcripts",
+     "create index if not exists idx_th_uid_halluc "
+     "on transcripts(uid, status, halluc_status)",
+     frozenset({"uid", "status", "halluc_status"})),
+)
+
+
+def ensure_perf_indexes(conn: sqlite3.Connection) -> int:
+    """幂等补齐热路径覆盖索引，返回本次实际新建的数量。
+
+    纯性能项：缺列、锁争用、旧库一律跳过（下次 connect 自愈），
+    绝不因为建索引失败阻塞采集/守护主流程。守卫 Q-E5 锁定这四条 DDL，
+    防止日后有人「清理未用索引」把 selfcheck 又拖回半小时。
+    """
+    cols: dict[str, set[str]] = {}
+    for tbl in ("transcripts", "summaries"):
+        try:
+            cols[tbl] = {r[1] for r in conn.execute(f"pragma table_info({tbl})")}
+        except sqlite3.OperationalError:
+            return 0
+    created = 0
+    for _name, tbl, ddl, need in PERF_INDEXES:
+        if not need <= cols.get(tbl, set()):
+            continue
+        try:
+            cur = conn.execute(ddl)
+            # IF NOT EXISTS 命中时 rowcount 不可靠；用 changes 判断不可行，
+            # 直接按 sqlite_master 存在性计（见下方 guard），这里只管建。
+            if cur is not None:
+                created += 1
+        except sqlite3.OperationalError:
+            continue  # 锁争用 → 下次 connect 重试
+    return created
+
 # Q79（2026-12-05）：跨进程联动标记。复核裁决（keep/drop/redo）后置位
 # needs_rebuild，守护轮末读到即重建知识库卷，裁决结果 1 小时内进交付卷。
 VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
@@ -501,6 +583,7 @@ def log_event(
     return int(cur.lastrowid or 0)
 
 
+# DEPRECATED (R245)：零调用，见 core/_deprecated/README.md；真相源=count_events / events_by_kind 零调用；G7/G8 用 SQL 直查 events 表
 def count_events(
     conn: sqlite3.Connection,
     kind: str = "",
@@ -522,6 +605,7 @@ def count_events(
     return int(conn.execute(sql, args).fetchone()[0])
 
 
+# DEPRECATED (R245)：零调用，见 core/_deprecated/README.md；真相源=count_events / events_by_kind 零调用；G7/G8 用 SQL 直查 events 表
 def events_by_kind(
     conn: sqlite3.Connection,
     since: str = "",
@@ -649,6 +733,8 @@ def migrate(conn: sqlite3.Connection) -> None:
     # media_kind 一直是空串 → 「图文 289 条」的分流、关键帧任务、封面渲染
     # 都少了判断依据。幂等且只填空值，跑一遍成本可忽略。
     backfill_media_kind(conn)
+    # E5：热路径覆盖索引（幂等、缺列/锁争用跳过、不改 SCHEMA_VERSION）。
+    ensure_perf_indexes(conn)
 
 
 def utc_now() -> str:
@@ -1285,11 +1371,32 @@ FAITH_PENDING_WHERE = f"""
 # （与 FAITH_PENDING 同理，质检/复核盯素材只会产生做不完的假待办）；
 # excluded 与 gone 由 in_volume_where 一并排除。
 #
-# 依赖别名：i（items）、s（summaries，status='ok'）、t（transcripts，status='ok'）。
+# 【2026-12-18 用户拍板】口径收窄为**只认摘要忠实度疑点**。
+# 原口径把转录幻觉标记（transcripts.halluc_status='suspect'）也算进人工
+# 队列，但两者性质完全不同：
+#   摘要 suspect = 摘要可能编造（内容层面出错，值得人判断）
+#   转录 suspect = 某段转录可能不可信（技术层面有瑕疵，多数情况正文其余
+#                    部分完全正常，用户也看不出该干什么）
+# 实测队列 65 条里 24 条属后者（幻觉句 16 + 单段产出少 8），其中 13 条
+# 幻觉短语占比 <2%、8 条在转录末尾，摘要本身毫无问题——用户点完还是不知道
+# 要干什么。转录质量另立一栏（TRANSCRIPT_QUALITY_JOINED_WHERE），
+# 对应 NVIDIA NeMo Curator 的 skip_me 语义：质量标记独立于内容门禁。
+#
+# 依赖别名：i（items）、s（summaries，status='ok'）。
 REVIEW_PENDING_JOINED_WHERE = f"""
     {in_volume_where("i")}
-    and (s.faith_status = 'suspect' or t.halluc_status = 'suspect')
+    and s.faith_status = 'suspect'
 """
+
+# 转录质量提示栏的**唯一** JOIN 口径（控制台「转录质量」页签用）。
+# 与人工复核队列严格分离：进卷 + 转录被标 suspect。
+# 不参与首页「待办」计数，也不投 ima——它不是待办，是质量留痕。
+# 依赖别名：i（items）、t（transcripts，status='ok'）。
+TRANSCRIPT_QUALITY_JOINED_WHERE = f"""
+    {in_volume_where("i")}
+    and t.halluc_status = 'suspect'
+"""
+
 
 # 人工复核「通过」的落库标记（唯一来源）。
 #
@@ -1304,6 +1411,12 @@ REVIEW_PENDING_JOINED_WHERE = f"""
 # 实测 2026-12-12：232 条人工通过里 28 条会被现码规则重判 suspect，
 # 而旧实现只认「用户复核通过」，这 28 条全在保护之外。
 HUMAN_APPROVE_MARK = "复核通过"
+
+# 人工确认「转录没问题、这条我留着」时写进 transcripts.halluc_note 的固定备注
+# （R244，2026-12-18）。必须含 HUMAN_APPROVE_MARK——机器复扫靠它识别人工终审，
+# 不会把人工结论重判回 suspect。放在这里而不是散在脚本里，是为了让
+# 「人工通过」这件事只有一处表述（口径单一来源）。
+HUMAN_TRANSCRIPT_OK_NOTE = "复核通过（转录质量）：用户确认保留"
 
 
 def is_human_approved(*notes: str | None) -> bool:

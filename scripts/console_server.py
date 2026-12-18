@@ -97,6 +97,9 @@ if sys.stderr is None:
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(SCRIPTS))
 
+# E5：LLM 用量读「专用小库 + 旧 catalog 历史」合并视图，不再只认主库。
+from core.llm_ledger import ledger_reader  # noqa: E402
+
 _log_lock = threading.Lock()
 
 
@@ -391,6 +394,11 @@ def _decision_message(decision: str, state: dict) -> str:
         return f"已入库：层级 {state['layer']}/{state['status']}，不再进卷"
     if decision == "redo":
         return "已入库：摘要已清空，等下一轮重新生成"
+    if decision == "keep_transcript":
+        # R244（2026-12-18）：只清转录质量标记，四态与摘要忠实度都没动。
+        # 措辞必须说清「保留」——用户点这个按钮的意图是「这条我要留着」，
+        # 不是「把摘要也判通过」也不是「把它扔掉」。
+        return "已入库：保留条目，仅清除转录质量标记（层级与摘要不动）"
     parts = []
     if decision == "keep" and state.get("layer") == "core" and state.get("status") == "keep":
         # R83（1B）：通过后条目在主卷——回话直接报层级，让「真的入库」
@@ -429,8 +437,8 @@ def judge_path(path: str) -> str:
 
 
 def decide(uid: str, decision: str) -> bool:
-    if decision not in ("keep", "drop", "redo"):
-        raise BadRequest("decision 必须是 keep、drop 或 redo")
+    if decision not in ("keep", "drop", "redo", "keep_transcript"):
+        raise BadRequest("decision 必须是 keep、drop、redo 或 keep_transcript")
     if not str(uid or "").strip():
         raise BadRequest("uid 不能为空")
     import apply_review_decisions as ard
@@ -476,8 +484,8 @@ def quick_note(text: str, *, title: str = "", bucket: str = "",
 
 
 def decide_batch(uids: list[str], decision: str) -> dict:
-    if decision not in ("keep", "drop", "redo"):
-        raise BadRequest("decision 必须是 keep、drop 或 redo")
+    if decision not in ("keep", "drop", "redo", "keep_transcript"):
+        raise BadRequest("decision 必须是 keep、drop、redo 或 keep_transcript")
     if not uids:
         raise BadRequest("uids 不能为空")
     import apply_review_decisions as ard
@@ -657,7 +665,7 @@ def ima_reconcile_page(refresh: bool = False) -> dict:
 
 # ---------------------------------------------------------------- 运维与质量（2026-12-10 扩展）
 #
-# 只读为主：心跳 / 计划任务与备份 / 质量队列 / 模型用量 / 体检 / 趋势 / 失效收藏。
+# 只读为主：心跳 / 计划任务与备份 / 质量队列 / 模型用量 / 体检 / 趋势 / 离库存档。
 # 写接口只有 /api/quality/action，且：
 #   * 必须带 X-Console-Token（与 /api/action 同规格）；
 #   * 两段确认：不带 confirm 先跑 dry-run 返回预览，带 confirm 才真正落库；
@@ -875,10 +883,10 @@ def _quality_cats() -> dict[str, str]:
     """质量四分类的 SQL 条件。
 
     「摘要疑点」必须与复核队列同口径（进卷 + faith suspect）：两页曾经
-    66 vs 24 对不上，其中 52 条是已排除或已失效的条目，用户点进去只能
+    66 vs 24 对不上，其中 52 条是已排除或已离库的条目，用户点进去只能
     看到一堆不该处理的条目。另外三类（无正文 / 未抽检 / 待重写）是机器
     可批量处理的队列，保留全库口径——按进卷过滤会全部归零，连「有 2 条
-    待重写但都已失效」这个事实都看不到了，卡片上另有「已失效」标记。
+    待重写但都已离库」这个事实都看不到了，卡片上另有「已离库」标记。
     """
     from core import store
     iv = store.in_volume_where("i")
@@ -898,7 +906,7 @@ def _quality_suggest(r: dict) -> str:
 
     这是「该重判还是重写还是重摘」的单一事实源：前端只渲染这里的结果，
     不再自己各算一遍。优先级从上往下，命中即返回：
-    - 已失效/已排除：处理了也不进卷 → 无动作（前端按钮禁用，已有）；
+    - 已离库/已排除：处理了也不进卷 → 无动作（前端按钮禁用，已有）；
     - no_body：没有证据文本，重摘无从写起 → 无动作（证据到货后由
       invalidate_stale_no_body/backfill 机制自动转正，不在此手工触发）；
     - needs_rewrite=1：忠实度已确认违规、等纠错后正文重生成 → 重写；
@@ -972,8 +980,11 @@ def quality_page(cat: str = "suspect", page: int = 1, size: int = 20,
 
 
 def llm_stats() -> dict:
-    """llm_calls 聚合：24h / 7d 的调用量、token、失败率、平均时长。"""
-    with _ro_conn() as conn:
+    """llm_calls 聚合：24h / 7d 的调用量、token、失败率、平均时长。
+
+    E5：专用小库存新记录，旧 catalog 的历史经 ATTACH 合并，口径不变。
+    """
+    with ledger_reader() as conn:
         out = {}
         for label, days in (("24h", 1), ("7d", 7)):
             cutoff = (datetime.utcnow().replace(microsecond=0)
@@ -1083,15 +1094,23 @@ def trend_page(days: int = 30) -> dict:
 
 
 def _vault_root() -> Path:
-    """R202：vault 根目录解析（与 build_obsidian.resolve_vault 同口径：config 单一来源）。"""
+    """R202：vault 根目录解析（与 build_obsidian.resolve_vault 同口径：config 单一来源）。
+
+    R243：删掉静默 fallback——config 读不到时直接报错，不退回项目内旧目录。
+    控制台更不能静默指向错误位置（用户会在错误的位置看到"空知识库"）。
+    """
+    cfg_path = ROOT / "config" / "config.json"
     try:
-        cfg = json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
-        v = (cfg.get("inputs") or {}).get("vault")
-        if v:
-            return Path(v)
-    except (OSError, ValueError):
-        pass
-    return ROOT / "obsidian-vault"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"读不到 vault 配置 {cfg_path}：{exc}。vault 根目录唯一来源是 "
+            f"config.json -> inputs.vault，不再静默退回项目内旧目录。"
+        ) from exc
+    v = (cfg.get("inputs") or {}).get("vault")
+    if not v:
+        raise RuntimeError(f"{cfg_path} 里没有 inputs.vault，vault 根目录无法确定。")
+    return Path(v)
 
 
 def topics_page(per_topic: int = 12) -> dict:
@@ -1174,9 +1193,19 @@ def nightly_page() -> dict:
 
 
 def gone_page(page: int = 1, size: int = 20, q: str = "") -> dict:
-    """失效收藏（官方 CLI 判失效、标 gone_at 退出卷面；库内保留零删除）。
+    """离库存档（不在收藏列表、标 gone_at 退出卷面；库内保留零删除）。
 
-    恢复方式 = 在抖音里加回收藏，下一轮 sync 自动清 gone_at——
+    「离库」指已从收藏移除，不等于链接失效——原文链接可能仍可打开。
+
+    【R244 2026-12-18：这块是「手动归档区」，不是自动失效检测】
+    抖音侧的失效判定**不会自动触发**：抖音笔记的 md 是档案，取消收藏不删 md，
+    所以「md 不在目录里 → 判失效」在抖音侧永远不成立（core/catalog.py 有完整
+    说明）。因此本区是**手动归档区**——由人工把条目放进来，或等将来接上
+    权威失效信号。
+
+    恢复方式 = 在抖音里**加回收藏**，下一轮 sync 自动清 gone_at
+    （R244 起真实可用：采集侧把「本轮看到的收藏」回传，core/gone.py 据此
+    增量恢复；此前这句承诺是假的——unmark_gone 零调用点）。
     控制台不提供手改 gone_at 的入口，那是伪造恢复。
     """
     page = max(1, page)
@@ -1206,6 +1235,9 @@ def gone_page(page: int = 1, size: int = 20, q: str = "") -> dict:
         "total": total, "dist": dist, "page": page, "size": size,
         "pages": (total + size - 1) // size,
         "rows": [dict(r) for r in rows],
+        # 口径说明随接口一起返回，避免前端换版后丢掉这句定性。
+        "notice": "手动归档区：抖音侧不会自动判失效（md 是档案，取消收藏不删 md）。"
+                  "在抖音加回收藏后，下一轮同步自动恢复入卷。",
     }
 
 
