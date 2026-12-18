@@ -1727,8 +1727,13 @@ def main() -> int:
     all_urls: set[str] = set()
     img_db = sqlite3.connect(
         f"file:{ROOT / 'config' / 'state' / 'catalog.sqlite3'}?mode=ro", uri=True)
+    # R259：口径原来只有 core/keep + review/hold，**漏掉 asset/keep**。
+    # asset 层图文条目一样会写「## 图片」进 vault（实测 58 篇残留 CDN 图
+    # 全部是 asset/keep，manifest 覆盖 0/84），图不在清单里 → 下载脚本
+    # 从不处理 → 外链永远留着，签名过期就图全丢。asset/keep 也要进清单。
     INV_SQL = ("(decision_layer='core' and decision_status='keep') "
-               "or (decision_layer='review' and decision_status='hold')")
+               "or (decision_layer='review' and decision_status='hold') "
+               "or (decision_layer='asset' and decision_status='keep')")
     for (image_urls, cover_url) in img_db.execute(
             f"select coalesce(image_urls,''), coalesce(cover_url,'') "
             f"from items where {INV_SQL}"):
@@ -1736,10 +1741,30 @@ def main() -> int:
         if cover_url.strip():
             all_urls.add(cover_url.strip())
     img_db.close()
-    (ATTACH / "image-manifest.json").write_text(
-        json.dumps({"generated_at": datetime.now().isoformat(timespec="seconds"),
-                    "notes": manifest,
-                    "all_urls": sorted(all_urls)}, ensure_ascii=False, indent=2),
+    # R259：manifest 之前是**整份覆盖写**，只带 generated_at/notes/all_urls，
+    # 于是每次重建 vault 都会把下载脚本写回的 url_status / last_download_at
+    # 冲掉。后果：download_obsidian_images.py 的链接替换环节按
+    # `status.get(url) != "ok"` 过滤，status 空 → 永不替换；下次 build 又把
+    # 笔记写回 CDN 链接（本地文件已存在时它自己会写 ![[images/…]]，但
+    # asset/keep 等不在 all_urls 口径内的条目拿不到本地名 → 仍是外链）。
+    # 现在**合并**保留旧状态字段，只刷新 generated_at/notes/all_urls。
+    man_path = ATTACH / "image-manifest.json"
+    prev: dict = {}
+    if man_path.exists():
+        try:
+            prev = json.loads(man_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prev = {}
+    manifest_out = {
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "notes": manifest,
+        "all_urls": sorted(all_urls),
+    }
+    for key in ("url_status", "last_download_at", "failed_detail"):
+        if key in prev:
+            manifest_out[key] = prev[key]
+    man_path.write_text(
+        json.dumps(manifest_out, ensure_ascii=False, indent=2),
         encoding="utf-8")
     write_bases(stats)
 
