@@ -5076,6 +5076,50 @@ def check_r35_render(conn) -> None:
         "会拼成 FILMSTUDIO，真编造合并名被放过。",
     )
 
+    # Q260（R260，2026-12-18）：数字漂移补扫**不得冲销人工终审**。
+    # detect_hallucination.py 的漂移补扫段 + rescan_clean + 采样一致性，
+    # 原来都只判「当前是不是 suspect」，不查人工标记 → clean 且人工通过的
+    # 条目会被重新标 suspect 并**整段覆盖** note（把「复核通过」四个字抹掉）。
+    # 实测 3 条：douyin:7206106336805899531 / 7717647329456688393 /
+    # 7591462072031812954。口径与 rescan_hallucination.py 统一用
+    # store.is_human_approved（单一口径，不要写「用户复核通过」字面匹配——
+    # 控制台/手机端写的是「复核通过」，字面匹配会漏）。
+    _dh_src = (ROOT / "scripts" / "detect_hallucination.py").read_text(encoding="utf-8")
+    _dh_guard = (
+        "from core.store import is_human_approved" in _dh_src
+        and "if is_human_approved(row[\"halluc_note\"]):" in _dh_src
+    )
+    # 三处独立入口都要有保护：漂移补扫 / rescan_clean / 采样投票筛选
+    # （import 行不含左括号，计数时天然被排除；恰为 3 处调用）
+    _dh_protect_count = _dh_src.count("is_human_approved(")
+    check(
+        "Q260 漂移补扫/重审/采样不得冲销人工终审",
+        _dh_guard and _dh_protect_count >= 3,
+        "detect_hallucination 的漂移补扫、rescan_clean、采样一致性三处原本"
+        "只判「当前是不是 suspect」，不查人工标记 → clean 且人工通过的条目"
+        "会被重新标 suspect 并覆盖 note，人工终审结论丢失（实测 3 条）。",
+    )
+
+    # Q261（R260，2026-12-18）：数字归一遇**千分位**不得抛异常。
+    # _AR_UNIT 正则第一个分支 `\d{1,3}(?:,\d{3})+` 会匹配「5,000」，
+    # 但 lambda 直接 float("5,000") → ValueError → numeric_drift 抛错 →
+    # detect_hallucination 漂移补扫整段崩掉（该行之后的条目本轮不再补扫）。
+    # 实测 wechatfav:4868d3898fe48be9 口播含「5,000亿」。
+    # 修法：.replace(",", "") 后再 float（与同文件 _AR_NUM 路径口径一致）。
+    _nm_src = (ROOT / "core" / "numeric.py").read_text(encoding="utf-8")
+    _ar_unit_lambdas = re.findall(
+        r"_AR_UNIT\.sub\(\s*lambda m:.*?_fmt_num\(float\(m\.group\(1\)(.*?)\)\s*\*",
+        _nm_src, re.S)
+    _comma_ok = bool(_ar_unit_lambdas) and all(
+        'replace(",", "")' in seg for seg in _ar_unit_lambdas
+    )
+    check(
+        "Q261 数字归一遇千分位不崩（float 前去逗号）",
+        _comma_ok,
+        "core/numeric.py 的 _AR_UNIT 替换会把「5,000」交给 float() → ValueError "
+        "→ numeric_drift 抛异常 → 漂移补扫整段崩溃（实测 1 条含「5,000亿」）。",
+    )
+
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",        'def _alert_level(line: str, source: str = "")' in _cs177
