@@ -133,6 +133,7 @@ class Report:
         self.lines.append("")
         return self
 
+    # DEPRECATED (R245)：零调用，见 core/_deprecated/README.md；真相源=报表段落旧助手；现行 clean_title/escape_cell
     def list_section(self, title: str, items: list[str],
                      *, limit: int = 50, cleaner: bool = True) -> "Report":
         """清单区：标题一行一条，超过 limit 只给前 N 条并注明总数。"""

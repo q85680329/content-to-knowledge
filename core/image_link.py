@@ -64,6 +64,7 @@ def is_stale(url: str, *, now: datetime | None = None, warn_days: int = 0) -> bo
     return (deadline - now).total_seconds() <= warn_days * 86400
 
 
+# DEPRECATED (R245)：零调用，见 core/_deprecated/README.md；真相源=过期图旧文案；真相源 is_stale()+build_kb 渲染
 def expiry_label(url: str) -> str:
     """给卷里的文字说明用：`2027-01-02`，无过期参数返回空串。"""
     deadline = expires_at(url)

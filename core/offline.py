@@ -44,6 +44,7 @@ def apply_offline(enabled: bool = True) -> dict[str, str]:
     return applied
 
 
+# DEPRECATED (R245)：零调用，见 core/_deprecated/README.md；真相源=离线判定旧入口；真相源 apply_offline()
 def is_offline() -> bool:
     """当前是否处于离线模式。"""
     return os.environ.get("HF_HUB_OFFLINE", "") == "1"

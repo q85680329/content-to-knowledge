@@ -116,6 +116,7 @@ TERM_CANONICAL: dict[str, str] = {
 ALL_TERMS: dict[str, str] = {**TERM_CANONICAL, **TERM_WRONG}
 
 
+# DEPRECATED (R245)：零调用，见 core/_deprecated/README.md；真相源=术语归一旧入口；真相源 fix_terms()
 def normalize_for_term(text: str) -> str:
     """术语匹配用的规范化：小写 + 去空格 + 连字符归一。"""
     t = text.lower()

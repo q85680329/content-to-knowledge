@@ -57,6 +57,7 @@ def should_sync_now(conn: sqlite3.Connection, *, interval: float = 600.0,
     return newest_item_age(conn) >= interval
 
 
+# DEPRECATED (R245)：零调用，见 core/_deprecated/README.md；真相源=唤醒等待旧入口；真相源 should_sync_now()
 def sleep_with_watch(
     conn: sqlite3.Connection,
     seconds: float,

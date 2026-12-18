@@ -299,6 +299,7 @@ def strategy_game_reason(title: str, tags=None, body: str = "") -> str:
     return ""
 
 
+# DEPRECATED (R245)：零调用，见 core/_deprecated/README.md；真相源=游戏门旧实现；真相源 decision_policy + in_game_scope()
 def is_game_primary(domains) -> bool:
     """只有「游戏」是首选领域时才用这套规则。
 

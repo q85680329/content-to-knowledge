@@ -21,22 +21,32 @@ from __future__ import annotations
 
 import re
 
-from core.hallucination import CHAR_REPEAT_N, PHRASE_REPEAT_N, _phrase_loops
+from core.hallucination import (
+    CHAR_REPEAT_N,
+    PHRASE_REPEAT_N,
+    DOCUMENT_PLATFORMS,
+    _phrase_loops,
+)
 
 # 折叠后留下的占位，读者一眼看懂发生了什么
 FOLD_TMPL = "（此处录音卡带，同一句「{unit}」重复约 {n} 次，已省略）"
 CHAR_FOLD_TMPL = "（此处录音卡带，同一字「{unit}」连续重复约 {n} 次，已省略）"
 
 
-def fold_loops(text: str) -> tuple[str, list[str]]:
+def fold_loops(text: str, platform: str | None = None) -> tuple[str, list[str]]:
     """折叠连续重复，返回 (新文本, 说明列表)。
 
     只处理「同一短语连续 ≥PHRASE_REPEAT_N 次」和「同一字连续 ≥CHAR_REPEAT_N 次」。
     正常说话不会这样，所以阈值可以卡得死；达不到阈值的原样返回（零影响）。
 
     从后往前替换，避免前面的替换让后面的偏移错位。
+
+    `platform` 可选（默认 None = 旧行为）。文档平台跳过折叠：WPS 表格/合同
+    下划线/破折号填空的重复是正文内容，不是 ASR 卡带，折叠等于内容破坏。
     """
     if not text:
+        return text, []
+    if platform in DOCUMENT_PLATFORMS:
         return text, []
 
     spans: list[tuple[int, int, str]] = []
@@ -74,6 +84,7 @@ def fold_loops(text: str) -> tuple[str, list[str]]:
     return out, list(reversed(notes))
 
 
+# DEPRECATED (R245)：零调用，见 core/_deprecated/README.md；真相源=折叠报告旧入口；真相源 fold_loops()
 def fold_report(old: str, new: str) -> str:
     """折叠前后的人话对比，用于日志。"""
     return f"{len(old)} → {len(new)} 字"

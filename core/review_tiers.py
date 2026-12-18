@@ -140,6 +140,7 @@ def classify_tier(
     return TIER_AUTO, "仅另一层标记，规则层已判干净"
 
 
+# DEPRECATED (R245)：零调用，见 core/_deprecated/README.md；真相源=分档统计真相源 scripts/upload_review_queue.py（同判据副本）
 def tier_summary(rows: list[dict]) -> dict[str, int]:
     """统计各档数量。"""
     out = {TIER_AUTO: 0, TIER_QUICK: 0, TIER_MUST: 0}

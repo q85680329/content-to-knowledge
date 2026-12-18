@@ -114,6 +114,7 @@ def title_anchor_line(title: str) -> str:
     )
 
 
+# DEPRECATED (R245)：零调用，见 core/_deprecated/README.md；真相源=旧实现残留；真相源 title_conflicts()
 def title_name_conflicts(title: str, body: str) -> list[str]:
     """标题英文专名在正文/摘要里没出现（仅供参考，不算错误）。
 
