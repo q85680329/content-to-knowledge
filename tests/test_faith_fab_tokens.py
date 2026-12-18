@@ -104,3 +104,57 @@ def test_fullwidth_and_thousands_ok():
                         asr_polished="销量达到 １.５ 万份，共 1,500 件")
     claims = _claims(pack, "销量 1.5 万份，共 1500 件")
     assert not _one("1.5", claims) and not _one("1500", claims), claims
+
+
+# ── R259：ASR 换行切词 → 跨行精确拼接（2026-12-18）─────────────────────
+# 真实事故：bilibili:BV1yU4y157zN 口播原文是
+#     「…控制前面的WS
+#       2812的这个灯板显示声音的频谱…」
+# 摘要写「控制 WS2812 灯板显示频谱」完全有据，却因换行被立
+# fabricated_entity。下面同时钉住「该放行的放行」与「真编造仍被抓」。
+
+
+def test_cross_line_split_name_ok():
+    """证据里 WS 与 2812 被换行切开 → 视为有据，不报。"""
+    pack = EvidencePack(uid="t13", title="桌面像素音频灯",
+                        asr_polished="通过程序控制前面的WS\n2812的这个灯板显示声音的频谱")
+    claims = _claims(pack, "控制 WS2812 灯板显示频谱")
+    assert not _one("WS2812", claims), claims
+
+
+def test_cross_line_crlf_split_name_ok():
+    """CRLF 换行同样要能拼上（R259 修的第一个 bug）。"""
+    pack = EvidencePack(uid="t14", title="",
+                        asr_polished="控制前面的WS\r\n2812的灯板")
+    assert _claims(pack, "控制 WS2812 灯板") == []
+
+
+def test_cross_line_keeps_case_sensitive():
+    """跨行拼接**保留大小写**：FILM\\nStudio 不能拼成 FILMSTUDIO，仍要报。"""
+    pack = EvidencePack(uid="t15", title="达芬奇调色",
+                        asr_polished="达芬奇有 FILM\nStudio 两个模式")
+    claims = _claims(pack, "达芬奇 FILMSTUDIO 的流程")
+    assert _one("FILMSTUDIO", claims), claims
+
+
+def test_cross_line_same_case_is_evidence():
+    """同大小写跨行（FILM\\nSTUDIO）算有据 → 不报。"""
+    pack = EvidencePack(uid="t16", title="",
+                        asr_polished="软件有 FILM\nSTUDIO 两个模式")
+    assert _claims(pack, "达芬奇 FILMSTUDIO 流程") == []
+
+
+def test_cross_line_non_adjacent_not_matched():
+    """不相邻的两行拼不成 → 不放行（避免过度匹配）。"""
+    pack = EvidencePack(uid="t17", title="",
+                        asr_polished="前面是WS\n中间隔了一句\n2812在这里")
+    claims = _claims(pack, "控制 WS2812 灯板")
+    assert _one("WS2812", claims), claims
+
+
+def test_cross_line_no_evidence_still_reported():
+    """证据里根本没有该词 → 仍要报。"""
+    pack = EvidencePack(uid="t18", title="",
+                        asr_polished="今天讲讲怎么用这个灯板")
+    claims = _claims(pack, "控制 WS2812 灯板显示频谱")
+    assert _one("WS2812", claims), claims

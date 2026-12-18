@@ -667,6 +667,54 @@ def _norm_evidence_loose(text: str) -> str:
     return re.sub(r"(?<=\d),(?=\d{3})", "", s)  # 千分位
 
 
+# ── R259：ASR 换行切词 → 跨行精确拼接匹配（2026-12-18）────────────────
+# 实测（`bilibili:BV1yU4y157zN`）：口播原文是
+#     「…控制前面的WS
+#       2812的这个灯板显示声音的频谱…」
+# 摘要写「控制 WS2812 灯板显示频谱」——**完全有据**，但 ASR 的换行把词
+# 切成两行，严格归一（只去 -_. 、保留空格与换行）查不到 → 被立
+# fabricated_entity「摘要写名称 WS2812，标题/口播/画面文字中均无依据」。
+#
+# 为什么不用「删掉所有空白再比对」：那会把「FILM\nStudio」拼成
+# 「FILMSTUDIO」→ 恰好放过**真正的编造合并名**（Q74 这条规则当初就是为了
+# 抓它，见 _norm_evidence 的 docstring）。所以这里只认**精确拼接**：
+# 相邻两行的「行尾 + 行首」拼起来**恰好等于**该 token，且**保留大小写**
+# （FILMStudio ≠ FILMSTUDIO，仍会被抓）。
+def _tok_norm(text: str) -> str:
+    """跨行拼接比对用的归一：去 -_. 连接符、全角数字转半角、**不 casefold**。
+
+    不 casefold 是刻意的：跨行切开时大小写通常原样保留，而真编造合并名
+    恰恰靠大小写不同（如 FILM\nStudio → FILMSTUDIO）被区分出来。
+    """
+    s = text.translate(_FW_DIGITS)
+    s = s.replace("\r", "").replace("\n", "")
+    s = s.replace("-", "").replace("_", "").replace(".", "")
+    return s
+
+
+def _cross_line_hit(evi: str, token: str) -> bool:
+    """证据里 token 被换行切成相邻两段时，算「有据」。
+
+    只认：相邻两行的行尾 k 字符 + 行首 (len-k) 字符，拼接后归一**恰好等于**
+    token。方向性偏置与 _ver_in_evidence 一致——宁可漏抓也不误伤。
+    """
+    if len(token) < 2:
+        return False
+    tgt = _tok_norm(token)
+    # 先按 CRLF/CR/LF 三种切法统一成 \n，再切行——否则 \r\n 切出来的行
+    # 末尾会留一个 \r，行尾那半段就拼不上。
+    lines = evi.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for a, b in zip(lines, lines[1:]):
+        la, lb = len(a), len(b)
+        for k in range(1, len(token)):
+            m = len(token) - k
+            if k > la or m > lb:
+                continue
+            if _tok_norm(a[-k:] + b[:m]) == tgt:
+                return True
+    return False
+
+
 _NUM_SEG = re.compile(r"\d+(?:\.\d+)+")
 
 
@@ -759,7 +807,11 @@ def fabricated_tokens(pack: EvidencePack, summary: str) -> list[dict]:
     # 全大写合并名（FILMSTUDIO 型：证据里只有分开的 FILM / Studio）
     for name in sorted(set(_CAPSMERGE.findall(s))):
         if name.casefold() not in evi_names and len(name) >= 5:
-            add(f"摘要写名称 {name}，标题/口播/画面文字中均无依据（机械回溯）")
+            # R259：ASR 把词切断到两行时（「WS\n2812」），严格匹配查不到 →
+            # 再做一次**跨行精确拼接**匹配（保留大小写，FILMStudio ≠
+            # FILMSTUDIO，真编造仍被抓）。见 _cross_line_hit 的说明。
+            if not _cross_line_hit(evi, name):
+                add(f"摘要写名称 {name}，标题/口播/画面文字中均无依据（机械回溯）")
 
     return out
 
