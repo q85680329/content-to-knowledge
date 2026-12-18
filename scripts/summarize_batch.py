@@ -69,6 +69,12 @@ USE_MASK = False
 MAX_ATTEMPTS = store.SUMMARY_MAX_ATTEMPTS  # 唯一来源：core/store.py（R21）
 _PROMPT_HASH = ''   # Q80：当前 prompt 指纹
 
+# E6（2026-12-17）：单轮累计原文量预算。pick_rows 只选元数据后，正文由
+# process_row 逐条加载，内存已不受批量影响；这个预算只控制「一轮 submit
+# 多少任务」，避免 40 分钟窗口被 400 条巨件占满、一轮下来零产出。
+# 1 亿字 ≈ 20 条 WPS 巨型报表；超时由 --max-minutes 兜底 cancel。
+ROUND_CHAR_BUDGET = 100_000_000
+
 # R212（12-15）：静默降级守卫。借鉴 FrankyPaipai 问答 V1 的教训——输入
 # 塞不下时 LLM 会「悄悄砍要点」（长文要点 30→5，无人察觉）；本项目
 # bk.plan 误降级小领域是同类坑的第二次印证。口径：源文本足够长而派生
@@ -76,20 +82,97 @@ _PROMPT_HASH = ''   # Q80：当前 prompt 指纹
 DEG_MIN_SOURCE = 1500     # 源文本低于此长度不判（短文本输出短是正常的）
 DEG_MIN_RATIO = 0.08      # 派生输出 < 源 8% 视为疑似收缩
 
+# 【P5 12-17 用户拍板】R212 对表格类误判的修复。
+# 实测：WPS 报表 643 条被标 suspect，主因全是「源 20057 字 → 输出 392 字（2%）」，
+# 但抽查摘要质量完全正常（覆盖了各办事处销量排名、空铺货项等核心结论）。
+# 根因：**表格的合理输出本来就短**——一张 5000 字的统计表，摘要写 400 字
+# 已经把结论讲完，用「字符比例」衡量表格等于用错了尺子。
+# 修复：表格类源文本改按「**要点条数**」衡量——不看字符比例，也不看行数比例。
+#
+# 【二次修正记录】第一版按「表格行数」比例（要点行/表格行 < 8%）也不对：
+# 要点数有天然上限（points[:5]，合并后中位 12 条），而表格行数中位 202 行，
+# 12/202 = 6% —— 比例永远达不到阈值，等于把规则从「误判」变成「全判」。
+# 最终口径：**表格按「要点是否被砍」判**——
+#   - 表格行数 < DEG_TABLE_MIN_ROWS（20）：表太小，不判；
+#   - 表格行数 >= DEG_TABLE_BIG_ROWS（60，够大才该覆盖多个维度）却只产出
+#     < DEG_TABLE_MIN_POINTS（3）条要点 → 疑似被砍要点，仍判 suspect；
+#   - 其余（要点数正常，或表格不大）→ 不判。
+# 口播类保持原字符比例口径不变。
+DEG_TABLE_MIN_ROWS = 20       # 表格行数低于此不判（行少时输出短是正常的）
+DEG_TABLE_BIG_ROWS = 60       # 表格行数达到此值才算「大表」（够大才该多要点）
+DEG_TABLE_MIN_POINTS = 3      # 大表只产出少于此要点数 → 疑似被砍
+DEG_TABLE_RATIO_MIN = 0.15    # 竖线占比低于此不算表格（普通口播里也有 | 分隔）
 
-def degradation_check(source_len: int, parsed: dict | None) -> str:
-    """返回告警文案（空串=正常）。纯函数，pytest 覆盖。"""
-    if not parsed or source_len < DEG_MIN_SOURCE:
-        return ""
-    out_len = (
+
+def _is_table_text(text: str) -> bool:
+    """源文本是否是「表格型」——按竖线分隔的行占比判定。
+
+    表格行形如 `| a | b | c |`，正文段落不会有连续竖线。
+    纯函数，pytest 覆盖。
+    """
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    piped = sum(1 for ln in lines if ln.count("|") >= 3)
+    return piped / len(lines) >= DEG_TABLE_RATIO_MIN
+
+
+def _table_row_count(text: str) -> int:
+    """表格行数（形如 `| ... |` 的行）。纯函数。"""
+    return sum(1 for ln in (text or "").splitlines()
+               if ln.strip() and ln.count("|") >= 3)
+
+
+def _out_units(parsed: dict | None) -> tuple[int, int]:
+    """派生输出的两个口径：(字符数, 要点行数)。
+
+    口播用字符数，表格用要点行数——表格的合理输出本来就短。
+    """
+    if not parsed:
+        return 0
+    points = parsed.get("points") or []
+    if not isinstance(points, (list, tuple)):
+        points = [points]
+    n_points = sum(1 for p in points if str(p).strip())
+    chars = (
         len(str(parsed.get("summary") or ""))
-        + sum(len(str(p)) for p in (parsed.get("points") or []))
+        + sum(len(str(p)) for p in points)
         + len(str(parsed.get("value") or ""))
-        + sum(len(str(q)) for q in (parsed.get("questions") or [])))
-    if out_len >= DEG_MIN_RATIO * source_len:
+        + sum(len(str(q)) for q in (parsed.get("questions") or []))
+    )
+    return chars, n_points
+
+
+def degradation_check(source_len: int, parsed: dict | None,
+                       text: str = "") -> str:
+    """返回告警文案（空串=正常）。纯函数，pytest 覆盖。
+
+    口径分两种（P5）：
+      - 表格型源文本 → 按**要点条数是否被砍**判（大表却只有 1-2 条要点
+        才算异常，口播那套字符比例对表格无意义）；
+      - 口播型源文本 → 按**字符比例**判（原口径，8%）。
+    text 为空串时按口播口径判（兼容旧的调用方式与测试）。
+    """
+    if not parsed:
         return ""
-    return (f"R212 静默降级疑似：源 {source_len} 字，派生输出仅 {out_len} 字"
-            f"（{out_len / source_len:.0%} < {DEG_MIN_RATIO:.0%}），"
+    chars, n_points = _out_units(parsed)
+    # 表格与口播用各自的尺度：表格看行数（字符数门槛对它无意义——一张
+    # 60 行的表字符数可以很少，但行数已经是「内容规模」的正确度量）。
+    if text and _is_table_text(text):
+        rows = _table_row_count(text)
+        if rows < DEG_TABLE_MIN_ROWS:
+            return ""
+        if rows >= DEG_TABLE_BIG_ROWS and n_points < DEG_TABLE_MIN_POINTS:
+            return (f"R212 静默降级疑似：表格源 {source_len} 字 / {rows} 行，"
+                    f"派生要点仅 {n_points} 条"
+                    f"（< {DEG_TABLE_MIN_POINTS} 条），疑似要点被砍")
+        return ""
+    if source_len < DEG_MIN_SOURCE:
+        return ""
+    if chars >= DEG_MIN_RATIO * source_len:
+        return ""
+    return (f"R212 静默降级疑似：源 {source_len} 字，派生输出仅 {chars} 字"
+            f"（{chars / source_len:.0%} < {DEG_MIN_RATIO:.0%}），"
             "疑似截断或要点被收缩")
 
 SYSTEM = "你是知识库编辑，负责给用户收藏的短视频写索引卡片。只输出 JSON，不要任何解释或代码块标记。"
@@ -404,14 +487,77 @@ MERGE_TEMPLATE = """一篇长转录已经按段读完了，下面是各段的小
 
 SENTENCE_SPLIT = re.compile(r"(?<=[。！？；!?;\n])")
 
+# 【P0 12-16】超长句兜底硬切：WPS 表格行是 6.5 万字无句号单句（一句里
+# 几十万个空格分隔的数字），SENTENCE_SPLIT 切不开 → 整句塞给 ollama →
+# num_ctx=8192 装不下 65908 token → HTTP 400 → 守护连续 3 条失败退出 →
+# 1056 条报表摘要全线卡死。硬切优先在表格单元格边界（空格/竖线/制表符）
+# 断，避免把一个数字劈成两半；找不到边界才按字符硬切。
+MAX_CHUNK_CHARS = 7000  # 安全余量：实测 8000 字块 OK，65538 必 400；7000 留足 system+模板
+
+# 【P10 12-17 用户拍板】块间重叠字符数（约块的 10%）。
+# 跨块句子被拦腰截断会让 map 阶段丢实体——块尾的半句在下一块能接上。
+CHUNK_OVERLAP_CHARS = 700
+# 病态超长文档（2400 万字表格）切出 6000+ 块，逐块跑要几小时、守护超时仍卡死。
+# 块数超过此上限时均匀采样（保留首尾），只对异常长文档生效；正常口播 ≤40 块零影响。
+MAX_SUMMARY_CHUNKS = 40
+
+
+def _limit_chunks(chunks: list[str], cap: int = MAX_SUMMARY_CHUNKS) -> list[str]:
+    """块数过多时均匀采样到 cap 块（保留首尾），避免单条几千次模型调用。"""
+    n = len(chunks)
+    if n <= cap:
+        return chunks
+    idxs = sorted(set(round(i * (n - 1) / (cap - 1)) for i in range(cap)))
+    return [chunks[i] for i in idxs]
+
+
+def _hard_split(sentence: str, size: int,
+                overlap: int = CHUNK_OVERLAP_CHARS) -> list[str]:
+    """把超长单句切成 ≤size 的块，优先在单元格边界（空格/竖线/tab）断。
+
+    【P10 12-17 用户拍板】块间保留 overlap：跨块句子被拦腰截断会让 map
+    阶段丢实体（联网借鉴 LangChain / flow-like / llm4s 的长文分块结论）。
+    overlap 只在**字符级硬切**时生效（表格行被切开的地方），句级切分
+    本来就在句子边界断，不需要重叠。
+    """
+    out: list[str] = []
+    while len(sentence) > size:
+        window = sentence[:size]
+        # 从窗口末尾往前找最近的单元格边界，避免切断数字
+        cut = max(window.rfind(" "), window.rfind("|"), window.rfind("\t"))
+        if cut < size // 2:  # 边界太靠前会让块过短，退化为按字符切
+            cut = size - 1
+        chunk = sentence[:cut + 1]
+        out.append(chunk)
+        # 下一块从本块末尾往回退 overlap 字符，保留被切断句子的上下文。
+        # 回退量最多为本块的一半——否则 overlap 接近块长时每轮只推进
+        # 1 个字符，块数会暴涨（实测 size=100/overlap=700 时 240 字能切出
+        # 140 块）。clamp 后每轮至少推进半块。
+        back = min(overlap, max(0, (cut + 1) // 2))
+        sentence = sentence[cut + 1 - back:]
+    if sentence:
+        out.append(sentence)
+    return out
+
 
 def split_chunks(text: str, size: int) -> list[str]:
-    """按句子边界切段，尽量均匀。硬切会把一个论点劈成两半。"""
+    """按句子边界切段，尽量均匀。硬切会把一个论点劈成两半。
+
+    【P0 12-16】单句超过 size 时（WPS 表格行）调用 _hard_split 兜底，
+    保证每块 ≤ size，杜绝整句塞进模型触发 400。
+    """
+    cap = min(size, MAX_CHUNK_CHARS)
     sentences = [s for s in SENTENCE_SPLIT.split(text) if s]
     chunks: list[str] = []
     current = ""
     for sentence in sentences:
-        if current and len(current) + len(sentence) > size:
+        if len(sentence) > cap:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.extend(_hard_split(sentence, cap))
+            continue
+        if current and len(current) + len(sentence) > cap:
             chunks.append(current)
             current = ""
         current += sentence
@@ -427,7 +573,9 @@ def summarize_long(
 
     段结果每次都先查库：改了合并规则或上次中断，已有段落不用重跑模型。
     """
-    chunks = split_chunks(text, args.chunk_chars)
+    # 【P0 12-16】先切块再封顶：病态超长文档（WPS 2400 万字表格）采样到
+    # 40 块，把单条调用从 6000+ 次压到 40 次，避免守护超时反复空转。
+    chunks = _limit_chunks(split_chunks(text, args.chunk_chars))
     cached = {c["idx"]: c for c in store.load_summary_chunks(conn, row["uid"])}
 
     for idx, chunk in enumerate(chunks, 1):
@@ -546,23 +694,30 @@ def summarize_long(
 
 def pick_rows(conn: sqlite3.Connection, limit: int, force: bool,
               uids: list[str] | None = None) -> list[dict]:
-    """选待摘要行。
+    """选待摘要行（E6 起**只返回轻量元数据**，正文由 process_row 逐条加载）。
+
+    E6（2026-12-17）：旧实现在 SQL 里把 text/polished/ocr_text 全列
+    fetchall——WPS 报表入库后 1059 条待摘要平均 486.9 万字，单轮 400 条
+    ≈19.5 亿字一次性进内存，反复把整机拖进内存/磁盘风暴直至死机
+    （12-17 13:40 系统强制重启实锤）。现在这里只查 uid+长度元数据；
+    正文在 process_row 里按 uid 单条加载、处理完随 row 释放，
+    同一时刻内存里只有 workers 条正文（workers 默认 2）。
+
+    排序从 chars desc 改为 asc（**小条先摘**）：desc 时轮首第一条就是
+    2498 万字巨件，--max-minutes 40 内连一条都摘不完，待摘要队列
+    永久卡死（实测 12-15~12-17 待摘要 1059 纹丝不动）。小条先摘保证
+    每轮必有落库产出；巨件自然排到轮末。单轮按 ROUND_CHAR_BUDGET
+    控制累计量；队列全是巨件时至少保 1 条，不空转。
 
     ``uids`` 是定向重做清单（配合 ``--force``）：只在 ``where 1=1`` 后追加
-    ``i.uid in (...)``，不改 --force 的全库语义、不动 SUMMARY_PENDING_WHERE。
-    默认 None 与旧行为完全一致；2026-12-09 已 grep 全部调用点，
-    ``scripts/selfcheck.py:849`` 的 ``pick_rows(conn, 3, False)`` 不受影响。
+    ``i.uid in (...)``，不改 --force 的全库语义、不动 SUMMARY_PENDING_WHERE
+    （R25：与守护/看护计数同一字符串，动 where 就是口径漂移）。
+    ``scripts/selfcheck.py`` G15 只消费 is_rewrite 与行数，兼容。
     """
-    # 优先用纠错后的文本：原始 ASR 里「LamaObska」「具费逃侃」这类错字会直接
-    # 污染摘要和工具名，纠错是总结的前置条件。polished 为空才退回原始 text。
-    #
-    # attempts >= MAX_ATTEMPTS 的条目不再自动重试：它们是「怎么试都不行」的
-    # 坏数据（模型输出始终无法解析/越闸门）。继续重试只会让守护永远看到
-    # 「本阶段无进展」，把整条流水线拖停。这类条目转人工处理。
     sql = """
-        select i.uid, i.native_id, coalesce(t.text, '') text,
-               coalesce(t.polished, '') polished, i.title, i.author, i.bucket,
-               i.platform, coalesce(i.ocr_text, '') ocr_text
+        select i.uid, i.native_id, i.title, i.author, i.bucket,
+               i.platform, coalesce(t.chars, 0) chars,
+               length(coalesce(i.ocr_text, '')) ocr_len
         from items i
         left join transcripts t on t.uid = i.uid and t.status = 'ok'
         where 1=1
@@ -576,36 +731,29 @@ def pick_rows(conn: sqlite3.Connection, limit: int, force: bool,
         # R25：候选条件复用 core.store.SUMMARY_PENDING_WHERE ——
         # 与守护/看护的计数是同一个字符串，不可能再出现「计数 0、挑选非空」。
         sql += f" and {store.SUMMARY_PENDING_WHERE}"
-    # t 可能为 NULL（纯图文/只有画面文字），coalesce 后才不会把这类排到最后
-    sql += " order by coalesce(t.chars, 0) desc," \
-           " length(coalesce(i.ocr_text, '')) desc limit ?"
+    # E6：asc = 小条先摘、巨条排轮末（原 desc 是 12-15 卡死队列的帮凶之一）
+    sql += (" order by coalesce(t.chars, 0) asc,"
+            " length(coalesce(i.ocr_text, '')) asc limit ?")
     rows = []
     if not force:
         params.append(MAX_ATTEMPTS)
     params.append(limit)
     for row in conn.execute(sql, params).fetchall():
         item = dict(row)
-        speech = (item.get("polished") or "").strip() or item.get("text") or ""
-        # 生成口径：只剔处理故障留痕（[关键帧失败] …），保留关键帧画面描述。
-        # 见 core.evidence.clean_ocr_input 的注释——判定层砍画面描述，生成层不砍。
-        ocr = clean_ocr_input(item.get("ocr_text") or "")
-        # 标题先去平台垃圾尾巴再进 prompt：卷面早已剥（core.textutil），
-        # 摘要输入此前没剥，实测 4 条把「版本过低，升级后可展示」写成视频观点。
-        item["title"] = strip_junk_tail(item.get("title") or "")
-        # 口播证据是否足以支撑摘要。原来只判「有没有口播」，于是「今天教你」
-        # 「好听」「本歌曲来自…」这种十几字开场白也算有正文，几百字的画面
-        # 干货（谱面/参数表/步骤图）被整段丢掉，摘要只能写「转录仅包含…」。
-        # 现按有效字判：口播不足 MIN_SPEECH_CHARS 且画面证据 ≥100 字时，
-        # 改用画面文字。只影响此后新摘要——存量由定向重跑处理。
-        speech_eff = effective_chars(speech)
-        ocr_strong = ocr_evidence_chars(item.get("ocr_text") or "") >= 100
-        if speech and not (speech_eff < MIN_SPEECH_CHARS and ocr_strong):
-            item["ocr_only"] = False
-            item["text"] = speech
-        else:
-            item["ocr_only"] = len(ocr) >= MIN_OCR_INPUT
-            item["text"] = ocr
+        # est：本轮输入的保守字数估计（输入 = 口播(polished/text) 或画面文字，
+        # 两者取大）。只用于日志与预算，不物化正文。
+        item["est"] = max(int(item["chars"]), int(item["ocr_len"]))
         rows.append(item)
+    if not force and not uids:
+        # E6 单轮预算：超预算截断（至少保 1 条，全是巨件时不空转）。
+        budget_rows: list[dict] = []
+        total = 0
+        for item in rows:
+            if total and total + item["est"] > ROUND_CHAR_BUDGET:
+                break
+            budget_rows.append(item)
+            total += item["est"]
+        rows = budget_rows
 
     # ---- Q70：优先重写被判 suspect 的摘要 ----
     # 质检判 suspect 说明摘要写错了（编造了原文没有的东西）。
@@ -641,18 +789,20 @@ def pick_rows(conn: sqlite3.Connection, limit: int, force: bool,
 
 
 def _load_rows_by_uid(conn: sqlite3.Connection, uids: set[str]) -> list[dict]:
-    """按 uid 取待摘要条目的完整行（字段与 pick_rows 主候选集一致）。
+    """按 uid 取待重写条目的**轻量行**（E6：正文由 process_row 逐条加载）。
 
     重写路径专用：这些条目已有 ok 摘要，不能走 pick_rows 的
     「排除已有摘要」过滤，只能按 uid 直接取。
+    faith_note/prev_summary 是质检意见/旧摘要（短文本），随行带上；
+    chars 只作 est 估计用。
     """
     if not uids:
         return []
     rows = []
     marks = ",".join("?" for _ in uids)
     sql = f"""
-        select t.uid, t.native_id, t.text, t.polished, i.title, i.author,
-               i.bucket, i.platform,
+        select t.uid, t.native_id, i.title, i.author, i.bucket, i.platform,
+               coalesce(t.chars, 0) chars,
                s.faith_note as faith_note, s.summary as prev_summary
         from transcripts t join items i on i.uid = t.uid
         left join summaries s on s.uid = t.uid
@@ -667,9 +817,62 @@ def _load_rows_by_uid(conn: sqlite3.Connection, uids: set[str]) -> list[dict]:
     """
     for row in conn.execute(sql, tuple(uids)).fetchall():
         item = dict(row)
-        item["text"] = (item.get("polished") or "").strip() or (item.get("text") or "")
+        item["est"] = int(item["chars"])
         rows.append(item)
     return rows
+
+
+def _hydrate_row(conn: sqlite3.Connection, row: dict,
+                 preserve_speech: bool = False) -> dict:
+    """E6：按 uid 单条加载正文并生成摘要输入，处理完随 row 释放。
+
+    判定逻辑从 pick_rows 旧行内逻辑原样搬来（口径不变）：
+    polished 优先——原始 ASR 错字会污染摘要，纠错是总结的前置条件；
+    口播有效字不足 MIN_SPEECH_CHARS 且画面证据 ≥100 字时改用画面文字。
+    OCR 进 clean_ocr_input、标题进 strip_junk_tail。
+
+    ``preserve_speech``：Q70 重写条目沿用旧行为——直接用纠错后口播
+    （polished or text），不做画面文字回退。faithfulness_check 的判据
+    与这条链路同源，混入 OCR 会造成「重写输入 ≠ 质检输入」的口径分叉。
+    """
+    r = conn.execute(
+        "select coalesce(t.text, '') text, coalesce(t.polished, '') polished,"
+        " coalesce(i.ocr_text, '') ocr_text"
+        " from items i"
+        " left join transcripts t on t.uid = i.uid and t.status = 'ok'"
+        " where i.uid = ?", (row["uid"],),
+    ).fetchone()
+    if r is None:
+        row["text"] = ""
+        return row
+    speech = (r["polished"] or "").strip() or r["text"] or ""
+    # E6：polished 全文不能放回 row（会把巨件又留在内存），只留布尔标志
+    # 给 evidence 判定用（「口播转录（已纠错）」vs「（原始）」）。
+    row["has_polished"] = bool((r["polished"] or "").strip())
+    # 生成口径：只剔处理故障留痕（[关键帧失败] …），保留关键帧画面描述。
+    # 见 core.evidence.clean_ocr_input 的注释——判定层砍画面描述，生成层不砍。
+    ocr = clean_ocr_input(r["ocr_text"] or "")
+    # 标题先去平台垃圾尾巴再进 prompt：卷面早已剥（core.textutil），
+    # 摘要输入此前没剥，实测 4 条把「版本过低，升级后可展示」写成视频观点。
+    row["title"] = strip_junk_tail(row.get("title") or "")
+    if preserve_speech:
+        row["ocr_only"] = False
+        row["text"] = speech
+        return row
+    # 口播证据是否足以支撑摘要。原来只判「有没有口播」，于是「今天教你」
+    # 「好听」「本歌曲来自…」这种十几字开场白也算有正文，几百字的画面
+    # 干货（谱面/参数表/步骤图）被整段丢掉，摘要只能写「转录仅包含…」。
+    # 现按有效字判：口播不足 MIN_SPEECH_CHARS 且画面证据 ≥100 字时，
+    # 改用画面文字。只影响此后新摘要——存量由定向重跑处理。
+    speech_eff = effective_chars(speech)
+    ocr_strong = ocr_evidence_chars(r["ocr_text"] or "") >= 100
+    if speech and not (speech_eff < MIN_SPEECH_CHARS and ocr_strong):
+        row["ocr_only"] = False
+        row["text"] = speech
+    else:
+        row["ocr_only"] = len(ocr) >= MIN_OCR_INPUT
+        row["text"] = ocr
+    return row
 
 
 def run(args: argparse.Namespace) -> int:
@@ -710,7 +913,8 @@ def run(args: argparse.Namespace) -> int:
         conn.close()
         return 0
 
-    log(f"选中 {len(rows)} 条（平均 {sum(len(r['text']) for r in rows) / len(rows):.0f} 字原文）")
+    log(f"选中 {len(rows)} 条（平均 {sum(r.get('est', 0) for r in rows) / len(rows):.0f} 字原文，"
+        f"预算内累计 {sum(r.get('est', 0) for r in rows)} 字）")
     if args.dry_run:
         for row in rows:
             log(f"  [{row['bucket']}] {row['title'][:40]}")
@@ -729,6 +933,11 @@ def run(args: argparse.Namespace) -> int:
         thread_conn.row_factory = sqlite3.Row
         thread_conn.execute("pragma busy_timeout=30000")
         tick = time.time()
+        # E6：正文在这里才逐条加载（pick_rows 只选元数据）——同一时刻
+        # 内存里只有 workers 条巨型正文，处理完随 row 释放，
+        # 不再是旧实现一次 fetchall 的 19.5 亿字。
+        row = _hydrate_row(thread_conn, row,
+                           preserve_speech=bool(row.get("is_rewrite")))
         text = row["text"]
         # 无口播、画面文字清洗后也为空（关键帧抽取失败、整条无字）。
         # 此时模型没有任何可依据的原文，只能拿标题猜——实测产出「画面文字仅
@@ -760,7 +969,7 @@ def run(args: argparse.Namespace) -> int:
         # ② 重复串会让模型跟着复读，把摘要写成同一句话。
         # 折叠只替换连续重复段，正常内容一字不改（core/loop_fold）。
         if text:
-            text, loop_notes = fold_loops(text)
+            text, loop_notes = fold_loops(text, row.get("platform"))
             if loop_notes:
                 log(f"      折叠 {len(loop_notes)} 处卡带"
                     f"（{len(row['text'])}→{len(text)} 字）")
@@ -782,6 +991,13 @@ def run(args: argparse.Namespace) -> int:
                 questions = result["questions"]
                 concepts = result["concepts"]
                 evidence = "口播转录（分段合并）"
+                # 【P0 12-17】长文分支必须给 parsed 赋值：后面 R212 的
+                # degradation_check(len(text), parsed) 是长短两条路径共用的，
+                # 这里漏赋值会让长条目一返回就抛 NameError（不在外层
+                # except 捕获列表里）→ fut.result() 炸掉主循环 → 分段
+                # 继续算但全部条目不落库、--max-minutes 失效。
+                # 合并结果就是最终摘要，降级检查的语义对象正是它。
+                parsed = result
             else:
                 masked = mask_sensitive(text) if USE_MASK else None
                 # Q70 重写：必须把质检给出的问题喂进去。用普通 TEMPLATE 再跑
@@ -834,13 +1050,13 @@ def run(args: argparse.Namespace) -> int:
                 if row.get("ocr_only"):
                     evidence = "画面文字 OCR（图文）"
                 elif (row.get("platform") or "douyin") == "douyin":
-                    evidence = "口播转录（已纠错）" if (row.get("polished") or "").strip() else "口播转录（原始）"
+                    evidence = "口播转录（已纠错）" if row.get("has_polished") else "口播转录（原始）"
                 else:
                     evidence = "通用入口原文"
 
             # R212：静默降级检测——告警；新摘要标 suspect（重写路径除外，
             # suspect 会挡住忠实度重判，交给 faithfulness_check 决定去留）
-            deg = degradation_check(len(text), parsed)
+            deg = degradation_check(len(text), parsed, text)
             if deg:
                 log(f"      ⚠ {deg}")
 

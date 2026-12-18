@@ -112,4 +112,9 @@ def test_abstain_summary_is_self_consistent():
     s = json.loads(p.read_text(encoding="utf-8"))["summary"]
     assert (s["A_history_recheck"] + s["B_index_only"]
             + s["C_needs_human"] == s["total"])
-    assert s["C_needs_human"] < s["total"]
+    # 【2026-12-18 修】原断言 `C < total` 在弃权层清零后（total=0、C=0）
+    # 变成 `0 < 0` 恒假 → 误报。空集不是「所有条目都要人工」，是「没有条目
+    # 要人工」：先要 C<=total；total>0 时才要求 C<total。
+    assert s["C_needs_human"] <= s["total"]
+    if s["total"] > 0:
+        assert s["C_needs_human"] < s["total"]

@@ -131,10 +131,15 @@ def ocr_evidence_chars(ocr: str) -> int:
 
 
 def has_verifiable_body(speech_chars: int, ocr_text: str) -> bool:
-    """口播有效字 ≥40，或画面文字有效字 ≥20，或画面标签清单 ≥3 个 → 有可核验正文。"""
+    """口播有效字 ≥40，或画面文字有效字 ≥20，或画面标签清单 ≥3 个 → 有可核验正文。
+
+    标签清单 = 中文标签（ocr_label_items）+ 英文/数字标签（ocr_tag_items），
+    两者都是「条数」形态的 L1 真实画面文字。
+    """
     return (speech_chars >= MIN_SPEECH_CHARS
             or ocr_evidence_chars(ocr_text) >= MIN_OCR_EVIDENCE
-            or len(ocr_label_items(ocr_text)) >= MIN_LABEL_ITEMS)
+            or len(ocr_label_items(ocr_text)) >= MIN_LABEL_ITEMS
+            or len(ocr_tag_items(ocr_text)) >= MIN_LABEL_ITEMS)
 
 
 # ---------------------------------------------------------------- 标签清单证据（R70）
@@ -175,6 +180,53 @@ def ocr_label_items(ocr: str) -> list[str]:
         if not (2 <= len(seg) <= 6):
             continue
         if len(_CJK_RE.findall(seg)) < 2:
+            continue
+        if seg not in out:
+            out.append(seg)
+    return out
+
+
+# ── 英文/数字型标签清单（R241，2026-12-18）────────────────────
+# R70 的中文标签清单只认「≥2 个汉字」，英文标签于是被
+# ``ocr_evidence_chars`` 的 ``_EN_FUNCTION_WORD`` 过滤整段杀掉：
+# 吉他指法表「Amaj9 / C#m7 / Aadd9」这类**真实画面文字**算成 0 字
+# → 条目被判「正文无可核验内容」→ 白进人工队列
+# （实测 32 条，其中 30 条已归卷；用户点名的「分享一些好听的和弦」是其一）。
+#
+# 标签的证据形态是**条数**不是字数（R70 的结论），英文同理。
+# 判据保守，宁可漏抓：
+#   ① 单行单 token（不含空格）
+#   ② 长度 2~12
+#   ③ 以字母开头
+#   ④ 满足其一：
+#      (a) 含数字（Amaj9 / C#m7 / Aadd9 / SATA3.0）
+#      (b) 长度 ≤4 且为 Title Case（Am / Dm / Au / Pr 这类短标签）
+#      这样排除全大写水印/品牌名（PRIVATE / MATEUS / AKHIL）与普通英文单词
+#      （About / Chrome / Codex / Gemini / Microsoft —— 它们都是 Title Case，
+#      但长度 ≥5；用「≤4」把两类分开）
+_EN_TAG = re.compile(r"^[A-Za-z][A-Za-z0-9#&.\-]{1,11}$")
+
+
+def ocr_tag_items(ocr: str) -> list[str]:
+    """画面文字里的「英文/数字标签清单」，与 ``ocr_label_items`` 平行。
+
+    只取「文字」段（同 ``ocr_label_items``），「画面」段的模型叙述不算。
+    """
+    if not ocr:
+        return []
+    from core.keyframe_text import onscreen_only
+    from core.textutil import _EN_FUNCTION_WORD
+
+    out: list[str] = []
+    for ln in onscreen_only(ocr).splitlines():
+        seg = ln.strip().strip("：:，,。.、|-")
+        if not seg or " " in seg or not _EN_TAG.match(seg):
+            continue
+        if _EN_FUNCTION_WORD.search(seg):
+            continue
+        has_digit = any(c.isdigit() for c in seg)
+        title_case = seg[0].isupper() and seg[1:].islower()
+        if not (has_digit or (title_case and len(seg) <= 4)):
             continue
         if seg not in out:
             out.append(seg)
@@ -259,11 +311,43 @@ class EvidencePack:
         return bool(self.ocr_text.strip())
 
     @property
+    def asr_text(self) -> str:
+        """纯口播文本（纠错稿优先，回退原始 ASR）。**不回退画面文字**。
+
+        与 ``primary_text()`` 的区别就是这一条：primary_text 是「摘要取材
+        该看哪段原文」（无口播时用画面文字），asr_text 是「这段视频到底
+        有没有口播」。
+        """
+        if self.asr_polished.strip():
+            return self.asr_polished
+        return self.asr_raw
+
+    @property
     def effective_speech_chars(self) -> int:
-        """剔除 ASR 幻觉句后，正文还剩几个有效字（不算空白标点）。
+        """剔除 ASR 幻觉句后，**口播**还剩几个有效字（不算空白标点）。
 
         正文只有一句幻觉时这里接近 0——此时摘要必然是从标题猜的，
         忠实度无从判定，不能判 ok（见 faithfulness_check.NO_SPEECH_MIN_CHARS）。
+
+        【2026-12-18 修】此前这里算的是 ``primary_text()``，而 primary_text
+        在无口播时会**回退到画面文字**——于是图文条目的「口播有效字」其实
+        是 OCR 字数。实测 4 条无转录的图文条目被判「口播有效字 0」（判定时
+        口径不同）与「口播有效字 161」（现码口径），同一个事两套数。
+        而且这与 ``core.forms.speech_evidence_chars()``（只算口播，被 5 个
+        审计脚本与 build_kb 的形态判定共用）**口径不一致**——同一概念两处
+        表述，必然分叉。现统一为「只算口播」，与 forms 同源。
+        需要「口播优先、无口播用画面文字」的取材长度请用 effective_body_chars。
+        """
+        from core.hallucination import effective_chars
+
+        return effective_chars(self.asr_text)
+
+    @property
+    def effective_body_chars(self) -> int:
+        """取材长度：口播优先，无口播则用画面文字（= 旧 effective_speech_chars）。
+
+        与 ``effective_speech_chars`` 的分工：前者答「摘要该依据多少字原文」，
+        后者答「这条视频有没有口播」。两者混用就会把 OCR 字数当口播字数。
         """
         from core.hallucination import effective_chars
 

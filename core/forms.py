@@ -42,6 +42,7 @@ from .evidence import (
     fingerprint as evidence_fingerprint,
     ocr_evidence_chars,
     ocr_label_items,
+    ocr_tag_items,
 )
 from .hallucination import effective_chars, strip_boilerplate
 
@@ -261,6 +262,18 @@ def decision_fingerprint(row: Any) -> str:
         or media_kind == "image"
     )
     score = _g("keep_score")
+    # 【2026-12-18 R241】第 3 段补上「证据**充分性**判定结果」。
+    # 起因：修了三个 OCR **解析**口径 bug（关键帧行内分段 / 版本号边界 /
+    # 英文标签清单），改的是「同一份 OCR 原文怎么解析」——原文一个字没变，
+    # 第 1/2 段的哈希自然不变，redecide_stale 于是不知道要重判，库里 3 条
+    # 判定与现码漂移（Q139 红灯）。**解析结果也是判定读的事实**，必须进指纹。
+    ocr_text = str(_g("ocr_text") or "")
+    sufficiency = "\x1f".join((
+        str(pack.effective_speech_chars),
+        str(ocr_evidence_chars(ocr_text)),
+        str(len(ocr_label_items(ocr_text))),
+        str(len(ocr_tag_items(ocr_text))),
+    ))
     verdict_inputs = "\x1f".join((
         str(_g("summary") or ""),
         str(_g("keep_status") or ""),
@@ -268,6 +281,7 @@ def decision_fingerprint(row: Any) -> str:
         str(_g("keep_reason") or ""),
         media_kind,
         "1" if has_media else "0",
+        sufficiency,
     ))
     tail = hashlib.sha1(verdict_inputs.encode("utf-8")).hexdigest()[:8]
     return f"{evidence_fingerprint(pack)}|{kf}|{tail}"

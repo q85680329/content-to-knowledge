@@ -14,15 +14,24 @@ backup_guard），以前全靠人记顺序。R198 把它们编排成单入口，
   3. backup       数据库快照 + 校验（backup_db.py）
   4. rotate       备份轮转（backup_guard.py --rotate）——**默认 dry-run**，
                   只列出将删谁；真删必须显式传 --rotate-apply（不可恢复）
+  5. selfcheck    全量自检（selfcheck.py，**不带 --fast**）——只读，覆盖
+                  A~W 全部静态守卫。R223（2026-12-17）：守护每轮自检已改
+                  --fast（只跑口径漂移 A+B+E），C~W 静态项此前无自动触发
+                  路径，挂到本步骤兜底。放在四步之后：先完成救命的快照与
+                  轮转，自检失败只体现在报告里，不拦备份。
+                  R224/F5（2026-12-17）：selfcheck 内置签名缓存——源码+库
+                  签名未变且上次全绿时秒级复用结论（日志出现「[F5] 签名缓存
+                  命中」），不再每次登录都烧 18 分钟；需真跑时用 --force。
 
 安全约定：
 - 本脚本自身不做任何文件移动/删除；删除只发生在 backup_guard（其自身
   默认 dry-run、有 pick_keep 保留规则兜底），且需 --rotate-apply 放行。
+- selfcheck 只读，不改库不改卷；它失败（rc=1）只记报告，不影响其余步骤。
 - 步骤结果写入 output/nightly-report-<时刻>.md 和 nightly-latest.json，
   供控制台/人工查阅。
 
 用法：
-    python scripts/nightly_maintenance.py                 # 跑全部四步
+    python scripts/nightly_maintenance.py                 # 跑全部五步
     python scripts/nightly_maintenance.py --dry-run       # 只列计划不执行
     python scripts/nightly_maintenance.py --rotate-apply  # 轮转真删
     python scripts/nightly_maintenance.py --install-task  # 打印任务计划命令
@@ -44,11 +53,14 @@ OUTPUT = ROOT / "output"
 PYTHON = sys.executable
 
 # 每步超时（秒）。collect 含网络抓取，放宽到 40 分钟。
+# selfcheck 全量曾实测 18 分钟（E5：万级条目下全量守卫耗时），给 20 分钟
+# 余量；超时按失败记，不拦其余步骤。
 STEP_TIMEOUTS = {
     "collect": 40 * 60,
     "enrich_retry": 15 * 60,
     "backup": 3 * 60,
     "rotate": 2 * 60,
+    "selfcheck": 20 * 60,
 }
 
 TAIL_LINES = 12  # 报告里每步保留的输出尾部行数
@@ -80,6 +92,12 @@ def build_steps(*, backup_keep: int, rotate_apply: bool, enrich_limit: int,
                       "cmd": [PYTHON, str(ROOT / "scripts" / "backup_db.py"),
                               "--keep", str(max(backup_keep, 10))]})
     if "rotate" not in skip:
+        # 【契约】轮转默认只 dry-run，真删必须显式 --rotate-apply 放行。
+        # Q198 守卫守着这条：夜间编排是无人值守入口，不得销毁备份。
+        #
+        # R243：备份目录只涨不消的根因不在这里，而在 backup_db.py 的
+        # 「快照+清理」只扫 backups/ 一个目录——config/state/backups/ 无人管。
+        # 有界增长在 backup_db 那层解决（移动到隔离区，可回退），不动本步骤。
         cmd = [PYTHON, str(ROOT / "scripts" / "backup_guard.py"),
                "--rotate", "--keep", str(backup_keep), "--keep-temps", "3"]
         if rotate_apply:
@@ -87,6 +105,11 @@ def build_steps(*, backup_keep: int, rotate_apply: bool, enrich_limit: int,
         steps.append({"name": "rotate", "title": "备份轮转"
                       + ("（真删）" if rotate_apply else "（dry-run）"),
                       "cmd": cmd})
+    if "selfcheck" not in skip:
+        # R223：不带 --fast = 全量自检（A~W）。这是 C~W 静态守卫在现网
+        # 唯一的自动触发路径，绝不能在这里误传 --fast 让它退化成快模式。
+        steps.append({"name": "selfcheck", "title": "全量自检（A~W 口径守卫）",
+                      "cmd": [PYTHON, str(ROOT / "scripts" / "selfcheck.py")]})
     return steps
 
 
@@ -164,7 +187,7 @@ def print_schtasks() -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="R198 夜间维护编排（收网→重试→备份→轮转）")
+    ap = argparse.ArgumentParser(description="R198 夜间维护编排（收网→重试→备份→轮转→全量自检）")
     ap.add_argument("--dry-run", action="store_true",
                     help="只打印计划并生成报告框架，不执行任何步骤")
     ap.add_argument("--backup-keep", type=int, default=10,
@@ -174,7 +197,7 @@ def main() -> int:
     ap.add_argument("--enrich-limit", type=int, default=30,
                     help="待补队列本轮最多重试条数")
     ap.add_argument("--skip", nargs="*", default=[],
-                    choices=["collect", "enrich_retry", "backup", "rotate"],
+                    choices=["collect", "enrich_retry", "backup", "rotate", "selfcheck"],
                     help="跳过指定步骤")
     ap.add_argument("--install-task", action="store_true",
                     help="打印 Windows 任务计划程序注册命令（不改系统）")

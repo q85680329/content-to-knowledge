@@ -13,7 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core.store import SCHEMA_VERSION, connect  # noqa: E402
+from core.store import PERF_INDEXES, SCHEMA_VERSION, connect  # noqa: E402
 
 NEEDED = {
     "items": ("play_urls", "play_urls_at", "keyframe_status",
@@ -90,3 +90,70 @@ def test_fresh_db_accepts_upsert_without_manual_alter(tmp_path: Path):
         assert c.execute("select title from items where uid='web:1'").fetchone()[0] == "新库可写"
     finally:
         c.close()
+
+# ---------------------------------------------------------------------------
+# E5（2026-12-16）：热路径覆盖索引。
+# selfcheck 曾慢到 25~35 分钟、守护自检 180s 超时形同虚设——根因是三个
+# count 查询走非覆盖索引、回表读 WPS 巨型 blob。锁住索引在三种库形态都在。
+def _indexes(path: Path) -> set[str]:
+    c = sqlite3.connect(path)
+    names = {r[0] for r in c.execute(
+        "select name from sqlite_master where type='index'")}
+    c.close()
+    return names
+
+
+def test_fresh_db_gets_perf_indexes(tmp_path: Path):
+    """全新库 connect() 后四条覆盖索引自动就位（幂等自愈路径）。"""
+    db = tmp_path / "perf.sqlite3"
+    with connect(db):
+        pass
+    names = _indexes(db)
+    for name, *_ in PERF_INDEXES:
+        assert name in names, f"新库缺覆盖索引 {name}"
+
+
+def test_perf_indexes_are_idempotent(tmp_path: Path):
+    """重复 connect() 不报错、不重复建（create index if not exists）。"""
+    db = tmp_path / "idem.sqlite3"
+    for _ in range(3):
+        with connect(db):
+            pass
+    names = _indexes(db)
+    assert all(name in names for name, *_ in PERF_INDEXES)
+
+
+def test_perf_indexes_cover_hot_count_queries(tmp_path: Path):
+    """覆盖索引确实改变查询计划：halluc/polish count 不再回表读正文 blob。
+
+    用一张带大 text 列的表复现 WPS 病根——若索引不覆盖，SQLite 会
+    SCAN 表并把巨型 text 读出来；覆盖索引下 EXPLAIN 应显示 USING COVERING INDEX。
+    """
+    db = tmp_path / "plan.sqlite3"
+    with connect(db) as conn:
+        conn.execute("insert into transcripts (uid, text, chars, status, "
+                     "halluc_status, polish_status) values "
+                     "('x:1', ?, 100, 'ok', '', 'not_requested')",
+                     ("短语" * 5000,))
+    c = sqlite3.connect(db)
+    plan = [r[-1] for r in c.execute(
+        "explain query plan select count(*) from transcripts "
+        "where status='ok' and chars>0 "
+        "and (halluc_status='' or halluc_status is null)")]
+    c.close()
+    assert any("idx_th_count_cover" in p and "COVERING" in p for p in plan), plan
+
+
+def test_perf_indexes_skip_missing_columns(tmp_path: Path):
+    """老库缺列时 ensure_perf_indexes 跳过而不抛错（自愈、不阻塞主流程）。"""
+    db = tmp_path / "old.sqlite3"
+    c = sqlite3.connect(db)
+    c.execute("create table transcripts (uid text primary key, status text)")
+    c.execute("create table summaries (uid text primary key, status text)")
+    c.commit()
+    c.close()
+    # 缺 halluc_status/chars/needs_rewrite 等列 → 全部跳过，不抛异常
+    with connect(db):
+        pass
+    names = _indexes(db)
+    assert "idx_th_count_cover" not in names  # 缺列时不硬建

@@ -112,12 +112,40 @@ from .shopping_filter import classify_reason
 #   作品名；② _game_signal ③ 作品名仅在正文命中（标题/标签没有）时必须
 #   同时有玩法词才兜底——正文是 ASR/OCR 产物，幻觉伪词/歌词都可能撞名。
 #   实切结果见 docs/decision-policy.md §4.4。
-POLICY_VERSION = "a17-form-8"
+# a17-form-9（2026-12-18）：用户主动导入豁免（修 P9 弃权层真缺陷）。
+# 导入侧（ingest_generic / bilibili_import）写 keep_reason='用户主动导入，
+# 跳过抖音价值过滤' 并直接 keep，但判定链没有对应豁免分支，又用
+# classify_reason() 的软推销词把这些条目重新判掉一次。
+# 实测后果（生产库核查）：全库 PROMO_SOFT 92 条中 **76 条是误判**，
+# 真·抖音带货条目只有 16 条；误伤最重的是用户自己的业务数据——大连办事处
+# 考核细则 / 稽查费用明细 / 活动执行分配 / 经销商出库清单 / 销售进度表等
+# 75 条 WPS 全停在弃权层（不进主卷 = 检索不到）。
+# 根因：这些词出现在**公司内部促销费用核销单**里（「团购/折扣/特价/秒杀」
+# 是费用科目，不是带货话术）。
+# 改法：keep_reason 含「用户主动导入」时**跳过推销门**（硬推销也跳：用户
+# 自己导入的东西，没有"该不该进卷"的疑问），证据门与游戏门照旧。
+# 实切：1711 条用户导入条目中恰好 76 条 review/hold→core/keep，其余零变动。
+# 详见 docs/decision-policy.md §4.5。
+# a17-form-10（2026-12-18）：素材层出口去掉「必须无知识信号」这个必要条件。
+#   起因：R241 修了三个 OCR **解析**口径 bug（关键帧单行多段漏分段 / 机械回溯
+#   的版本号边界 / 纯英文标签被过滤），画面文字证据随之变准——这本是好事，
+#   却连带踩出判定链的一个老缺口：
+#   ④ 出口写成 `not knowledge and has_media and not _has_displayable_text(...)`，
+#   关键词表只有 30 个词，说唱混音条目的画面文字里偶然出现「混响」「delay」
+#   「效果器」，歌单条目出现「字幕」——命中一个词就否决素材层出口，条目掉到
+#   ⑤ 的弃权卷。实测 3 条（说唱混音 / King Von 歌单 / 40 分钟歌单）随 R241
+#   从 asset/keep 掉进 review/hold：**既白占人工复核名额**（队列 +3），
+#   又把「有图可看但读不出文字」的展示类从素材层挪进弃权层。
+#   改法：与 ① 出口同源——**读不出足够文字**（口播 <40 且非图片，或图片
+#   OCR <200）就是素材层，与有没有命中关键词无关。关键词只在**文字量充足**
+#   时用来区分「真讲知识」与「只是展示」。
+#   详见 docs/decision-policy.md §4.6。
+POLICY_VERSION = "a17-form-10"
 POLICY_VERSION_FORM = POLICY_VERSION   # 形态口径就是生产口径，不再两套并存
 # 历史版本只为校验存量行（validate_decision / 审计回溯用），不参与判定。
 LEGACY_POLICY_VERSIONS: tuple[str, ...] = (
-    "a17-form-7", "a17-form-6", "a17-form-5", "a17-form-4", "a17-form-3",
-    "a17-form-2", "a17-shadow-1")
+    "a17-form-8", "a17-form-7", "a17-form-6", "a17-form-5", "a17-form-4",
+    "a17-form-3", "a17-form-2", "a17-shadow-1")
 KNOWN_POLICY_VERSIONS: tuple[str, ...] = (POLICY_VERSION, *LEGACY_POLICY_VERSIONS)
 
 # —— 分层（回答「进哪一层」，不回答「是什么/归哪」）——
@@ -220,6 +248,49 @@ TUNING_WORDS = (
 LEGACY_GAME_MARKERS = (
     "规则:游戏", "游戏内容", "游戏领域内容", "游戏实况", "游戏推荐",
 )
+
+# ---------------------------------------------------------------------------
+# 用户主动导入豁免（2026-12-18 修 P9 弃权层真缺陷）
+# ---------------------------------------------------------------------------
+#
+# 背景：`scripts/ingest_generic.py` 与 `scripts/bilibili_import.py` 导入时
+# 直接写 `keep_status='keep', keep_score=10, keep_reason='用户主动导入，
+# 跳过抖音价值过滤'`——**导入侧本来就跳过了抖音价值过滤**。
+# 但判定链（`_decide`）读的是同一个 `keep_reason`，却没有对应的豁免分支，
+# 于是这些条目又被 `classify_reason()` 的软推销词重新判掉。
+#
+# 实测后果（2026-12-18 现场核查生产库）：
+#   全库 PROMO_SOFT 92 条，其中 **76 条是误判**（keep_reason=用户主动导入），
+#   真·抖音带货条目只有 16 条。误判词分布：团购 53 / 折扣 9 / 特价 8 /
+#   秒杀 3 / 扣1 2 / 私信我 1。
+#
+# 根因：这些词出现在**公司内部促销费用核销单**里（「活动买赠/团购费用/
+# 折扣核销/特价促销」），是业务术语，不是带货话术。
+# 被误伤最重的是用户自己的业务数据：大连办事处考核细则、稽查费用明细、
+# 活动执行分配、经销商出库清单、销售进度表、终端评分标准——共 75 条 WPS，
+# 全部停在弃权层（不进主卷 = 检索不到）。
+#
+# 修法：判定链认下导入侧已写的这条豁免——`keep_reason` 含本标记时，
+# **推销门整体跳过**（硬推销也跳：用户自己导入的东西，没有"该不该进卷"
+# 的疑问），直接按证据与知识信号定层。
+#
+# 为什么用 keep_reason 文本而不是 source 前缀：两者在全库 1711 条上
+# **完全等价**（A∩B=1711、A\B=0、B\A=0），但 keep_reason 是导入侧显式
+# 写下的**意图**，语义更准，且与 `LEGACY_GAME_MARKERS` 的既有做法一致
+# （同一字段、同一文本匹配范式）。
+#
+# 写入方只有两处（ingest_generic / bilibili_import），都在导入时写同一个
+# 字面量；本常量是判定侧唯一的读取点。
+USER_IMPORT_MARKER = "用户主动导入"
+
+
+def is_user_imported(keep_reason: str) -> bool:
+    """这条是不是用户自己导入的（导入侧已声明跳过抖音价值过滤）。
+
+    与导入侧写入的 ``keep_reason`` 字面量对齐——**唯一来源**是
+    ``core.decision_policy.USER_IMPORT_MARKER``，导入脚本引用它。
+    """
+    return USER_IMPORT_MARKER in (keep_reason or "")
 
 
 @dataclass(frozen=True)
@@ -445,6 +516,17 @@ def _decide(row: Any, *, form_aware: bool, display_gate: bool = True) -> Decisio
     knowledge = _has_knowledge_signal(src, ocr)
     tuning = _has_tuning_signal(src, ocr)
 
+    # 用户主动导入豁免（2026-12-18）：导入侧已声明「跳过抖音价值过滤」，
+    # 判定链必须认下同一条声明，否则同一批内容被打两遍——
+    # 实测 76 条用户自己的业务数据（大连办事处考核/稽查费用/活动执行/
+    # 经销商出库等）因「团购/折扣/特价/秒杀」这些**核销单里的业务术语**
+    # 被判 PROMO_SOFT 而停在弃权层（不进主卷 = 检索不到）。
+    # 豁免只跳推销门，**证据门与游戏门照旧**：没证据的照样弃权，
+    # 游戏玩法照样排除。
+    _user_imported = is_user_imported(legacy_reason)
+    if _user_imported:
+        promo = ""
+
     # ⓪ 弹奏演示类拍板（a17-form-6，2026-12-11）：乐器弹奏/演示视频进主卷
     #    主列表，无论有没有可核验正文——知识在手上不在嘴上，这正是用户收藏
     #    这批内容的目的。不碰证据口径：无可核验正文的进主卷后由卷层降级
@@ -519,6 +601,20 @@ def _decide(row: Any, *, form_aware: bool, display_gate: bool = True) -> Decisio
     #    可看但读不出文字」，所以必须用真实文字量兜底，不能只看关键词。
     #    只在 `form_aware=True` 生效。`False` 是 a17-shadow-1 的历史分支，
     #    已不是生产口径（2026-12-08 转正），只为回滚保留。
+    #
+    #    【2026-12-18 R241 踩坑记录】曾试把 `not knowledge` 从必要条件里去掉
+    #    （改成 `not knowledge or not _has_displayable_text(...)`），想救那 3 条
+    #    误入弃权层的说唱/歌单条目——**dry-run 直接打出 192 条 core/keep →
+    #    asset/keep**：图文类条目（图片 OCR 有效字 40~199 的「空当区」）本来靠
+    #    `not knowledge` 这个必要条件留在主卷，一旦去掉就整批掉进素材层
+    #    （素材层不进主卷 = 静默消失，正是 12-08 修过的坑，反向重犯）。
+    #    结论：**关键词命中与否不能用来判素材层**；出口条件必须窄。
+    #
+    #    【2026-12-18 R241 再踩一次】试过把「读不出足够文字」提到关键词之上
+    #    （`not knowledge or not _has_displayable_text(...)`）→ 192 条掉出主卷；
+    #    收窄到只对**视频**放宽（`_video_display`）→ 仍有 49 条 core/keep →
+    #    asset/keep。两次都伤主卷，说明「口播不足」不能当素材层的判据：
+    #    真正能区分的是**模型有没有判低价值**（见 ⑤ 的 R241 补）。
     if not knowledge and has_media and not _has_displayable_text(
             form_aware, speech_chars, ocr_chars, is_image):
         return mk(LAYER_ASSET, STATUS_KEEP, (R_DISPLAY_ONLY,))
@@ -532,6 +628,19 @@ def _decide(row: Any, *, form_aware: bool, display_gate: bool = True) -> Decisio
     #    旧口径把两种情况都写成 `UNEXPLAINED_LEGACY_DROP`（「无排除依据」），
     #    与被模型明确否掉的事实不符，复核时看不出该不该救。
     if legacy == "drop":
+        # 【2026-12-18 R241 补】模型判低价值 + **读不出足够文字** + 有媒体
+        # → 素材层，而不是弃权待裁定。
+        # 起因：这 3 条说唱/歌单条目（说唱混音演示 / King Von 歌单 /
+        # 40 分钟歌单）随 R241 的 OCR 解析修复有了 20~123 字画面文字，
+        # 于是不再走 ① 的「证据不足 → 素材层」出口，落到 ⑤ 被判弃权——
+        # **证据变多反而让条目从素材层掉进弃权层**：既白占人工复核名额
+        # （队列 +3），又把「有图可看但读不出文字」的展示类挪了层。
+        # 判据用「模型判低价值」而不是「口播不足」：前者是**价值判断**
+        # （这批内容本来就没知识价值，放弃权层只是让人白看），后者会误伤
+        # 49 条「口播少但确有知识」的条目（两次 dry-run 实测，见上）。
+        if has_media and not _has_displayable_text(form_aware, speech_chars,
+                                                    ocr_chars, is_image):
+            return mk(LAYER_ASSET, STATUS_KEEP, (R_DISPLAY_ONLY,))
         return mk(LAYER_REVIEW, STATUS_HOLD, (R_LLM_LOW_VALUE,))
 
     # ⑥ 其余：有可消化知识 → 正式卷。

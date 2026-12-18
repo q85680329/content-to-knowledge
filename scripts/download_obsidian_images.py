@@ -25,19 +25,24 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # R203：与 build_obsidian.resolve_vault 同源——config.json inputs.vault 是唯一默认，
 # 环境变量仅作临时覆盖，避免「笔记写进 F:\Obsidian仓库、图片下到项目内旧 vault」的分叉。
+# R243：删掉静默 fallback——读不到 config 直接报错，不退回项目内旧目录。
 def resolve_vault() -> Path:
     import json
     env = os.environ.get("OBSIDIAN_VAULT")
     if env:
         return Path(env)
+    cfg_path = ROOT / "config" / "config.json"
     try:
-        cfg = json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
-        vault = (cfg.get("inputs") or {}).get("vault")
-        if vault:
-            return Path(vault)
-    except (OSError, ValueError):
-        pass
-    return ROOT / "obsidian-vault"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"读不到 vault 配置 {cfg_path}：{exc}。vault 根目录唯一来源是 "
+            f"config.json -> inputs.vault，不再静默退回项目内旧目录。"
+        ) from exc
+    vault = (cfg.get("inputs") or {}).get("vault")
+    if not vault:
+        raise RuntimeError(f"{cfg_path} 里没有 inputs.vault，vault 根目录无法确定。")
+    return Path(vault)
 
 
 VAULT = resolve_vault()

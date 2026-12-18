@@ -29,15 +29,16 @@ def main() -> int:
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
-        "select uid, native_id, text, halluc_status, halluc_note from transcripts"
-        " where status='ok' and text != ''"
+        "select t.uid, t.native_id, t.text, t.halluc_status, t.halluc_note, i.platform"
+        " from transcripts t join items i on i.uid = t.uid"
+        " where t.status='ok' and t.text != ''"
     ).fetchall()
 
     changes = []
     skipped: list[tuple[str, str]] = []
     skipped_reviewed = 0
     for r in rows:
-        res = detect_text(r["text"] or "")
+        res = detect_text(r["text"] or "", r["platform"])
         old = (r["halluc_status"] or "").strip()
         if old == res.status:
             continue

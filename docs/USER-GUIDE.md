@@ -325,12 +325,12 @@ python scripts\check_toolchain.py --verbose
 | 转录报模型下载失败 | 网络 / 磁盘 | 检查 `models/` 空间，或设 `HF_ENDPOINT=https://hf-mirror.com` |
 | 关键帧抽不出来 | 没有 ffmpeg | `winget install Gyan.FFmpeg` 后重开终端 |
 
-## 九、夜间维护（R198：一键收网+重试+备份+轮转）
+## 九、夜间维护（R198：一键收网+重试+备份+轮转+全量自检）
 
 每天开机后（或睡前）跑一条命令，整条维护链自动走完：
 
 ```bash
-python scripts/nightly_maintenance.py                 # 四步全跑（轮转只预览）
+python scripts/nightly_maintenance.py                 # 五步全跑（轮转只预览）
 python scripts/nightly_maintenance.py --dry-run       # 只看计划不执行
 python scripts/nightly_maintenance.py --install-task  # 打印挂 Windows 开机自启的命令
 ```
@@ -343,10 +343,26 @@ python scripts/nightly_maintenance.py --install-task  # 打印挂 Windows 开机
 | enrich_retry | 待补重试 | 补抓失败正文重试一批（默认 30 条，指数退避） |
 | backup | 数据库快照 | 在线备份 + integrity 校验，保留至少 10 份 |
 | rotate | 备份轮转 | **默认只列出会删谁**；真删必须加 `--rotate-apply` |
+| selfcheck | 全量自检 | 只读，跑 selfcheck.py 全量守卫（A~W）。守护每轮只跑 `--fast`，静态项靠这里兜底；失败只记报告、不拦备份。**R224/F5 签名缓存**：源码+库结构未变且上次全绿时秒级复用结论（日志有「[F5] 签名缓存命中」），不再每次登录都烧 18 分钟；要强制真跑用 `selfcheck.py --force` |
 
 报告落在 `output/nightly-report-<时刻>.md` 和 `output/nightly-latest.json`，
 手机/控制台随时可查。安全：编排层自身不删任何文件；轮转真删走 backup_guard
 （自带保留规则：最近 N 份 + 每周锚点 + 意图标记 + 最老一份）。
+`--skip selfcheck` 可在紧急排障时跳过这一步；签名未变时全量自检秒级返回，
+真跑（源码/库结构变化或首次）约 16~18 分钟。
+
+自检单独点名重跑（R224 阶段 2，改一处想只验一组时用 `--only`，不污染全绿缓存）：
+
+```bash
+python scripts/selfcheck.py --only A,W       # 只跑口径一致性 + 嵌套测试套件
+python scripts/selfcheck.py --only F5        # 只验签名缓存守卫
+python scripts/selfcheck.py --force          # 忽略缓存真跑全量并刷新签名
+python scripts/selfcheck.py --fast         # 守护专用快模式（A+B+E，~1 分钟）
+```
+
+可用组：A口径 B状态 C数值 D交付 E互斥 F转录 G质检 H排版 I编译 J闸门 K卫生
+L新鲜度 M终态 N分流 O静默 P-OCR Q闸门/A17/A18 R分档 S忠实度 T幻觉 U冲突
+V渲染 W嵌套测试 F5缓存。不带 `--only` 时行为完全不变（全量或 `--fast`）。
 
 ## 十、Obsidian 收件箱与手机速存（R200）
 

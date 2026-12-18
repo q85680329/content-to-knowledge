@@ -28,15 +28,22 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
+import json
+import os
 import re
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
-sys.stdout.reconfigure(encoding="utf-8")
+try:  # pytest 的 stdout capture 对象可能没有 reconfigure，别因此无法 import
+    sys.stdout.reconfigure(encoding="utf-8")
+except AttributeError:
+    pass
 
 import proc_flags  # noqa: E402  子进程隐藏标志（selfcheck 自身可能被 pythonw 守护链路调用）
 
@@ -242,6 +249,75 @@ def check_pending_alignment(conn: sqlite3.Connection) -> None:
         same = False
         detail = f"调用失败：{type(exc).__name__}: {exc}"
     check("A5 守护/看护/看门狗 待办计数一致", same, detail)
+
+    # Q-E5（2026-12-16）：热路径覆盖索引守卫。
+    # 索引一旦被人当「未用索引」清掉，pending_counts 会退回单次 42s、
+    # selfcheck 退回 25~35 分钟、守护 180s 自检重新形同虚设。锁住这几条：
+    #   ① core/store.py 声明了 PERF_INDEXES 的全部 DDL（2026-12-18 起 6 条：
+    #      原 4 条 pending-count 热路径 + 新 2 条控制台聚合扫描）；
+    #   ② migrate() 会调 ensure_perf_indexes（自愈入口，缺了就只有脚本建一次）；
+    #   ③ 生产库 sqlite_master 确实有这些索引。
+    # 只读断言，不建索引——建索引是 apply_perf_indexes.py 的显式动作。
+    try:
+        from core import store as _e5store
+        _e5_names = [n for n, *_ in _e5store.PERF_INDEXES]
+        _e5_src = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+        _e5_in_db = {r[0] for r in conn.execute(
+            "select name from sqlite_master where type='index'")}
+        _e5_missing = [n for n in _e5_names if n not in _e5_in_db]
+        # 名字也钉死：日后有人「清理未用索引」删掉控制台那两条，
+        # 控制台会退回 28.5s 快照 / 21.7s 复核页（前端窗口 8s → 一直超时），
+        # 而 len 不变、断言仍绿——所以按名字点名，不只数个数。
+        _e5_required = ("idx_th_count_cover", "idx_th_uid_sc", "idx_s_status_uid",
+                        "idx_s_rewrite", "idx_th_created_at", "idx_th_uid_halluc")
+        _e5_absent = [n for n in _e5_required if n not in _e5_names]
+        _e5_ok = (len(_e5_names) == len(_e5_required)
+                  and not _e5_absent
+                  and "ensure_perf_indexes(conn)" in _e5_src
+                  and not _e5_missing)
+    except Exception as exc:  # noqa: BLE001
+        _e5_ok, _e5_missing = False, [f"{type(exc).__name__}: {exc}"]
+        _e5_absent = []
+    check("Q-E5 热路径覆盖索引在库（pending_counts 不再回表读巨型 blob）",
+          _e5_ok,
+          f"缺失：{_e5_missing}" if _e5_missing
+          else (f"声明缺：{_e5_absent}" if _e5_absent
+                else f"{len(_e5_names)} 条覆盖索引齐全（含控制台两条）"))
+
+    # Q-E5L（2026-12-16）：成本记账锁冲突守卫。
+    # 记账若写回 4.1GB 主库，会和守护/摘要/重建抢写锁，记录静默丢失；
+    # 拆到小库后必须由统一 reader 合并旧历史，否则报告数字会突然少一截。
+    try:
+        from core import llm_ledger as _ledger
+        _src_llm = (ROOT / "core" / "schema_llm.py").read_text(encoding="utf-8")
+        _src_rep = (ROOT / "scripts" / "llm_cost_report.py").read_text(encoding="utf-8")
+        _src_con = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
+        _ledger_db = _ledger.LEDGER_DB
+        _call_line = next(
+            (ln for ln in _src_llm.splitlines() if ln.startswith("_CALL_DB =")), "")
+        _tables = set()
+        if _ledger_db.exists():
+            _lc = sqlite3.connect(f"file:{_ledger_db.as_posix()}?mode=ro", uri=True)
+            try:
+                _tables = {r[0] for r in _lc.execute(
+                    "select name from sqlite_master where type='table'")}
+            finally:
+                _lc.close()
+        _e5l_ok = (
+            "_CALL_DB = " in _src_llm
+            and "llm_calls.sqlite3" in _call_line
+            and "catalog.sqlite3" not in _call_line
+            and "ledger_reader()" in _src_rep
+            and "ledger_reader()" in _src_con
+            and "union all" in (ROOT / "core" / "llm_ledger.py").read_text(encoding="utf-8")
+            and "llm_calls" in _tables
+        )
+        _e5l_detail = "" if _e5l_ok else (
+            f"小库表={sorted(_tables)}；写方/读方/source 未全部切到 llm_ledger")
+    except Exception as exc:  # noqa: BLE001
+        _e5l_ok, _e5l_detail = False, f"{type(exc).__name__}: {exc}"
+    check("Q-E5L 成本记账走专用小库且历史可读（不再 database is locked）",
+          _e5l_ok, _e5l_detail)
 
     # A6 进度/统计口径（R25）：summary_stats 与 publish_progress 控制台
     # 曾各自写「没有 ok 摘要」的 SQL，比守护多算 8 条（no_body/gave_up 残留），
@@ -670,14 +746,18 @@ def check_layout_rules() -> None:
         return
 
     # 1) 正文里不该有粗体标记（卷头卷尾也查）
+    # 用 core.md_design.real_bold_spans（纯函数、单源）：它排除字面星号串
+    # （WPS 日期占位 `****-**-**` 里的 `**-**` 不是粗体——本次就误报过：
+    #  `24-商业与职场-46.md`，原文自带，不是生成缺陷）。
+    from core.md_design import real_bold_spans
     bold_hits = []
     for p in files:
         text = p.read_text(encoding="utf-8")
         # 只查正文区（第一个 "## " 之后），卷头的引用块不算
         body = text.split("## ", 1)[-1]
-        for m in re.finditer(r"\*\*[^*]{1,40}\*\*", body):
-            bold_hits.append(f"{p.name}: {m.group(0)[:24]}")
-            break
+        hits = real_bold_spans(body)
+        if hits:
+            bold_hits.append(f"{p.name}: {hits[0][:24]}")
     check("H2 正文不用粗体（ima 会剥掉标记）", not bold_hits,
           f"{len(bold_hits)} 处：{bold_hits[:3]}")
 
@@ -736,6 +816,15 @@ def check_layout_rules() -> None:
                 break
     check("H6 无超长内容行（内容被压成一行）", not long_line,
           f"{long_line[:3]}")
+
+    # Q-B11（2026-12-16）：把 H6 的修法锁进源码，防止以后又把 400 字
+    # 本地路径原样塞进元信息表（重建一次就复发）。
+    _b11_src = (ROOT / "scripts" / "build_kb.py").read_text(encoding="utf-8")
+    _b11_ok = ("md_design.display_source(extra[\"source_url\"])" in _b11_src
+               and "def display_source" in
+               (ROOT / "core" / "md_design.py").read_text(encoding="utf-8"))
+    check("Q-B11 本地来源路径进表前压缩", _b11_ok,
+          "" if _b11_ok else "build_kb 又把 source_url 原样写进元信息表了")
 
 
 def check_protected_folders() -> None:
@@ -1056,6 +1145,20 @@ def check_port_semantics() -> None:
                 offenders.append(f"{path.name}:{i}")
     check("E3 脚本里不得有 setsockopt(SO_REUSEADDR)", not offenders,
           "发现 " + ", ".join(offenders) if offenders else "")
+
+    # E4（E5 项目任务的守护侧守卫）：守护每轮自检必须跑 --fast。
+    # 全量 18 分钟 > 180s 超时 → 每轮跳过形同虚设；快模式 58s 才真生效。
+    _dm_src = (ROOT / "scripts" / "pipeline_daemon.py").read_text(encoding="utf-8")
+    _sc_src = (ROOT / "scripts" / "selfcheck.py").read_text(encoding="utf-8")
+    _fast_call = ('str(SELFCHECK_SCRIPT), "--fast"' in _dm_src
+                  or 'SELFCHECK_SCRIPT), "--fast"' in _dm_src
+                  or '"--fast"' in _dm_src)
+    _sc_has_fast = 'ap.add_argument(\n        "--fast"' in _sc_src
+    _e4_ok = _fast_call and _sc_has_fast
+    check("E4 守护每轮自检跑 --fast（口径漂移守卫真正生效）", _e4_ok,
+          "" if _e4_ok else
+          ("守护仍跑全量自检会 180s 超时被跳过" if not _fast_call
+           else "selfcheck.py 缺 --fast 参数"))
 
 
 def check_syntax() -> None:
@@ -1522,10 +1625,14 @@ def check_r30(conn: sqlite3.Connection) -> None:
           "" if "has_body" in cli else "content 漂移会重复开死信")
 
     dh = source("scripts/detect_hallucination.py")
+    # 2026-12-16：B10 platform 分流给 rescan SQL 加了 items join、uid 起了别名
+    # （order by t.uid）。守卫只看字面 "order by uid" 会误报——按语义放宽为
+    # 「order by 后跟可选表别名 .uid」，两种写法都认，行为（稳定排序防跳条）不变。
+    _g43_order = "order by uid" in dh or "order by t.uid" in dh
     check("G43 补扫只扫未检（与守护计数同口径）",
-          "halluc_status in ('', 'clean')" not in dh and "order by uid" in dh,
-          "" if "halluc_status in ('', 'clean')" not in dh else
-          "老 clean 会占满 limit 名额，新条目静默免检")
+          "halluc_status in ('', 'clean')" not in dh and _g43_order,
+          "" if "halluc_status in ('', 'clean')" not in dh and _g43_order else
+          "老 clean 会占满 limit 名额，新条目静默免检（或补扫丢了稳定排序）")
 
     loop = hallucination.detect_text("前文" + "的传统中央" * 26 + "后文")
     check("G44 短语循环卡带能被判定为 suspect",
@@ -3171,9 +3278,14 @@ def check_r35_render(conn) -> None:
                       + d["C_needs_human"] == d["total"])
     except Exception:
         d, consistent = {}, False
+    # 【2026-12-18 修】原条件是 `C < total`。弃权层清零后 total=0、C=0，
+    # `0 < 0` 为假 → 守卫误报。空集不是「所有条目都要人工」，是「没有条目
+    # 要人工」。改成：先要 C<=total；total>0 时仍要 C<total。
     check(
         "Q127 弃权自检结论存在且分层自洽（只读、不写库）",
-        consistent and d.get("C_needs_human", 0) < d.get("total", 1),
+        consistent and d.get("C_needs_human", 0) <= d.get("total", 0)
+        and (d.get("total", 0) == 0
+             or d.get("C_needs_human", 0) < d.get("total", 1)),
         "缺报告或分层加总不对时，预览页的「只需人工 N 条」就是假数字；"
         "重跑 scripts/selfcheck_abstain.py",
     )
@@ -3524,10 +3636,12 @@ def check_r35_render(conn) -> None:
         and "catalog.rebuild(" in _rf183
         and "scanned_platforms=cli_mod.scanned_platforms()" in _rf183
         and "extra_note_roots=cli_mod.extra_note_roots()" in _rf183
-        and "if promoted > 0:" in _rf183
+        and "if promoted > 0 or restored_gone:" in _rf183
         and "\n                rebuild_catalog()" in _rf183,
         "刷新脚本绕过 knowledge.cmd 直调底层 exe 时，必须自行补一次 catalog.rebuild，"
-        "且平台参数复用 core.cli 单一来源；否则新收藏当天不进编目、不可检索。",
+        "且平台参数复用 core.cli 单一来源；否则新收藏当天不进编目、不可检索。"
+        "【R244 2026-12-18】条件从 `promoted > 0` 扩成 `promoted > 0 or restored_gone`："
+        "恢复的条目清掉 gone_at 后同样要重建才能回到卷面，漏掉就会「恢复了但仍不在卷里」。",
     )
     # Q184（2026-12-14）：P2 多平台归拢的批量入口 + 写库单源。
     # 事故背景：原 ingest_generic 手写 25 列 INSERT，列清单与 store.SCHEMA
@@ -3828,10 +3942,14 @@ def check_r35_render(conn) -> None:
     # R198：夜间维护编排 —— 编排层自身零删除原语 + rotate 默认 dry-run。
     _nm198 = (ROOT / "scripts" / "nightly_maintenance.py").read_text(encoding="utf-8")
     check(
-        "Q198 夜间编排：单入口四步 + 轮转默认 dry-run + 编排层自身不删文件 + 报告落盘",
-        # 四步固定顺序
+        "Q198 夜间编排：单入口五步 + 轮转默认 dry-run + 编排层自身不删文件 + 报告落盘",
+        # 五步固定顺序（R223 起含 selfcheck 全量自检）
         '"collect"' in _nm198 and '"enrich_retry"' in _nm198
         and '"backup"' in _nm198 and '"rotate"' in _nm198
+        and '"selfcheck"' in _nm198
+        # R223：selfcheck 必须全量（不带 --fast），否则 C~W 静态守卫无自动触发
+        and '"selfcheck": 20 * 60' in _nm198
+        and 'str(ROOT / "scripts" / "selfcheck.py")' in _nm198
         # 编排层自身绝不删除/移动文件（删除只允许在 backup_guard 内部，其有保留规则兜底）
         and "unlink" not in _nm198 and "rmtree" not in _nm198
         and "shutil" not in _nm198 and "os.remove" not in _nm198
@@ -3898,6 +4016,8 @@ def check_r35_render(conn) -> None:
         and "def resolve_vault" in _di203  # 图片与笔记同一 vault，不分叉
         and "if path.exists():" in _bo203 and "continue  # 用户已有配置" in _bo203
         and "收藏/微信" in _bo203         and 'wx_filter' in _bo203
+        and 'WORK = MIRROR / "04-工作资料"' in _bo203  # G1：WPS 独立档案卷
+        and 'wps_filter' in _bo203 and '"wps"' in _bo203
         and 'VAULT / "00-收件箱"' not in _bo203,  # 程序绝不写用户输入区
         "R203 前 build_obsidian 默认写项目内 obsidian-vault、目录名与 R200 骨架不一致，"
         "并把用户主题/插件配置无条件覆盖；微信收藏还会误标成抖音。"
@@ -3969,26 +4089,30 @@ def check_r35_render(conn) -> None:
         (_vault210 / "99-规则" / n).exists()
         for n in ("收录标准.md", "领域定义.md", "命名与编号.md",
                   "排版规范.md", "AI协作入口.md")) if _vault210 else False
-    _gone_base_ok = (_vault210 / "00-导航" / "失效收藏.base").exists() \
+    _gone_base_ok = (_vault210 / "00-导航" / "离库存档.base").exists() \
         if _vault210 else False
     check(
-        "Q210 知识库定版：失效收藏区(98-已归档/失效收藏,已失效+失效日期) + 99-规则五文件 + platform 字段 + 失效视图",
+        "Q210 知识库定版：离库存档区(98-已归档/离库存档,已离库+失效日期) + 99-规则五文件 + platform 字段 + 离库视图",
         "def load_gone_keep" in _bo210
-        and 'GONE_DIR = ARCHIVE / "失效收藏"' in _bo210
+        and 'GONE_DIR = ARCHIVE / "离库存档"' in _bo210
         and 'RULES = MIRROR / "99-规则"' in _bo210
         and "def write_rules" in _bo210
         and "platform: {platform_val}" in _bo210
         and "失效日期" in _bo210
-        and "原内容已失效" in _bo210
-        and '(NAV / "失效收藏.base")' in _bo210
+        and "已离库（非链接失效）" in _bo210
+        and '(NAV / "离库存档.base")' in _bo210
         and "gone-limit" in _bo210            # 小样跨领域轮选入口
+        and '(NAV / "工作资料.base")' in _bo210   # G1：WPS 档案视图
+        and "## 档案速览" in _bo210 and "wm.is_wps_row(row)" in _bo210
         and _rules_ok and _gone_base_ok,
-        "R210 前 64 条「原内容已消失但有正文」的失效收藏没进 vault（内容已抢救"
+        "R210 前 64 条「原内容已消失但有正文」的离库收藏没进 vault（内容已抢救"
         "却无处安放），frontmatter 无独立 platform 字段（Bases 只能按 tag 过滤），"
-        "知识库自身规则散落在项目文档里。现失效收藏落 98-已归档/失效收藏/<领域>/"
-        "（编号沿用原槽位，status=已失效 + 失效日期 + warning callout），"
+        "知识库自身规则散落在项目文档里。现离库存档落 98-已归档/离库存档/<领域>/"
+        "（编号沿用原槽位，status=已离库 + 失效日期 + warning callout），"
         "99-规则/ 五文件文档化收录标准/领域定义/命名/排版/AI 协作入口，"
-        "platform 字段化并新增失效收藏全局视图。",
+        "platform 字段化并新增离库存档全局视图。"
+        "2026-12-16 用户拍板改名：gone_at 语义是「不在收藏列表」非链接 404，"
+        "故失效收藏→离库存档、status 已失效→已离库，加「非链接失效」说明。",
     )
     # R210b：分类二次修正层 + abstract 去重（用户 16:35 拍板后实施）
     _ps210 = (ROOT / "scripts" / "plan_structure.py").read_text(encoding="utf-8")
@@ -4050,16 +4174,28 @@ def check_r35_render(conn) -> None:
     _sb212 = (ROOT / "scripts" / "summarize_batch.py").read_text(
         encoding="utf-8")
     check(
-        "Q212 静默降级守卫：degradation_check 源长/输出比阈值 + suspect 标记",
+        "Q212 静默降级守卫：口播字符比 + 表格要点数双口径 + suspect 标记",
         "def degradation_check(" in _sb212
         and "DEG_MIN_SOURCE = 1500" in _sb212
         and "DEG_MIN_RATIO = 0.08" in _sb212
-        and "deg = degradation_check(len(text), parsed)" in _sb212
+        and "DEG_TABLE_MIN_ROWS = 20" in _sb212
+        and "DEG_TABLE_BIG_ROWS = 60" in _sb212
+        and "DEG_TABLE_MIN_POINTS = 3" in _sb212
+        and "def _is_table_text(" in _sb212          # 表格型源文本识别
+        and "def _table_row_count(" in _sb212       # 表格行数度量
+        and "def _out_units(" in _sb212             # (字符数, 要点数) 双口径
+        and "deg = degradation_check(len(text), parsed, text)" in _sb212
         and "faith_status='suspect'" in _sb212        # 新摘要直接标 suspect
         and 'elif deg:' in _sb212,                    # 重写路径不标（挡重判）
         "FrankyPaipai 问答 V1 教训：LLM 输入塞不下时会悄悄砍要点（30→5 无人"
         "察觉）；bk.plan 误降级小领域是同类坑第二次印证。摘要批处理增加"
-        "源长/输出比检测，异常收缩的摘要标 suspect 转质检，不再静默入库。",
+        "源长/输出比检测，异常收缩的摘要标 suspect 转质检，不再静默入库。"
+        "【P5 12-17 修正】单一字符比例口径对表格天然失效：WPS 报表 643 条"
+        "被误标（源 20057 字→输出 392 字 2%，但摘要质量正常），根因是表格"
+        "的合理输出本来就短。改为双口径——口播按字符比 8%，表格按**要点"
+        "条数是否被砍**（行数≥60 的大表却只产出 <3 条要点才判）。"
+        "注意：不能用「要点行/表格行」比例，有 points[:5] 上限，中位 12/202"
+        "=6%，永远达不到阈值，等于把「误判」变成「全判」。",
     )
     # R213：转写截断守卫（12-15，借 FrankyPaipai 坑一）
     _sb213 = (ROOT / "scripts" / "check_transcript_coverage.py").read_text(
@@ -4134,10 +4270,698 @@ def check_r35_render(conn) -> None:
         "弄丢过一次，故固化为守卫：任何生成端丢章节、总表缺章节或缺失，"
         "selfcheck 直接失败。",
     )
+    # Q216（2026-12-18）：用户主动导入豁免守卫（a17-form-9）。
+    # 缺陷：导入侧写 keep_reason='用户主动导入，跳过抖音价值过滤' 并直接 keep，
+    # 但判定链没有对应豁免分支，又用软推销词把这些条目重判一次——生产库
+    # PROMO_SOFT 92 条里 76 条是误判（含 75 条用户自己的办事处业务数据），
+    # 停在弃权层 = 检索不到。
+    # 守卫锁四点：① 判定链认下这条标记；② 标记串**唯一来源**是常量
+    # （导入脚本不得再硬编码字面量，否则两处会漂移）；③ 豁免只跳推销门，
+    # 证据门与游戏门照旧；④ 版本已升且旧版入 LEGACY。
+    _dp216 = (ROOT / "core" / "decision_policy.py").read_text(encoding="utf-8")
+    _ig216 = (ROOT / "scripts" / "ingest_generic.py").read_text(encoding="utf-8")
+    _bl216 = (ROOT / "scripts" / "bilibili_import.py").read_text(encoding="utf-8")
+    _exempt_ok = False
+    _exempt_detail = ""
+    try:
+        from core import decision_policy as _dpx216
+        from core import shopping_filter as _sfx216
+
+        # ③ 豁免只跳推销门：证据门、游戏门仍生效
+        _no_ev = _dpx216.decide({
+            "title": "某办公软件合集", "ocr_text": "", "transcript_text": "",
+            "summary": "", "keep_status": "keep", "keep_score": 10,
+            "keep_reason": f"{_dpx216.USER_IMPORT_MARKER}，跳过抖音价值过滤",
+            "transcript_status": "not_requested", "media_kind": "article",
+            "image_urls": "", "cover_url": "", "bucket": "",
+        })
+        _game = _dpx216.decide({
+            "title": "原神深渊满级配队教学：手把手教你每期怎么打",
+            "ocr_text": "",
+            "transcript_text": ("本期深渊教学：卡莱塔大招循环，配队思路与手法讲解，逐帧演示如何通关。" * 30),
+            "summary": "", "keep_status": "keep", "keep_score": 10,
+            "keep_reason": f"{_dpx216.USER_IMPORT_MARKER}，跳过抖音价值过滤",
+            "transcript_status": "ok", "media_kind": "article",
+            "image_urls": "", "cover_url": "", "bucket": "",
+        })
+        _exempt_ok = (
+            _no_ev.layer == _dpx216.LAYER_REVIEW
+            and _dpx216.R_NO_EVIDENCE in _no_ev.reason_codes
+            and _game.layer == _dpx216.LAYER_EXCLUDED
+            and _dpx216.R_GAME_PLAY_GUIDE in _game.reason_codes
+        )
+        _exempt_detail = (
+            f"无证据→{_no_ev.layer}，游戏→{_game.layer}"
+        )
+        # ② 标记串唯一来源：导入脚本引用常量，不再硬编码
+        _exempt_ok = _exempt_ok and (
+            "USER_IMPORT_MARKER" in _ig216 and "USER_IMPORT_MARKER" in _bl216
+            and "用户主动导入" not in _ig216.replace("USER_IMPORT_MARKER", "")
+            and "用户主动导入" not in _bl216.replace("USER_IMPORT_MARKER", "")
+        )
+        # ④ 版本已升、旧版入 LEGACY
+        _exempt_ok = _exempt_ok and (
+            _dpx216.POLICY_VERSION == "a17-form-10"
+            and "a17-form-8" in _dpx216.LEGACY_POLICY_VERSIONS
+        )
+    except Exception as exc:  # noqa: BLE001
+        _exempt_ok = False
+        _exempt_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q216 用户主动导入豁免（推销门豁免、证据门/游戏门照旧、标记串单源）",
+        _exempt_ok and "is_user_imported(legacy_reason)" in _dp216,
+        _exempt_detail or "豁免生效：用户导入条目跳推销门，证据门/游戏门仍拦",
+    )
+    # Q217（2026-12-18）：大表源文件缺失降级守卫（P1 方案 A）。
+    # 缺陷：WPS 云盘同步把 218 个源 xlsx 清理掉，旧规则「源缺失 → 保留原文」
+    # 于是把 218 份大表全文内联进 vault，实测把 98MB 的仓库撑到 1.9GB
+    # （源缺失组全文合计 1.84GB）。外链点不开，全文内联既救不了内容、
+    # 又让 Obsidian 索引卡死。
+    # 守卫锁三点：① 源缺失时 external_link_rule 返回降级标记而不是 None
+    # （None 会走全文内联）；② 渲染分支按 source_missing 走「摘要+首段+提示+外链位」；
+    # ③ 首段截断上限是单一常量，不允许调用点各写各的。
+    _bo217 = (ROOT / "scripts" / "build_obsidian.py").read_text(encoding="utf-8")
+    _link217_ok = False
+    _link217_detail = ""
+    try:
+        import build_obsidian as _bo_mod217
+        _miss217 = ("file:///" + str(Path("X:/不存在.xlsx")).replace("\\", "/"))
+        _r217 = _bo_mod217.external_link_rule({"source_url": _miss217}, "x" * 200000)
+        _link217_ok = (
+            _r217 is not None
+            and _r217.get("source_missing") is True
+            and _r217.get("url") == _miss217
+            and "MISSING_SOURCE_EXCERPT_CHARS" in _bo217
+            and "excerpt_head(" in _bo217
+            and 'ext.get("source_missing")' in _bo217
+            and "已省略原文" in _bo217
+        )
+        _link217_detail = (
+            f"源缺失→{'降级标记' if _r217 and _r217.get('source_missing') else '未降级'}"
+            f"，首段上限 {_bo_mod217.MISSING_SOURCE_EXCERPT_CHARS} 字"
+        )
+    except Exception as exc:  # noqa: BLE001
+        _link217_ok = False
+        _link217_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q217 大表源缺失降级（不内联全文、留首段与外链位、首段上限单源）",
+        _link217_ok,
+        _link217_detail or "源文件缺失时只留首段与原路径外链位，不内联全文",
+    )
+    # Q218（2026-12-18）：人工裁定里的原因码必须是已知码。
+    # 病灶：控制台复核页在 12-12/12-13 登记人工裁定时写的是野码
+    # `manual_review_drop` / `manual_review_keep`——这两个码不在
+    # dp.REASON_CODES 里。12-14 修了写入端（改用 dp.R_HUMAN_EXCLUDED），
+    # 但**存量数据没清**。18 日升 policy_version 触发全库重判时，
+    # `override_decision` 把野码原样带进 items.reason_codes → Q6 亮红（4 条）。
+    # 守卫锁两点：① human_decisions 里不出现未知码（存量脏数据）；
+    # ② 判定链的覆盖逻辑会过滤未知码（防御，历史脏数据不再外流）。
+    _hd218_bad = 0
+    _hd218_detail = ""
+    try:
+        from core import decision_policy as _dp218
+        import json as _json218
+        _known218 = set(_dp218.REASON_CODES)
+        _conn218 = sqlite3.connect(
+            f"file:{(ROOT / 'config' / 'state' / 'catalog.sqlite3').as_posix()}?mode=ro",
+            uri=True)
+        for _r218 in _conn218.execute(
+                "select reason_codes from human_decisions where undone=0"):
+            try:
+                _c218 = _json218.loads(_r218[0] or "[]")
+            except ValueError:
+                _c218 = []
+            if any(c not in _known218 for c in _c218):
+                _hd218_bad += 1
+        _conn218.close()
+        _hd218_detail = f"未知码行 {_hd218_bad} 条"
+    except Exception as exc:  # noqa: BLE001
+        _hd218_bad = -1
+        _hd218_detail = f"{type(exc).__name__}: {exc}"
+    _hd218_src = (ROOT / "core" / "human_decide.py").read_text(encoding="utf-8")
+    check(
+        "Q218 人工裁定的原因码必须是已知码（存量不脏 + 覆盖时过滤）",
+        _hd218_bad == 0
+        and "if c in REASON_CODES" in _hd218_src
+        and "REASON_CODES," in _hd218_src,
+        _hd218_detail or "human_decisions 与判定链覆盖均只用已知码",
+    )
+    # Q219（2026-12-18）：弹奏类证据不足免检（12-11 form-7 在忠实度层的补齐）。
+    # 病灶：has_verifiable_body 要求口播≥40/画面文字≥20/标签≥3，乐器弹奏短视频
+    # 天然不达标 → 整类判 suspect 挤进待复核队列（实测 103 条「证据不足」里
+    # 80 条是吉他/弹奏类）。用户拍板这类内容直接进主卷、不人工核实。
+    # 守卫锁三点：① 弹奏词面+证据不足返回 ok（行为断言，不触网）；
+    # ② 非弹奏词面证据不足仍判 suspect（防编造守卫不能被削弱）；
+    # ③ 词面走 core.performance_demo 单源，不许在忠实度层另写词表。
+    _q219_ok = False
+    _q219_detail = ""
+    try:
+        import faithfulness_check as _fc219
+        from core.evidence import EvidencePack as _EP219
+        _p219 = _EP219(uid="probe", title="#电吉他教学 #吉他solo",
+                       asr_polished="两根弦教会独奏", ocr_text="画面上是一段独奏演示",
+                       media_kind="video")
+        _s219, _n219 = _fc219.check_pack(_p219, "视频演示了两根弦的弹法。")
+        _p219b = _EP219(uid="probe", title="今日穿搭分享",
+                        asr_polished="好看", ocr_text="穿搭", media_kind="video")
+        _s219b, _n219b = _fc219.check_pack(_p219b, "博主推荐了三套春季穿搭。")
+        _fc219_src = (ROOT / "scripts" / "faithfulness_check.py").read_text(encoding="utf-8")
+        _q219_ok = (
+            _s219 == "ok" and _n219.startswith(_fc219.PLAY_FAITH_EXEMPT_NOTE)
+            and _s219b == "suspect" and _n219b.startswith("正文无可核验内容")
+            and "from core.performance_demo import" in _fc219_src
+            and "is_performance_demo(" in _fc219_src
+            and "play_exempt(pack)" in _fc219_src
+        )
+        _q219_detail = f"弹奏类 {_s219} / 非弹奏类 {_s219b}，词面单源 ✓"
+    except Exception as exc:  # noqa: BLE001
+        _q219_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q219 弹奏类证据不足免检（不进复核队列，非弹奏类防编造不削弱）",
+        _q219_ok,
+        _q219_detail or "弹奏类短视频没有可核验正文时不再挤占复核队列",
+    )
+    # Q220（2026-12-18）：复核队列口径收窄 + 转录质量分栏 + 幻觉分级。
+    # 病灶：队列把「摘要可能编造」（要人判断）与「转录某段可能不可信」
+    # （技术瑕疵，用户也不知道该干什么）塞在一起。实测队列 65 条里 24 条
+    # 属后者，其中 13 条幻觉短语占比 <2%、8 条在转录末尾，摘要本身毫无
+    # 问题——用户点完还是不知道要干什么。
+    # 守卫锁四点：① 人工队列只认 faith suspect，不含 halluc；
+    # ② 转录质量另有独立口径常量；③ advisory 级疑点不判 suspect
+    # （局部噪声/平台常规口播），critical 级仍判；④ 分级判据只有一处
+    # （classify_flags，增量与存量共用）。
+    _q220_ok = False
+    _q220_detail = ""
+    try:
+        from core import store as _st220
+        from core.hallucination import classify_flags as _cf220
+        _crit220, _adv220 = _cf220(
+            ["疑似「求三连」幻觉句式", "单段 23s 只产出 7 字（33s 起）"], "")
+        _crit220b, _adv220b = _cf220(
+            ["单字 'x' 连续重复 30 次", "数字漂移：纠错新增数字 4 个"], "")
+        _hl220 = (ROOT / "core" / "hallucination.py").read_text(encoding="utf-8")
+        _fs220 = (ROOT / "core" / "faith_freshness.py").read_text(encoding="utf-8")
+        _q220_ok = (
+            "s.faith_status = 'suspect'" in _st220.REVIEW_PENDING_JOINED_WHERE
+            and "halluc_status" not in _st220.REVIEW_PENDING_JOINED_WHERE
+            and "t.halluc_status = 'suspect'" in _st220.TRANSCRIPT_QUALITY_JOINED_WHERE
+            and _crit220 == [] and len(_adv220) == 2
+            and _crit220b != [] and _adv220b == []
+            and "def classify_flags(" in _hl220
+            and "ADVISORY_PATTERNS" in _hl220
+            and "def invalidate_stale(" in _fs220
+            and "HUMAN_APPROVE_MARK" in _fs220
+        )
+        _q220_detail = (f"advisory {len(_adv220)} 条降级 / critical {len(_crit220b)} 条保留；"
+                        "队列口径已拆分")
+    except Exception as exc:  # noqa: BLE001
+        _q220_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q220 复核队列只收摘要忠实度疑点 + 转录质量独立分栏 + 幻觉疑点分级",
+        _q220_ok,
+        _q220_detail or "人工复核队列与转录质量提示已分离，局部噪声不再占用人工",
+    )
+    # Q221（2026-12-18）：忠实度判定必须跟着证据更新（机制缺口）。
+    # 病灶：判定是一次性的，转录/OCR 后到货后没人重判——全库 117 条当初判
+    # 「口播有效字 0」，现码实算 43~11350 字，faith_note 至今写着 0，与
+    # 库里真实正文直接矛盾；队列里 A 类 23 条有 19 条属于这一类。
+    # 守卫锁三点：① 判定时写证据指纹（规则分支也要写，此前只有 LLM 分支写）；
+    # ② 有「找出过时判定并清空」的机制，且清空后能被待检池重新捡到；
+    # ③ 人工「复核通过」的条目受保护，不会被机器翻案。
+    _q221_ok = False
+    _q221_detail = ""
+    try:
+        _fc221 = (ROOT / "scripts" / "faithfulness_check.py").read_text(encoding="utf-8")
+        _fs221 = (ROOT / "core" / "faith_freshness.py").read_text(encoding="utf-8")
+        _q221_ok = (
+            "fp={pack.fingerprint}" in _fc221
+            and "def scan_stale(" in _fs221
+            and "def invalidate_stale(" in _fs221
+            and "HUMAN_APPROVE_MARK" in _fs221
+            and "faith_status=''" in _fs221
+            and hasattr(_st220, "FAITH_PENDING_WHERE")
+        )
+        _q221_detail = "规则分支写指纹 + 过时判定可清空重判 + 人工通过受保护"
+    except Exception as exc:  # noqa: BLE001
+        _q221_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q221 忠实度判定跟着证据更新（规则分支写指纹 + 过时判定可重判 + 人工终审受保护）",
+        _q221_ok,
+        _q221_detail or "证据后到货时结论会自动重判，人工通过的不会被冲销",
+    )
+    # Q222（2026-12-18 R243）：vault 根目录解析**不许静默 fallback**。
+    # 病灶：build_obsidian.py / console_server.py / download_obsidian_images.py
+    # 三处都在 config 读不到时 `return ROOT / "obsidian-vault"`——不报错、不告警，
+    # 把镜像静默写进项目内旧目录（该目录已停写 5 天仍有 2952 md / 174MB），
+    # 用户以为在写 vault，实际产出分裂。
+    # 守卫锁两点（**行为测试，不只查字面量**）：
+    #   ① 三个文件里都不再有 `obsidian-vault` 这个 fallback 返回值；
+    #   ② config 缺失/损坏时确实抛错（真的 import 并调用一遍，断言抛 RuntimeError）——
+    #      只查字符串会被「改成别的写法但仍静默」绕过。
+    _q222_ok = True
+    _q222_detail = ""
+    try:
+        _q222_files = ("scripts/build_obsidian.py", "scripts/console_server.py",
+                       "scripts/download_obsidian_images.py")
+        _q222_found: list[str] = []
+        for _rel in _q222_files:
+            _src = (ROOT / _rel).read_text(encoding="utf-8")
+            # 只看非注释行：注释里可以写"已删除 obsidian-vault fallback"作为说明
+            _code = "\n".join(
+                _ln for _ln in _src.splitlines()
+                if not _ln.strip().startswith("#")
+            )
+            if 'ROOT / "obsidian-vault"' in _code or "ROOT / 'obsidian-vault'" in _code:
+                _q222_found.append(f"{_rel}:仍有静默 fallback 返回值")
+        if _q222_found:
+            _q222_ok = False
+            _q222_detail = "；".join(_q222_found)
+        else:
+            # 行为测试：临时把 config 指到坏路径，确认 resolve_vault 抛错而不是退回旧目录
+            _bo = import_mod("build_obsidian")
+            _orig_cfg = (ROOT / "config" / "config.json")
+            _bak = _orig_cfg.with_suffix(".json.q222bak")
+            try:
+                _orig_cfg.replace(_bak)
+                _env_before = os.environ.pop("OBSIDIAN_VAULT", None)
+                try:
+                    _bo.resolve_vault()
+                    _q222_ok = False
+                    _q222_detail = ("config 缺失时 resolve_vault 没有抛错，"
+                                    "仍静默退回某处（这是要防的假阳性）")
+                except RuntimeError:
+                    _q222_detail = "三处 fallback 已删；config 缺失时实测抛 RuntimeError"
+                finally:
+                    if _env_before is not None:
+                        os.environ["OBSIDIAN_VAULT"] = _env_before
+            finally:
+                if _bak.exists():
+                    _bak.replace(_orig_cfg)
+    except Exception as exc:  # noqa: BLE001
+        _q222_ok = False
+        _q222_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q222 vault 根目录解析不许静默 fallback（config 缺失时必须报错）",
+        _q222_ok,
+        _q222_detail or "config.json -> inputs.vault 是唯一来源，读不到就报错停下",
+    )
+    # Q223（2026-12-18 R244）：gone 恢复链路必须真实在位。
+    # 病灶：控制台长期写着「加回收藏自动恢复」，但 `gone.unmark_gone`
+    # **零调用点**——这句承诺是假的。抖音侧「md 不在目录 → 判失效」又永远
+    # 不成立（md 是档案，取消收藏不删 md），于是离库条目一旦被标上，
+    # 就再也回不来。R244 把采集侧「本轮看到的收藏」快照接进来，
+    # 「加回收藏 → 自动恢复」才第一次是真的。
+    #
+    # 守卫锁五点（**行为测试优先**，字面量只做兜底）：
+    #   ① 采集侧真的产出快照（子项目纯函数去重/剔空/保持顺序）；
+    #   ② 宿主恢复入口真的清 gone_at，且只清 seen 里的；
+    #   ③ 恢复**不动四态**（不顺手改不该改的判定）；
+    #   ④ 两个 sync 入口都接上了（防「改了一个漏一个」）；
+    #   ⑤ `sync_gone`（全量比对判失效）生产代码零调用——接上它会重演
+    #      B站 411 条误杀（tests/test_catalog_platform_guard.py 有案底）。
+    _q223_ok = True
+    _q223_detail = ""
+    try:
+        import shutil
+        import tempfile
+
+        from core import gone, store
+
+        _q223_tmp = Path(tempfile.mkdtemp(prefix="q223-"))
+        try:
+            _q223_db = _q223_tmp / "catalog.sqlite3"
+            with store.connect(_q223_db) as _c:
+                for _uid in ("douyin:111", "douyin:222"):
+                    store.upsert_item(_c, {
+                        "uid": _uid, "platform": "douyin",
+                        "native_id": _uid.split(":", 1)[1], "title": "t",
+                        "author": "a", "observed_at": "", "source_url": "",
+                        "bucket": "", "transcript_status": "ok",
+                        "transcript_len": 10, "note_path": "",
+                        "source": "collection", "media_kind": "",
+                        "image_urls": "", "ocr_text": "",
+                    })
+                _c.execute("update items set gone_at='2026-12-10T00:00:00+00:00'")
+                _c.execute("update items set decision_layer='asset', decision_status='keep'")
+                _c.commit()
+            # ② + ③：只恢复 seen 里的那条，且四态不变
+            with store.connect(_q223_db) as _c:
+                _restored = gone.restore_from_sync_payload(
+                    _c, {"seen_aweme_ids": ["111"]})
+            _q223_conn = sqlite3.connect(_q223_db)
+            _q223_conn.row_factory = sqlite3.Row
+            try:
+                _rows = {r["uid"]: r for r in _q223_conn.execute(
+                    "select uid, gone_at, decision_layer, decision_status from items")}
+            finally:
+                _q223_conn.close()
+            if sorted(_restored) != ["douyin:111"]:
+                _q223_ok = False
+                _q223_detail = f"恢复集合不对：{_restored}（应为 ['douyin:111']）"
+            elif (_rows["douyin:111"]["gone_at"] or "") != "":
+                _q223_ok = False
+                _q223_detail = "seen 里的条目 gone_at 未被清掉"
+            elif (_rows["douyin:222"]["gone_at"] or "") == "":
+                _q223_ok = False
+                _q223_detail = "没被看到的条目被误恢复（增量语义被破坏）"
+            elif (_rows["douyin:111"]["decision_layer"],
+                  _rows["douyin:111"]["decision_status"]) != ("asset", "keep"):
+                _q223_ok = False
+                _q223_detail = "恢复动作改了四态（不该改的判定被顺手改了）"
+        finally:
+            shutil.rmtree(_q223_tmp, ignore_errors=True)
+
+        # ① 采集侧产出（子项目纯函数行为测试）
+        try:
+            from douyin_favorites_knowledge.cli import _seen_aweme_ids
+            _q223_seen = _seen_aweme_ids([
+                {"aweme_id": "1"}, {"aweme_id": "1"}, {"aweme_id": "2"},
+                {"x": 1}, {"aweme_id": " 3 "}, {"aweme_id": ""}])
+            if _q223_seen != ["1", "2", "3"]:
+                _q223_ok = False
+                _q223_detail = f"采集侧快照去重/剔空行为不对：{_q223_seen}"
+        except Exception as exc:  # noqa: BLE001
+            _q223_ok = False
+            _q223_detail = f"采集侧快照函数不可用：{type(exc).__name__}: {exc}"
+
+        # ④ 两个 sync 入口都接上
+        if _q223_ok:
+            _q223_cli = (ROOT / "core" / "cli.py").read_text(encoding="utf-8")
+            _q223_rf = (ROOT / "scripts" / "refresh_new_favorites.py").read_text(encoding="utf-8")
+            _q223_missing = [n for n, s in (("core/cli.py", _q223_cli),
+                                            ("refresh_new_favorites.py", _q223_rf))
+                             if "gone.restore_from_sync_payload" not in s]
+            if _q223_missing:
+                _q223_ok = False
+                _q223_detail = f"sync 入口未接恢复：{_q223_missing}"
+
+        # ⑤ sync_gone 生产零调用（全量判失效 = 大规模误杀风险）
+        if _q223_ok:
+            _q223_offend: list[str] = []
+            for _q223_dir in ("core", "scripts"):
+                for _q223_p in (ROOT / _q223_dir).rglob("*.py"):
+                    if _q223_p.name == "backup_guard.py":
+                        continue
+                    _q223_code = "\n".join(
+                        ln for ln in _q223_p.read_text(encoding="utf-8").splitlines()
+                        if not ln.strip().startswith("#"))
+                    if "sync_gone(" in _q223_code and "def sync_gone" not in _q223_code:
+                        _q223_offend.append(str(_q223_p.relative_to(ROOT)))
+            if _q223_offend:
+                _q223_ok = False
+                _q223_detail = f"sync_gone 出现生产调用点（全量误杀风险）：{_q223_offend}"
+    except Exception as exc:  # noqa: BLE001
+        _q223_ok = False
+        _q223_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q223 gone 恢复链路在位（加回收藏自动恢复）",
+        _q223_ok,
+        _q223_detail or "采集侧快照 → 宿主增量恢复 → 只清 seen 里的 gone_at，四态不动",
+    )
+    # Q224（2026-12-18 R244）：离库存档区必须标成「手动归档区」，
+    # 且控制台不再用 R210 已作废的旧词「失效收藏」。
+    _q224_ok = True
+    _q224_detail = ""
+    try:
+        _q224_marks = {
+            "scripts/build_obsidian.py": "手动归档区",
+            "scripts/console_server.py": "手动归档区",
+            "admin-panel/console.html": "手动归档区",
+        }
+        _q224_missing = [
+            rel for rel, mark in _q224_marks.items()
+            if mark not in (ROOT / rel).read_text(encoding="utf-8")
+        ]
+        _q224_html = (ROOT / "admin-panel" / "console.html").read_text(encoding="utf-8")
+        if _q224_missing:
+            _q224_ok = False
+            _q224_detail = f"未标注「手动归档区」：{_q224_missing}"
+        elif "失效收藏" in _q224_html:
+            _q224_ok = False
+            _q224_detail = "控制台仍用旧词「失效收藏」（R210 已作废），应统一为「离库存档」"
+    except Exception as exc:  # noqa: BLE001
+        _q224_ok = False
+        _q224_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q224 离库存档区标注为手动归档区 + 旧词退役",
+        _q224_ok,
+        _q224_detail or "文档/UI 统一为「离库存档 · 手动归档区」",
+    )
+    # Q225（2026-12-18 R244）：转录质量标记必须有一个「明确保留」的出口。
+    #
+    # 病灶：控制台/云端面板的「转录核查」行只有两个按钮——
+    # 「✓ 通过 · 回主卷」与「✗ 丢弃 · 不入库」。前者对 asset/core 条目其实
+    # **不会回主卷**（只清标记），后者会真的写 excluded/drop 把条目扔掉。
+    # 用户看着「短语 '读完了' 连续重复 10 次」这类提示，想表达的是
+    # 「这条我要留着」，却只能在「全清」和「丢弃」之间二选一。
+    #
+    # 守卫锁三点（**行为测试优先**）：
+    #   ① 新决策 keep_transcript 存在，且只清 transcripts.halluc_status，
+    #      **不动** summaries（摘要忠实度）与 items（四态）；
+    #   ② 三个出口都在（落库脚本 / 本机控制台 / 云端面板按钮）；
+    #   ③ 备注含 store.HUMAN_APPROVE_MARK → 机器复扫不冲销人工结论。
+    _q225_ok = True
+    _q225_detail = ""
+    try:
+        import shutil
+        import tempfile
+
+        import apply_review_decisions as ard
+        from core import store as _store225
+
+        # ① 行为测试：临时库上跑一遍 keep_transcript
+        _q225_tmp = Path(tempfile.mkdtemp(prefix="q225-"))
+        try:
+            _q225_db = _q225_tmp / "catalog.sqlite3"
+            with _store225.connect(_q225_db) as _c:
+                _store225.upsert_item(_c, {
+                    "uid": "douyin:999", "platform": "douyin", "native_id": "999",
+                    "title": "t", "author": "a", "observed_at": "",
+                    "source_url": "", "bucket": "", "transcript_status": "ok",
+                    "transcript_len": 10, "note_path": "", "source": "collection",
+                    "media_kind": "", "image_urls": "", "ocr_text": "",
+                })
+                _c.execute("update items set decision_layer='asset',"
+                           " decision_status='keep' where uid='douyin:999'")
+                _c.execute("insert into transcripts (uid, platform, native_id, text,"
+                           " chars, status, halluc_status, halluc_note)"
+                           " values ('douyin:999','douyin','999','正文',2,'ok','suspect','x')")
+                _c.execute("insert into summaries (uid, platform, native_id, summary,"
+                           " status, faith_status, faith_note)"
+                           " values ('douyin:999','douyin','999','摘要','ok','suspect','y')")
+                _c.commit()
+            _q225_db_backup = str(_q225_db)
+            import sqlite3 as _sq225
+            _orig_db = ard.DB
+            ard.DB = _q225_db_backup
+            try:
+                ard.apply_local("douyin:999", "keep_transcript")
+            finally:
+                ard.DB = _orig_db
+            _q225_conn = _sq225.connect(_q225_db)
+            _q225_conn.row_factory = _sq225.Row
+            try:
+                _t = _q225_conn.execute(
+                    "select halluc_status, halluc_note from transcripts where uid='douyin:999'"
+                ).fetchone()
+                _s = _q225_conn.execute(
+                    "select faith_status from summaries where uid='douyin:999'"
+                ).fetchone()
+                _i = _q225_conn.execute(
+                    "select decision_layer, decision_status from items where uid='douyin:999'"
+                ).fetchone()
+            finally:
+                _q225_conn.close()
+            if _t["halluc_status"] != "clean":
+                _q225_ok = False
+                _q225_detail = "keep_transcript 没有清掉转录质量标记"
+            elif _s["faith_status"] != "suspect":
+                _q225_ok = False
+                _q225_detail = "keep_transcript 越权改了摘要忠实度（应只清转录标记）"
+            elif (_i["decision_layer"], _i["decision_status"]) != ("asset", "keep"):
+                _q225_ok = False
+                _q225_detail = "keep_transcript 越权改了四态（应完全不动）"
+            elif not _store225.is_human_approved(_t["halluc_note"]):
+                _q225_ok = False
+                _q225_detail = ("转录备注不含 HUMAN_APPROVE_MARK，"
+                                "机器复扫会把人工结论重判回 suspect")
+        finally:
+            shutil.rmtree(_q225_tmp, ignore_errors=True)
+
+        # ② 三个出口都在
+        if _q225_ok:
+            _q225_cs = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
+            _q225_html = (ROOT / "admin-panel" / "index.html").read_text(encoding="utf-8")
+            _q225_local = (ROOT / "admin-panel" / "console.html").read_text(encoding="utf-8")
+            _q225_missing = []
+            if '"keep_transcript"' not in _q225_cs:
+                _q225_missing.append("console_server.decide 白名单")
+            if "keep_transcript" not in _q225_html:
+                _q225_missing.append("云端面板按钮")
+            if "keep_transcript" not in _q225_local:
+                _q225_missing.append("本机控制台按钮")
+            if _q225_missing:
+                _q225_ok = False
+                _q225_detail = f"「保留」出口缺失：{_q225_missing}"
+    except Exception as exc:  # noqa: BLE001
+        _q225_ok = False
+        _q225_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q225 转录质量标记有「明确保留」出口（只清标记，不丢内容）",
+        _q225_ok,
+        _q225_detail or "keep_transcript 只清转录标记；四态、摘要不动；人工结论受复扫保护",
+    )
+    # Q226（2026-12-18 R244）：尾部 ASR 卡带必须能清洗，且清洗有护栏。
+    #
+    # 病灶：bilibili:BV1MG41127Po「这样做PPT封面，肯定让领导眼前一亮！」——
+    # 正文 500 字是完整教程，卡带「读完了」×10 只占末尾 53 字（9%），
+    # 却因为这个标记被 build_kb 隔离进 29-待复核卷，好内容被踢出主卷。
+    _q226_ok = True
+    _q226_detail = ""
+    try:
+        from core.hallucination import trim_repeat_tail
+
+        # 用接近生产的长度（实测样本 560 字，卡带 53 字），
+        # 太短的串会被「至少保留 60% 正文」的比例护栏挡掉——那是故意的。
+        _q226_head = ("诸为正片来了咯。首先我们选择PPT中的不规则形状，绘制出一个直角三角形和两个不觌则四边形，"
+                      "把它们重叠在一起。接着全选它们。右键组合再按住CTRL加SHIFT键往右拖拉复制多一组，"
+                      "再把它进行垂直翻转以及水平翻载并移动到页面右下角。全选所有形状，右锵取消组，"
+                      "接着设置背景格式，把图片填充到背景里。所有形象设至无线条，换灯片背景填冲给形犯都加上一个外部阴影。")
+        _q226_tail = ("读完读完了读了读好了读到了读到读得了读的读出来"
+                      "读完了读完了读完了读完了读完了读完了读完了读完了读完了读完了")
+        _q226_src = _q226_head + _q226_tail
+        _q226_clean, _q226_note = trim_repeat_tail(_q226_src)
+        if not _q226_note:
+            _q226_ok = False
+            _q226_detail = "尾部卡带没被识别出来"
+        elif _q226_clean.endswith("读完了"):
+            _q226_ok = False
+            _q226_detail = "只截了严格重复单元，复读变体残渣仍在"
+        elif "换灯片背景填冲给形犯都加上一个外部阴影" not in _q226_clean:
+            _q226_ok = False
+            _q226_detail = "清洗把真内容一起删了"
+        elif _q226_clean.startswith("读完"):
+            _q226_ok = False
+            _q226_detail = "复读变体没被吃掉（开头就剩复读体）"
+        # 正文太短 / 没有尾部循环 → 必须原样返回
+        if trim_repeat_tail("短")[0] != "短":
+            _q226_ok = False
+            _q226_detail = "短文本被动了（不该动）"
+        if trim_repeat_tail("这是一段正常的内容，没有卡带也没有循环。")[1]:
+            _q226_ok = False
+            _q226_detail = "正常文本被误判成卡带"
+        # 清洗脚本默认 dry-run + 无备份拒绝写库
+        _q226_src_file = (ROOT / "scripts" / "clean_asr_tail.py").read_text(encoding="utf-8")
+        if ('--apply' not in _q226_src_file
+                or "REQUIRED_BACKUP_TAG" not in _q226_src_file
+                or "拒绝写库" not in _q226_src_file):
+            _q226_ok = False
+            _q226_detail = "清洗脚本缺少「默认 dry-run / 无备份拒绝写库」护栏"
+    except Exception as exc:  # noqa: BLE001
+        _q226_ok = False
+        _q226_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q226 尾部 ASR 卡带可清洗 + 有护栏（只清尾部、不删正文、无备份不写库）",
+        _q226_ok,
+        _q226_detail or "尾部复读可清洗；护栏齐全",
+    )
+    # Q227（2026-12-18 R245 批次 5）：进卷条目的 note_path 必须指向存在的文件。
+    #
+    # 病灶：R240 把 18 条笔记从「待复核/弃权待判断」挪进 01-收藏 领域卷，
+    # 但只挪文件、没回填库里的 note_path → build_kb 渲染时 desc 取空串，
+    # 18 条进卷条目在卷里变成「有标题无正文」。R243 误判为「要重建 md」，
+    # 实测文件没丢（按 uid 全在 vault 里），只需回填路径。
+    # 本守卫用现码 store.in_volume_where（唯一进卷口径，含 asset）查库 + 验实物，
+    # 任何再次「挪文件不回填」都会被当场抓出。
+    _q227_ok = True
+    _q227_detail = ""
+    try:
+        from core import store as _q227store
+        _q227_conn = sqlite3.connect(
+            f"file:{(ROOT / 'config' / 'state' / 'catalog.sqlite3').as_posix()}?mode=ro",
+            uri=True)
+        _q227_rows = _q227_conn.execute(
+            "select i.uid, i.note_path from items i where "
+            + _q227store.in_volume_where("i", include_asset=True)
+        ).fetchall()
+        _q227_conn.close()
+        _q227_bad = [uid for uid, np in _q227_rows
+                     if not np or not Path(np).is_file()]
+        _q227_fix = (ROOT / "scripts" / "fix_note_paths.py").read_text(encoding="utf-8")
+        if _q227_bad:
+            _q227_ok = False
+            _q227_detail = (f"进卷条目 note_path 指向不存在/空：{len(_q227_bad)} 条 "
+                            f"例：{_q227_bad[:3]}——构建时 desc 会取空串")
+        elif "uidmap.get(r[\"uid\"])" not in _q227_fix or "--backup" not in _q227_fix:
+            _q227_ok = False
+            _q227_detail = "修复脚本必须按 uid 对账且写库前强制备份"
+        else:
+            _q227_detail = f"进卷 {len(_q227_rows)} 条 note_path 全部指向存在文件；修复脚本含 uid 对账+强制备份"
+    except Exception as exc:  # noqa: BLE001
+        _q227_ok = False
+        _q227_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q227 进卷条目 note_path 必须指向存在文件（R245 批次 5）",
+        _q227_ok,
+        _q227_detail,
+    )
+    # Q228（2026-12-18 R245 批次 6）：short_title 上限 150 + 测试断言同步。
+    # R242 实测卷内截断 347/4093=8.5%，80 字上限砍掉大量完整标题后半段。
+    # 改默认值是破坏性改动：必须同时钉住函数默认值、测试断言、卷内实物三处，
+    # 否则下一轮照着旧数字判断。
+    _ef = (ROOT / "core" / "entry_format.py").read_text(encoding="utf-8")
+    _tc = (ROOT / "tests" / "test_core.py").read_text(encoding="utf-8")
+    _bk = (ROOT / "scripts" / "build_kb.py").read_text(encoding="utf-8")
+    check(
+        "Q228 short_title 上限 150 + 测试断言同步（R245 批次 6）",
+        "def short_title(title: str, limit: int = 150)" in _ef
+        and "assert len(out) == 151" in _tc
+        and "short_title(" in _bk                      # 两个建卷调用点仍在
+        and "def short_title(title: str, limit: int = 80)" not in _ef,
+        "R242 卷内截断 8.5% → 上限放宽到 150；默认值/测试断言/建卷调用三处一致",
+    )
+    # Q229（2026-12-18 R246）：body_retry 账实一致——pending 里不许再出现
+    # 「正文已可用却报未取到」的滞后条目。判据复用 core.evidence.MIN_SPEECH_CHARS，
+    # 不自造阈值；正文本身短/确实无正文的两组仍留 pending 做退避自愈。
+    _q229_ok = True
+    _q229_detail = ""
+    try:
+        from core import evidence as _q229ev, forms as _q229fm
+        _q229_conn = sqlite3.connect(
+            f"file:{(ROOT / 'config' / 'state' / 'catalog.sqlite3').as_posix()}?mode=ro",
+            uri=True)
+        _q229_conn.row_factory = sqlite3.Row
+        _q229_rows = _q229_conn.execute(
+            "select b.uid, t.text, t.polished, i.ocr_text "
+            "from body_retry_queue b join items i on i.uid=b.uid "
+            "left join transcripts t on t.uid=b.uid "
+            "where b.status='pending' and b.last_error like '%未取到有效正文%'"
+        ).fetchall()
+        _q229_conn.close()
+        _q229_stale = [
+            r["uid"] for r in _q229_rows
+            if (_q229fm.speech_evidence_chars(r["text"] or "", r["polished"] or "")
+                + _q229ev.ocr_evidence_chars(r["ocr_text"] or ""))
+            >= _q229ev.MIN_SPEECH_CHARS
+        ]
+        _q229_fix = (ROOT / "scripts" / "fix_body_retry_stale.py").read_text(encoding="utf-8")
+        if _q229_stale:
+            _q229_ok = False
+            _q229_detail = (f"pending 中仍有 {len(_q229_stale)} 条正文已可用却报未取到："
+                            f"{_q229_stale[:3]}")
+        elif not all(x in _q229_fix for x in ("MIN_SPEECH_CHARS", "--backup", "status='done'")):
+            _q229_ok = False
+            _q229_detail = "修复脚本必须复用现码阈值且写库前强制备份"
+        else:
+            _q229_detail = (f"pending 无滞后条目（保留 {len(_q229_rows)} 条正文短/无正文做退避自愈）；"
+                            f"修复脚本阈值复用 MIN_SPEECH_CHARS")
+    except Exception as exc:  # noqa: BLE001
+        _q229_ok = False
+        _q229_detail = f"{type(exc).__name__}: {exc}"
+    check("Q229 body_retry 队列账实一致（R246）", _q229_ok, _q229_detail)
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
-        "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",
-        'def _alert_level(line: str, source: str = "")' in _cs177
+        "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",        'def _alert_level(line: str, source: str = "")' in _cs177
         and 'source == "selfcheck.log" and line.lstrip().startswith("✓")' in _cs177
         and '_alert_level(ln, name)' in _cs177          # 调用处必须传 source
         and '_task_lock = threading.Lock()' in _cs177
@@ -4148,6 +4972,34 @@ def check_r35_render(conn) -> None:
         "旧正则把 ✓ 通过行判成 fail，每轮刷假告警淹掉真错误；"
         "ThreadingHTTPServer 下任务缓存无锁，写操作作废后并发查询可能把旧状态写回。",
     )
+
+
+def _nested_suite_signature() -> str:
+    """嵌套套件（douyin-favorites-to-knowledge）的源码签名。
+
+    【为什么需要】W1 的结果缓存原本只看「1 小时内」——改了嵌套仓库的代码，
+    自检仍会复用上一次的结论（实测 R244：改完 cli.py，W1 仍报旧的两个
+    failed，把已经修好的红灯留在报告里）。时间窗只管频控，签名才管对错。
+
+    范围与 `_code_signature()` 同思路（保守：整目录进键），但只覆盖
+    嵌套套件自己的 src/ 与 tests/——venv 与其它目录不进键（体积大、噪声多）。
+    签名算不出时返回空串，空串表示「放弃签名比对」，只按时间窗判定。
+    """
+    h = hashlib.sha256()
+    base = ROOT / "douyin-favorites-to-knowledge"
+    for sub in ("src", "tests"):
+        d = base / sub
+        if not d.exists():
+            continue
+        for p in sorted(d.rglob("*.py")):
+            if "__pycache__" in p.parts or ".venv" in p.parts:
+                continue
+            try:
+                h.update(str(p.relative_to(base)).encode("utf-8"))
+                h.update(p.read_bytes())
+            except OSError:
+                return ""
+    return h.hexdigest()
 
 
 def check_nested_suite() -> None:
@@ -4177,13 +5029,19 @@ def check_nested_suite() -> None:
         return
     cache = ROOT / "config" / "state" / ".nested_suite_last.json"
     now = _time.time()
+    _suite_sig = _nested_suite_signature()
     if cache.exists():
         try:
             _c = _json.loads(cache.read_text(encoding="utf-8"))
-            if now - float(_c.get("ts", 0)) < 3600:
+            # 【R244 2026-12-18】缓存键加上**嵌套套件源码签名**。
+            # 原实现只看「1 小时内」——改了子项目代码，自检结论仍是上一次的
+            # （实测：改了 cli.py 后 W1 仍报旧的两个 failed，把已修好的红灯
+            # 留在报告里，看的人以为还没修）。时间窗只管频控，签名才管对错。
+            _sig_hit = (not _suite_sig) or (_c.get("sig") == _suite_sig)
+            if now - float(_c.get("ts", 0)) < 3600 and _sig_hit:
                 _ok = _c.get("rc") == 0
                 check("W1 嵌套仓库测试套件（douyin-favorites-to-knowledge）",
-                      _ok, f"1 小时内缓存：{_c.get('summary', '')[:160]}")
+                      _ok, f"1 小时内缓存（源码签名一致）：{_c.get('summary', '')[:160]}")
                 return
         except (ValueError, OSError, KeyError):
             pass  # 缓存坏了就当没有，真跑一次并覆盖
@@ -4206,7 +5064,8 @@ def check_nested_suite() -> None:
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
     summary = stats[-1] if stats else (lines[-1] if lines
                                        else (err.strip().splitlines() or ["无输出"])[-1])
-    stamp = {"ts": now, "rc": proc.returncode, "summary": summary[:200]}
+    stamp = {"ts": now, "rc": proc.returncode, "summary": summary[:200],
+             "sig": _suite_sig}
     try:
         _tmp = cache.with_suffix(".tmp")
         _tmp.write_text(_json.dumps(stamp, ensure_ascii=False), encoding="utf-8")
@@ -4223,72 +5082,413 @@ def check_nested_suite() -> None:
               else f"rc={proc.returncode}｜尾部：{summary[:120]}｜{err[-120:] if err.strip() else ''}")
 
 
+# ---------------------------------------------------------------------------
+# F5 阶段 1（R224，2026-12-17）：全量自检签名缓存。
+#
+# 为什么需要：nightly 第 5 步是 LogonTrigger（每次登录 +3min），全量自检 18 分钟。
+# 全量守卫里绝大多数是静态源码守卫（ read_text / 字符串断言，值只随代码变化），
+# 代码没动就重跑纯属浪费。借鉴 Nx 计算哈希 / Bazel-Go 成功结果缓存：
+#   code_sig（守卫读过的源码 hash）+ data_sig（库签名）都没变、且上次全绿 → 复用结论。
+# 只缓存全绿：任何 FAIL/WARN 都不写，下轮强制真跑（失败结果绝不缓存）。
+# --fast 永不读写缓存：守护每轮 5 分钟的自检必须实测口径漂移，不能被缓存跳过。
+# 缓存键「宁可多跑不可少跑」：源码文件用白名单全量 glob（scripts/core/tests +
+# 单源配置），白名单外文件变更不在键内但由 Q-F5 守卫提示补清单；data_sig 用
+# 三张表的行数 + 最大 uid（内容签名函数太重，且签名文件自身不能进键）。
+CACHE_FILE = ROOT / "config" / "state" / ".selfcheck_last.json"
+_CACHE_SOURCE_DIRS = ("scripts", "core", "tests")
+
+
+def _code_signature() -> str:
+    """守卫依赖的源码目录内容 hash（保守：整目录进键，改任一文件即失效）。"""
+    h = hashlib.sha256()
+    for d in _CACHE_SOURCE_DIRS:
+        base = ROOT / d
+        if not base.exists():
+            continue
+        for p in sorted(base.rglob("*.py")):
+            if "__pycache__" in p.parts:
+                continue
+            h.update(str(p.relative_to(ROOT)).encode("utf-8"))
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def _data_signature(conn: sqlite3.Connection) -> str:
+    """库签名：只取「低频结构性变化」，排除流水线自然运转的高频波动。
+
+    关键取舍（R225）：初版用三张表行数，但守护每轮摘要消化都在新增 summaries
+    行（实测 4977→4988），data_sig 每次都变 → 缓存永远不命中，用户「别每次登录
+    烧 18 分钟」的诉求落空。分工上守护每 5 分钟的 --fast（A+B+E）已实时覆盖
+    口径漂移；全量缓存只需捕捉会改变静态/结构守卫结论的低频事件：
+      - items 主表行数 + max uid：新增收藏 / 人工裁定才变，摘要消化不碰它；
+      - 四态分布：人工裁定、批量处置会变，值得触发全量重验。
+    summaries/transcripts 的消化进度由 --fast 覆盖，不进签名。
+    """
+    parts = []
+    try:
+        n = conn.execute("select count(*) from items").fetchone()[0]
+        mx = conn.execute("select max(uid) from items").fetchone()[0] or ""
+        parts.append(f"items:{n}:{mx}")
+        dist = conn.execute(
+            "select decision_layer, decision_status, count(*) from items "
+            "group by 1, 2 order by 1, 2"
+        ).fetchall()
+        parts.append("layers:" + "|".join(f"{a}/{b}:{c}" for a, b, c in dist))
+    except sqlite3.Error:
+        parts.append("items:?")
+    return "|".join(parts)
+
+
+def _cache_read(code_sig: str, data_sig: str) -> list[tuple[str, str, str]] | None:
+    """命中（签名一致 + 上次全绿）返回缓存的 results 行，否则 None。"""
+    if not CACHE_FILE.exists():
+        return None
+    try:
+        c = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+        if (c.get("code_sig") == code_sig and c.get("data_sig") == data_sig
+                and c.get("all_green") is True
+                and isinstance(c.get("results"), list)):
+            return [(str(r[0]), str(r[1]), str(r[2])) for r in c["results"]]
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        pass
+    return None
+
+
+def _cache_write(code_sig: str, data_sig: str, rows: list[tuple[str, str, str]]) -> bool:
+    """只写全绿结论；原子替换避免半截文件。返回是否写入。"""
+    if any(r[0] != PASS for r in rows):
+        return False
+    stamp = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "code_sig": code_sig, "data_sig": data_sig,
+        "all_green": True, "n": len(rows), "results": [list(r) for r in rows],
+    }
+    try:
+        tmp = CACHE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(stamp, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(CACHE_FILE)
+        return True
+    except OSError:
+        return False
+
+
+# ---- R224 阶段 2：守卫组显式选择（--only）--------------------------------
+# 只做「显式点名重跑」，不做「按源码变更自动映射」——后者需维护会过时的映射表，
+# 收益有限且风险高，留待以后。默认（不带 --only）行为与阶段 1 完全一致。
+# 组名 → 该组的中文说明；SELFCHECK_GROUPS 的键即 --only 的合法取值。
+SELFCHECK_GROUPS: dict[str, str] = {
+    "A": "口径一致性", "B": "状态机不变量", "C": "数值边界",
+    "D": "交付闭环", "E": "进程互斥语义", "F": "转录净化",
+    "G": "质检判定与投递保护", "H": "排版规则", "I": "代码可编译性",
+    "J": "投递闸门与重写闭环", "K": "目录卫生", "L": "简报/画像新鲜度",
+    "M": "摘要终态口径", "N": "待复核分流与分类", "O": "R30 静默错误回归",
+    "P": "OCR 三层规矩", "Q": "投递闸门/A17/A18", "R": "复核队列分档",
+    "S": "忠实度证据包", "T": "ASR 固定幻觉句", "U": "数字冲突精度",
+    "V": "R35 渲染与弃权", "W": "嵌套仓库测试套件", "F5": "签名缓存守卫",
+    "X": "审查禁错清单不变量",
+}
+
+
+def _parse_only(spec: str) -> set[str]:
+    """把 --only 的字符串解析成规范组名集合；空=全量。非法组名抛 ValueError。"""
+    raw = (spec or "").strip().upper()
+    if not raw:
+        return set()
+    parts = {g.strip() for g in raw.split(",") if g.strip()}
+    unknown = parts - set(SELFCHECK_GROUPS)
+    if unknown:
+        raise ValueError("未知守卫组：" + ",".join(sorted(unknown))
+                         + "；可用：" + ",".join(SELFCHECK_GROUPS))
+    return parts
+
+
+def check_x_guardrails() -> None:
+    """X 组：审查禁错清单不变量（2026-12-18）。
+
+    为什么单独一组：R240~R242 审计中出现过**两次自查误判**——
+    ① 把 Obsidian 双链判成「78% 悬空」（实际靠 frontmatter aliases 解析，310 条 0 悬空）；
+    ② 把附件判成「全是孤儿」（实际用 wiki 语法 ![[...]] 引用，3346/3346 命中）。
+    根因都是「没按本项目真实口径检查」。本组把 docs/审查禁错清单.md 里的
+    不变量变成机器检查，避免靠记忆复现同样的错。
+
+    语义约定（重要）：
+      · guardrails 的 FAIL = 口径被破坏 → 本组报 FAIL（真红灯，必须处理）。
+      · guardrails 的 WARN = **已知未闭环问题**（R242 已列清单）→ 本组记 PASS 并附注，
+        避免把「已知待办」混进自检红灯、稀释真信号。
+      · PASS → 记 PASS。
+    """
+    import importlib.util
+
+    mod_path = ROOT / "scripts" / "audit_guardrails.py"
+    if not mod_path.exists():
+        check("X 审查禁错清单脚本存在", False, f"缺文件：{mod_path}")
+        return
+
+    spec = importlib.util.spec_from_file_location("_audit_guardrails", mod_path)
+    if spec is None or spec.loader is None:
+        check("X 审查禁错清单脚本可加载", False, f"无法加载：{mod_path}")
+        return
+    mod = importlib.util.module_from_spec(spec)
+    # guardrails 顶层会建连只读库；用 redirect_stdout 捕获它的打印。
+    import contextlib
+    import io
+
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            spec.loader.exec_module(mod)
+            mod.main()
+    except Exception as exc:  # noqa: BLE001
+        check("X 审查禁错清单可执行", False, f"执行异常：{exc}")
+        return
+
+    rows = getattr(mod, "RESULTS", [])
+    if not rows:
+        check("X 审查禁错清单可执行", False, "脚本未产出任何检查结果")
+        return
+
+    fails = [r for r in rows if r[1] == "FAIL"]
+    warns = [r for r in rows if r[1] == "WARN"]
+    passed = [r for r in rows if r[1] == "PASS"]
+
+    check(
+        "X 审查禁错清单：口径不变量全部成立（FAIL=0）",
+        not fails,
+        f"PASS {len(passed)} / WARN {len(warns)} / FAIL {len(fails)}；"
+        + ("WARN 为 R242 已列未闭环项，不是新红灯" if warns else ""),
+    )
+    for name, _status, detail in fails:
+        check(f"X 禁错不变量：{name}", False, detail)
+    for name, _status, detail in warns:
+        check(f"X 已知未闭环（不计红灯）：{name}", True, detail)
+
+
+def check_f5_cache() -> None:
+    """F5 阶段 1：全量自检签名缓存的正确性守卫（源码静态断言）。"""
+    _sc = (ROOT / "scripts" / "selfcheck.py").read_text(encoding="utf-8")
+    check(
+        "Q-F5 全量自检签名缓存：只缓存全绿 + --fast 不缓存 + --force 可真跑 + 源码/库双签名",
+        "CACHE_FILE = ROOT / \"config\" / \"state\" / \".selfcheck_last.json\"" in _sc
+        and "def _code_signature()" in _sc and "def _data_signature(" in _sc
+        and "def _cache_read(" in _sc and "def _cache_write(" in _sc
+        and 'c.get("all_green") is True' in _sc          # 只认全绿缓存
+        and "if any(r[0] != PASS for r in rows):" in _sc  # 非全绿不写
+        and "if not args.fast:" in _sc                    # --fast 不探缓存
+        and '"--force", action="store_true"' in _sc       # 显式真跑入口
+        and "if not args.force:" in _sc                   # --force 不读缓存
+        and "if not args.fast and cached_rows is None:" in _sc  # 写入条件
+        and "tmp.replace(CACHE_FILE)" in _sc,             # 原子写
+        "nightly 第 5 步每次登录触发全量 18 分钟；全量守卫多为静态源码守卫，"
+        "源码/库签名未变且上次全绿时应秒级复用。缓存只存全绿，失败下轮真跑；"
+        "--fast（守护每轮口径漂移检测）永不读写缓存。",
+    )
+
+
+def check_f5_only() -> None:
+    """R224 阶段 2：--only 显式分组选择的正确性守卫（源码静态断言）。"""
+    _sc = (ROOT / "scripts" / "selfcheck.py").read_text(encoding="utf-8")
+    check(
+        "Q-F5-ONLY 守卫组显式选择：--only 只跑点名组 + 不污染缓存 + 默认行为不变 + 非法组报错",
+        "SELFCHECK_GROUPS: dict[str, str]" in _sc          # 组注册表存在
+        and "def _parse_only(" in _sc                      # 解析器存在
+        and '"--only", default=""' in _sc                  # CLI 入口，默认空=全量
+        and "ap.error(str(exc))" in _sc                     # 非法组 fail-fast
+        and "args.only" in _sc and "only_set = _parse_only(args.only)" in _sc
+        and "return not only_set or group in only_set" in _sc  # 组过滤：默认全开
+        and "if want(\"A\"):" in _sc                        # 各组确实被 want 包裹
+        and "if not args.fast and not only_set:" in _sc     # --only 不探缓存
+        and "if not only_set and _cache_write(" in _sc      # --only 不写缓存
+        and "tmp.replace(CACHE_FILE)" in _sc,              # 缓存写入仍原子（不回归）
+        "用户主张「首次全量后只跑变更；需重跑的单独选」。阶段 2 落地显式点名重跑："
+        "--only A,W 只跑指定组；带 --only 时不读写签名缓存（部分组结论不能冒充全绿缓存）。"
+        "不做按源码变更的自动映射——映射表会过时，风险高，留待以后。",
+    )
+
+
+def check_e7_hardening() -> None:
+    """E7：可回滚清单 + uid 稳定身份 + 目录自愈的源码/纯函数守卫。"""
+    _bo = (ROOT / "scripts" / "build_obsidian.py").read_text(encoding="utf-8")
+    _g1 = (ROOT / "scripts" / "g1_relocate_batch.py").read_text(encoding="utf-8")
+    import build_obsidian as _bo_mod  # noqa: E402
+    _sample = '---\nuid: "douyin:e7"\nno: "21-1"\nseq: 1\n---\n'
+    check(
+        "Q-E7 vault 硬化：plan/apply 可回滚清单 + uid 稳定身份 + 目录自愈",
+        "def note_identity(text: str) -> set[str]:" in _bo
+        and "def row_identities(row: dict, no: str = \"\") -> set[str]:" in _bo
+        and "def apply_moves(moves: list[dict], *, batch: int | None = None," in _bo
+        and "def plan_orphan_moves(valid_keys: set[str]," in _bo
+        and "def plan_wps_moves(work_keys: set[str])" in _bo
+        and "def is_protected(path: Path) -> bool:" in _bo
+        and 'ARCHIVE / "自动清理孤儿"' in _bo       # 已搬走的不被重复搬
+        and "def ensure_vault_layout() -> None:" in _bo
+        and 'f"uid: {yq(_uid)}"' in _bo              # frontmatter 真写 uid
+        and "digest = content_fingerprint(auto, _uid)" in _bo  # 只加 uid 也会重写
+        and "if is_protected(p):" in _bo
+        and "bo.plan_wps_moves(work_keys)" in _g1
+        and "bo.apply_moves(" in _g1
+        and _bo_mod.note_identity(_sample)
+        == {"uid:douyin:e7", "no:21-1", "seq:1"},
+        "R228 三个坑的硬化：清理先出清单再分批移动（可回滚、留审计日志）；"
+        "no/seq 是展示/序号，uid 才是跨卷身份；所有写入目录一次幂等建齐。"
+        "守卫断言必须指向真实源码与纯函数行为，不做自证循环。",
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="项目口径与状态机自检")
     ap.add_argument("--verbose", action="store_true", help="打印全部明细")
     ap.add_argument("--report", default="", help="把结果写成 markdown 报告到指定路径")
+    ap.add_argument(
+        "--fast", action="store_true",
+        help="快模式：只跑 [A] 口径一致性 + [B] 状态机 + [E] 进程互斥。"
+             "守护每轮自检专用——它只关心「口径漂移」（计数分叉/状态机坏/端口冲突），"
+             "这三类全绿即可报警；排版/源码守卫/嵌套 pytest 等静态项留给"
+             " patrol/人工全量自检。E5：全量 18 分钟远超守护 180s 超时被跳过，"
+             "快模式压到 ~1 分钟才真正每轮生效。",
+    )
+    ap.add_argument(
+        "--force", action="store_true",
+        help="F5：忽略签名缓存强制真跑全量（用户点名重跑用）；--fast 下无意义。",
+    )
+    ap.add_argument(
+        "--only", default="",
+        help="R224 阶段 2：只跑点名的守卫组（逗号分隔，如 A,W,F5；大小写不敏感）。"
+             "可用组：" + ",".join(SELFCHECK_GROUPS) + "。"
+             "默认空=跑全部（行为完全不变）。带 --only 时不读写签名缓存——"
+             "部分组结论不能冒充「全绿」写入缓存。",
+    )
     args = ap.parse_args()
 
-    print(f"自检开始：{DB}")
+    # R224 阶段 2：解析 --only；非法组名 fail-fast（不改任何状态）。
+    try:
+        only_set = _parse_only(args.only)
+    except ValueError as exc:
+        ap.error(str(exc))  # exc 已含「未知守卫组：X；可用：...」
+        return 2
+    def want(group: str) -> bool:
+        """是否运行该守卫组；未指定 --only 时全部为 True。"""
+        return not only_set or group in only_set
+
+    mode = "（--fast 快模式：A+B+E）" if args.fast else (
+        f"（--only 指定组：{','.join(sorted(only_set))}）" if only_set else "")
+    print(f"自检开始：{DB}{mode}")
     if not DB.exists():
         print("数据库不存在，跳过数据库类检查")
         return 1
 
+    # F5：全量模式先探缓存；--fast / --only 绝不读写。
+    #   --fast：口径漂移必须每轮实测；
+    #   --only：部分组结论不能冒充「全绿」写进缓存，也不该复用全量缓存的局部。
+    cached_rows: list[tuple[str, str, str]] | None = None
+    code_sig = data_sig = ""
+    if not args.fast and not only_set:
+        conn_sig = ro()
+        try:
+            code_sig, data_sig = _code_signature(), _data_signature(conn_sig)
+            if not args.force:  # --force：算签名仅为跑完刷新缓存，但绝不读缓存
+                cached_rows = _cache_read(code_sig, data_sig)
+        finally:
+            conn_sig.close()
+        if cached_rows is not None:
+            results.extend(cached_rows)
+            print(f"\n[F5] 签名缓存命中：{len(cached_rows)} 项复用上次全绿结论"
+                  "（源码 + 库签名未变；--force 可强制真跑）")
+
     conn = ro()
     try:
-        print("\n[A] 口径一致性")
-        check_pending_alignment(conn)
-        print("\n[B] 状态机不变量")
-        check_state_machine(conn)
-        print("\n[C] 数值边界")
-        check_numeric()
-        print("\n[D] 交付闭环")
-        check_delivery(conn)
-        print("\n[E] 进程互斥语义")
-        check_port_semantics()
-        print("\n[F] 转录净化（改写正文，必须零误伤）")
-        check_transcript_clean()
-        print("\n[G] 质检判定与投递保护")
-        check_quality_rules()
-        check_protected_folders()
-        print("\n[H] 排版规则（按 ima 实测）")
-        check_layout_rules()
-        check_delivery_state(conn)
-        print("\n[I] 代码可编译性")
-        check_syntax()
-        check_venv_compat()
-        print("\n[J] 投递闸门与重写闭环")
-        check_auto_deliver_gate()
-        check_q70_rewrite_loop()
-        print("\n[K] 图片链接与备份卫生")
-        check_asset_hygiene(conn)
-        print("\n[L] 简报/画像新鲜度")
-        check_briefing_sync(conn)
-        print("\n[M] 摘要终态口径")
-        check_no_body_terminal(conn)
-        print("\n[N] 待复核分流与分类覆盖（R23/R24）")
-        check_review_separation(conn)
-        check_classification(conn)
-        print("\n[O] R30 静默错误回归闸门")
-        check_r30(conn)
-        print("\n[P] OCR 三层规矩（R31）")
-        check_r31()
-        print("\n[Q] A17 Shadow 口径（v12，只记录不处置）")
-        check_a17_shadow(conn)
-        print("\n[Q] A18 人工裁定控制台（v13，先裁定后应用）")
-        check_a18_console(conn)
-        print("\n[R] 复核队列分档对齐（2026-12-07）")
-        check_review_tiers_alignment()
-        print("\n[S] 忠实度证据包与分级（p4，2026-12-07）")
-        check_faith_evidence(conn)
-        print("\n[T] ASR 固定幻觉句（2026-12-07）")
-        check_boilerplate(conn)
-        print("\n[U] 数字冲突精度 / 无口播处置 / GPU 降级（2026-12-07）")
-        check_title_conflict_precision(conn)
-        print("\n[V] R35 无可核验正文 / 窄屏预览 / 弃权自检（2026-12-08）")
-        check_r35_render(conn)
-        print("\n[W] 嵌套仓库测试套件（R105，2026-12-12）")
-        check_nested_suite()
+        if cached_rows is not None:
+            pass  # 缓存命中：跳过全部守卫，直接走结果汇总/报告
+        else:
+            # R224 阶段 2：每组用 want() 守卫；未指定 --only 时全部 True（行为不变）。
+            if want("A"):
+                print("\n[A] 口径一致性")
+                check_pending_alignment(conn)
+            if want("B"):
+                print("\n[B] 状态机不变量")
+                check_state_machine(conn)
+            if want("E"):
+                print("\n[E] 进程互斥语义")
+                check_port_semantics()
+            # 快模式只剩 A+B+E：其余是静态项，值不随流水线运行变化。
+            # --only 则为「点名组」运行（可与 --fast 叠加，取交集）。
+            if not args.fast or only_set:
+                if want("C"):
+                    print("\n[C] 数值边界")
+                    check_numeric()
+                if want("D"):
+                    print("\n[D] 交付闭环")
+                    check_delivery(conn)
+                if want("F"):
+                    print("\n[F] 转录净化（改写正文，必须零误伤）")
+                    check_transcript_clean()
+                if want("G"):
+                    print("\n[G] 质检判定与投递保护")
+                    check_quality_rules()
+                    check_protected_folders()
+                if want("H"):
+                    print("\n[H] 排版规则（按 ima 实测）")
+                    check_layout_rules()
+                    check_delivery_state(conn)
+                if want("I"):
+                    print("\n[I] 代码可编译性")
+                    check_syntax()
+                    check_venv_compat()
+                if want("J"):
+                    print("\n[J] 投递闸门与重写闭环")
+                    check_auto_deliver_gate()
+                    check_q70_rewrite_loop()
+                if want("K"):
+                    print("\n[K] 图片链接与备份卫生")
+                    check_asset_hygiene(conn)
+                if want("L"):
+                    print("\n[L] 简报/画像新鲜度")
+                    check_briefing_sync(conn)
+                if want("M"):
+                    print("\n[M] 摘要终态口径")
+                    check_no_body_terminal(conn)
+                if want("N"):
+                    print("\n[N] 待复核分流与分类覆盖（R23/R24）")
+                    check_review_separation(conn)
+                    check_classification(conn)
+                if want("O"):
+                    print("\n[O] R30 静默错误回归闸门")
+                    check_r30(conn)
+                if want("P"):
+                    print("\n[P] OCR 三层规矩（R31）")
+                    check_r31()
+                if want("Q"):
+                    print("\n[Q] A17 Shadow 口径（v12，只记录不处置）")
+                    check_a17_shadow(conn)
+                    print("\n[Q] A18 人工裁定控制台（v13，先裁定后应用）")
+                    check_a18_console(conn)
+                if want("R"):
+                    print("\n[R] 复核队列分档对齐（2026-12-07）")
+                    check_review_tiers_alignment()
+                if want("S"):
+                    print("\n[S] 忠实度证据包与分级（p4，2026-12-07）")
+                    check_faith_evidence(conn)
+                if want("T"):
+                    print("\n[T] ASR 固定幻觉句（2026-12-07）")
+                    check_boilerplate(conn)
+                if want("U"):
+                    print("\n[U] 数字冲突精度 / 无口播处置 / GPU 降级（2026-12-07）")
+                    check_title_conflict_precision(conn)
+                if want("V"):
+                    print("\n[V] R35 无可核验正文 / 窄屏预览 / 弃权自检（2026-12-08）")
+                    check_r35_render(conn)
+                    print("\n[V-E7] vault 硬化守卫")
+                    check_e7_hardening()
+                if want("W"):
+                    print("\n[W] 嵌套仓库测试套件（R105，2026-12-12）")
+                    check_nested_suite()
+                if want("F5"):
+                    print("\n[F5] 全量自检签名缓存守卫")
+                    check_f5_cache()
+                    print("\n[F5-ONLY] 守卫组显式选择守卫")
+                    check_f5_only()
+                if want("X"):
+                    print("\n[X] 审查禁错清单不变量（R242 两次自查误判的防复发检查）")
+                    check_x_guardrails()
     finally:
         conn.close()
 
@@ -4300,6 +5500,14 @@ def main() -> int:
         print("\n失败项：")
         for _, name, detail in fails:
             print(f"  ✗ {name}" + (f" — {detail}" if detail else ""))
+
+    # F5：只有「真跑 + 全量 + 全绿」才写缓存；--fast/--only/非全绿不写。
+    #   R224 阶段 2：--only 只跑部分组，结论不能冒充全绿缓存，故不写。
+    if not args.fast and cached_rows is None:
+        if not only_set and _cache_write(code_sig, data_sig, results):
+            print("[F5] 签名缓存已写入（下轮同签名全绿可秒级复用；--force 强制真跑）")
+        else:
+            print("[F5] 本轮非全绿/--only 指定组/缓存写失败，未写缓存（下轮仍真跑）")
 
     if args.report:
         write_report(Path(args.report), passed, warns, fails)

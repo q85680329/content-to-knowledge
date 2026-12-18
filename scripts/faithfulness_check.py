@@ -44,6 +44,9 @@ from core.near_match import (  # noqa: E402  (Q62 同音/近音归一)
 )
 from core.grounding import check_grounding  # noqa: E402  R26：确定性校验作线索
 from core.title_anchor import title_conflicts  # noqa: E402  p4：标题数字冲突
+from core.performance_demo import (  # noqa: E402  弹奏词面单源（12-11 form-7）
+    is_performance_demo, performance_demo_reason,
+)
 from core.evidence import (  # noqa: E402  p4：证据包（同源、含 OCR、带指纹）
     MIN_OCR_EVIDENCE, MIN_LABEL_ITEMS, EvidencePack, build_pack,
     full_source, has_verifiable_body, ocr_label_items,
@@ -219,7 +222,17 @@ SOURCE_LIMIT = 12000   # 校验原文取多少字（不是 4000：摘要覆盖�
 #
 # p3（2026-12-06）：证据源从「仅正文」改为「标题 + 正文」。
 # p2（2026-12-06）：RAGAS 分数口径。
-PROMPT_VERSION = "p4-2026-12-07"
+# p4-2026-12-18（2026-12-18 用户拍板「机制+分级都做」）：
+#   ①「口播有效字」口径修正——core.evidence.effective_speech_chars 此前
+#      算的是 primary_text()，无口播时会回退到画面文字，于是图文条目的
+#      「口播有效字」其实是 OCR 字数，与 core.forms.speech_evidence_chars()
+#      （只算口播，被 5 个审计脚本与形态判定共用）口径不一致。现统一为
+#      只算口播。实测 57 条 ok 条目是靠旧口径蒙混过关的，需重判。
+#   ② 规则分支也写证据指纹（此前只有 LLM 分支带 fp=xxx）。
+PROMPT_VERSION = "p4-2026-12-18"
+
+# 已被取代的口径版本。core.faith_freshness 用它识别「结论是旧口径判的」。
+STALE_PROMPT_VERSIONS = ("p4-2026-12-07",)
 
 # 正文有效口播字数下限：低于此值视为「没有可核验的正文」。
 # 依据（2026-12-07 实测 58 条幻觉句命中）：整条只有一句 ASR 幻觉的，
@@ -393,6 +406,20 @@ def check_one(source: str, summary: str, title: str = "") -> tuple[str, str]:
     return check_pack(pack, summary)
 
 
+# 弹奏类证据不足免检的 note 前缀（守卫 / 审计报告认这一个标记）。
+PLAY_FAITH_EXEMPT_NOTE = "弹奏类证据不足免检"
+
+
+def play_exempt(pack: EvidencePack) -> bool:
+    """证据不足时是否按弹奏类拍板免核摘要忠实度。纯函数、词面单源。
+
+    与 decision_policy ⓪ 出口共用 core.performance_demo.PLAY_WORDS，但**不复制**
+    它的 video / 非游戏 / 非硬推销三道门：那三道门决定的是归卷层级，这里
+    只决定「没有原文时还要不要核摘要」，判据是「有没有原文」而非「是不是视频」。
+    """
+    return is_performance_demo(f"{pack.title or ''} {pack.hashtags or ''}")
+
+
 def check_pack(pack: EvidencePack, summary: str) -> tuple[str, str]:
     """返回 (faith_status, note)。status 可能是 unknown（模型无有效输出）。
 
@@ -430,11 +457,34 @@ def check_pack(pack: EvidencePack, summary: str) -> tuple[str, str]:
     ocr_chars = ocr_evidence_chars(pack.ocr_text)
     label_items = ocr_label_items(pack.ocr_text)
     if not has_verifiable_body(speech, pack.ocr_text):
+        # 【2026-12-18 用户拍板】把 12-11「弹奏类直接判进主卷，不人工核实」
+        # 补到忠实度这一层。乐器弹奏短视频天然没口播、没画面文字，
+        # has_verifiable_body 的 40/20/3 阈值对它必然不达标 → 整类被判
+        # suspect → 挤进待复核队列（实测 103 条「证据不足」里 80 条是这类）。
+        # 词面判定复用 core.performance_demo.PLAY_WORDS 单源，不另写词表；
+        # 与 decision_policy ⓪ 出口同词面，但忠实度层不需要游戏门/推销门
+        # （那两道门决定的是**归卷层级**，这里只决定**要不要核摘要**）。
+        # 返回 ok 而非新状态：write_verdict 会顺手清 needs_rewrite，
+        # 且 FAITH_PENDING_WHERE 只捡 faith_status 为空的，不会被反复重判。
+        if play_exempt(pack):
+            return "ok", (
+                f"{PLAY_FAITH_EXEMPT_NOTE}（命中 {performance_demo_reason(pack.title)}；"
+                f"口播有效字 {speech} < {NO_SPEECH_MIN_CHARS}，"
+                f"画面文字有效字 {ocr_chars} < {MIN_OCR_EVIDENCE}，"
+                f"画面标签清单 {len(label_items)} < {MIN_LABEL_ITEMS}）"
+                "——弹奏类按 12-11/12-18 拍板免核摘要忠实度"
+                f"｜证据={pack.basis()}(fp={pack.fingerprint})"
+            )
         return "suspect", (
             f"正文无可核验内容（口播有效字 {speech} < {NO_SPEECH_MIN_CHARS}，"
             f"画面文字有效字 {ocr_chars} < {MIN_OCR_EVIDENCE}，"
             f"画面标签清单 {len(label_items)} < {MIN_LABEL_ITEMS}），"
             "摘要只能由标题推测，不可核验"
+            # 【2026-12-18】规则分支也要留证据指纹。此前只有走 LLM 的分支
+            # 带 "证据=...(fp=xxx)"，规则分支没带 → faith_evidence 是空的
+            # → core.faith_freshness 无法比对，只能按「无从确认判定依据」
+            # 处理，白白多跑一轮重判。补上后指纹机制对全部条目生效。
+            f"｜证据={pack.basis()}(fp={pack.fingerprint})"
         )
     evidence = render_for_judge(pack)
     prompt = PROMPT.format(
@@ -582,8 +632,11 @@ def _title_number_conflicts(pack: EvidencePack, summary: str) -> list[dict]:
 # 已知代价（有意接受）：ASR 写「13块5」、摘要写「13.5」这类合法换算会被
 # 误标——靠人工复核兜底，2026-12-10 全库实测同类误报 ≤2 条。
 _VER_TOKEN = re.compile(r"(?<![\d.])\d+(?:\.\d+)+(?![\d.])")
+# 2026-12-18 修：host 原来允许吃数字 → 「PS beta25.0」被切成
+# host="beta2" / ver="5.0"，判定于是去查一个证据里根本不存在的「5.0」。
+# host 只吃字母，数字全部归版本号。
 _HOSTED_VER = re.compile(
-    r"(?<![A-Za-z0-9.])([A-Za-z][A-Za-z0-9]{2,19})[ \-]?v?(\d+(?:\.\d+)+)")
+    r"(?<![A-Za-z0-9.])([A-Za-z][A-Za-z]{2,19})[ \-]?v?(\d+(?:\.\d+)+)")
 _DOTNAME = re.compile(
     r"(?<![A-Za-z0-9.])[A-Za-z][A-Za-z0-9-]{1,20}\.[A-Za-z]{2,8}(?![A-Za-z0-9])")
 _CAPSMERGE = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]{4,}(?![A-Za-z0-9])")
@@ -603,8 +656,50 @@ def _norm_evidence(text: str, *, keep_dots: bool) -> str:
     return s
 
 
+def _norm_evidence_loose(text: str) -> str:
+    """版本号专用的**宽松**归一：保留 - _ . 与空格。
+
+    连字符在版本号里是**分隔符**——「iOS14.4-14.5」是**两个**版本号。
+    删掉连字符会粘成「14.414.5」，两个版本号一起毁掉（实测导致 iOS14.4
+    与 14.5 各被误判一次「无依据」）。所以版本号匹配要同时看两种归一。
+    """
+    s = text.translate(_FW_DIGITS).casefold()
+    return re.sub(r"(?<=\d),(?=\d{3})", "", s)  # 千分位
+
+
+_NUM_SEG = re.compile(r"\d+(?:\.\d+)+")
+
+
 def _ver_in_evidence(evi_vers: str, ver: str) -> bool:
-    return re.search(rf"(?<![\d.]){re.escape(ver)}(?![\d.])", evi_vers) is not None
+    """摘要版本号是否被证据覆盖。
+
+    2026-12-18 修：原来用「严格数字边界」匹配，把三类合法写法判成编造——
+      ① 连字符被归一化删掉：标题「iOS14.4-14.5」→「ios14.414.5」，
+         14.4 / 14.5 前面紧邻数字 → 边界匹配失败；
+      ② 版本号前缀省略：证据「v26100.1742」，摘要写「0.1742」；
+      ③ 前导数字省略：证据「beta25.0」，摘要写「5.0」。
+    改成「尾段对齐」：摘要版本号的**末段**必须与证据某个版本号的末段相同；
+    段数相同时允许首段是证据对应段的**尾串**（省前缀 / 省前导位）。
+
+    方向性偏置（有意接受）：这条规则的性质是「缺失即违规」，所以宁可
+    漏抓也不能误伤——「摘要写 9.0 / 证据写 19.0」会被放过（实测无此类
+    真违规，代价远小于误伤进人工队列）。
+    """
+    v = ver.split(".")
+    for m in _NUM_SEG.finditer(evi_vers):
+        seq = m.group(0).split(".")
+        if len(seq) < len(v):
+            if seq == v:
+                return True
+            continue
+        tail = seq[-len(v):]
+        if tail == v:
+            return True
+        # 首段是证据对应段的尾串：证据 "26100" 覆盖摘要 "0"；
+        # 证据 "25" 覆盖摘要 "5"（前导位省略）。
+        if tail[1:] == v[1:] and len(tail[0]) >= len(v[0]) and tail[0].endswith(v[0]):
+            return True
+    return False
 
 
 def fabricated_tokens(pack: EvidencePack, summary: str) -> list[dict]:
@@ -620,6 +715,8 @@ def fabricated_tokens(pack: EvidencePack, summary: str) -> list[dict]:
     if not evi.strip():
         return []
     evi_vers = _norm_evidence(evi, keep_dots=True)
+    # 版本号匹配同时看两种归一：删连字符版 + 保留连字符版（见 _norm_evidence_loose）
+    evi_vers_all = evi_vers + "\n" + _norm_evidence_loose(evi)
     evi_names = _norm_evidence(evi, keep_dots=False)
     out: list[dict] = []
 
@@ -640,13 +737,13 @@ def fabricated_tokens(pack: EvidencePack, summary: str) -> list[dict]:
     for v in sorted(set(_VER_TOKEN.findall(s)) - hosted_vers):
         if v in _price_like:
             continue
-        if not _ver_in_evidence(evi_vers, v):
+        if not _ver_in_evidence(evi_vers_all, v):
             add(f"摘要写版本号 {v}，标题/口播/画面文字中均无依据（机械回溯）")
 
     # 宿主 + 版本（WorkBuddy 8.0 / GLM-4.5 / Seedance2.5）
     for host, ver in sorted(hosted_pairs):
         host_in = host.casefold() in evi_names
-        ver_in = _ver_in_evidence(evi_vers, ver)
+        ver_in = _ver_in_evidence(evi_vers_all, ver)
         if not host_in and not ver_in:
             add(f"摘要写 {host}{ver}，标题/口播/画面文字中均无依据（机械回溯）")
         elif host_in and not ver_in:

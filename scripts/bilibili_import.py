@@ -58,6 +58,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 from core import store  # noqa: E402
 from core import schema_llm  # noqa: E402
 from core.evidence import MIN_SPEECH_CHARS  # noqa: E402
+from core.decision_policy import USER_IMPORT_MARKER  # noqa: E402
 
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 NOTE_DIR = ROOT / "bilibili-kb"
@@ -543,7 +544,7 @@ def ingest(row: dict, *, dry_run: bool,
             (uid, "bilibili", native_id, row["title"], row["author"], now,
              source_url, "未归类", "ok", len(row["subtitle"]), str(note_path),
              "bilibili-subtitle", now, now, "video", "", "", "done", "",
-             "", "", "", "keep", 10, "用户主动导入，跳过抖音价值过滤"),
+             "", "", "", "keep", 10, f"{USER_IMPORT_MARKER}，跳过抖音价值过滤"),
         )
         store.save_transcript(
             conn, uid=uid, native_id=native_id, text=row["subtitle"], duration=0,

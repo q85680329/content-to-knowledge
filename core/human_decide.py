@@ -27,6 +27,7 @@ from .decision_policy import (
     LAYER_EXCLUDED,
     LAYER_REVIEW,
     POLICY_VERSION,
+    REASON_CODES,
     R_HUMAN_DECIDED,
     Decision,
 )
@@ -67,7 +68,17 @@ def override_decision(decision: Decision, over: Override | None) -> Decision:
     # 再无条件 append 一次就成了 ["HUMAN_DECIDED","HUMAN_DECIDED"]。
     # 实测 9 条这样落库（凡是被 redecide_stale 重算过一次的人工条目都会中）。
     # 码重复不影响层态，但会让人工覆盖率统计与 reason_codes 面板重复计数。
-    codes = tuple(dict.fromkeys((*over.reason_codes, R_HUMAN_DECIDED)))
+    #
+    # 【2026-12-18 补】只保留**已知码**。控制台复核页在 12-12/12-13 登记人工
+    # 裁定时写的是野码 `manual_review_drop` / `manual_review_keep`（不在
+    # dp.REASON_CODES 里）；12-14 修了写入端但存量没清。18 日升 policy_version
+    # 触发全库重判时，这些野码被原样带进 items.reason_codes → Q6 亮红。
+    # 存量已由 scripts/clean_wild_reason_codes.py 清洗；这里做防御，
+    # 保证再有历史脏数据也不会流进 items。
+    codes = tuple(c for c in dict.fromkeys((*over.reason_codes, R_HUMAN_DECIDED))
+                  if c in REASON_CODES)
+    if not codes:                      # 兜底：至少留一个已知码（Q6 要求非空）
+        codes = (R_HUMAN_DECIDED,)
     return Decision(over.layer, over.status, codes, POLICY_VERSION)
 
 

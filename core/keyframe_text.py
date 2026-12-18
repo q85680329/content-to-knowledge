@@ -51,6 +51,23 @@ _BARE = re.compile(
     rf"(?:\A|[\n|])\s*(?:\d{{1,2}}\s*[).、）]\s*)?"
     rf"[「\"']?\s*({_KINDS})\s*[」\"']?\s*[：:]?"
 )
+# 写法 C：行内编号标记（前面有内容，不是行首）。
+#
+# 2026-12-18 实测（_diag_r241c.py）：生成侧常把两段挤在一行——
+#   「[关键帧] 1) 「画面」：… 2) 「文字」：…」
+# 写法 B 的段首约束让第 2 段的标记不被识别，于是整段「文字」被归进描述侧，
+# 真实画面文字全丢 → ``ocr_evidence_chars`` 判 0 → 87 条条目的证据失真，
+# 其中 74 条现状有效字=0、修好后 >0（合计 +4417 字）。这些条目被
+# 「正文无可核验内容」规则分支直接判 suspect，白进人工队列。
+#
+# 启用条件：**已经识别到编号式段首标记**（1) / 2. / 1））。编号序列是生成侧的
+# 强结构信号，正文里几乎不会出现「2) 「文字」：」这种写法；没有编号标记时
+# 仍走段首约束，避免把正文里的「文字」两个字错当成分段点。
+# 前置断言 (?<=[^\s\n|]) 保证它是行内（前面有实际内容），不会与写法 B 重复。
+_INLINE_NUM = re.compile(
+    rf"(?<=[^\s\n|])\d{{1,2}}\s*[).、）]\s*[「\"']?\s*({_KINDS})\s*[」\"']?\s*[：:]?"
+)
+_NUMBERED = re.compile(r"\s*\d{1,2}\s*[).、）]")
 _EMPTY = re.compile(r"^[\s|｜]*$")
 _NONE_WORD = re.compile(r"^(?:无|無|没有|暂无)[。.、,，\s]*$")
 _LEAD_PUNCT = " \t|｜：:，,、。"
@@ -80,6 +97,14 @@ def split(text: str | None) -> tuple[str, str]:
     # 不会把正文里的「文字」两个字错当成分段点。只有在段首一个都没找到时，
     # 才退回「括号标记」兜底（标记被写在句子中间的少数条目）。
     marks = list(_BARE.finditer(body))
+    # 【2026-12-18】段首标记带编号时，允许行内编号标记作为分段点。
+    # 见 _INLINE_NUM 的说明：单行「1) 画面：… 2) 文字：…」格式此前会把
+    # 「文字」段整段归进描述侧，导致真实画面文字被丢弃（实测 87 条）。
+    if marks and any(_NUMBERED.match(m.group(0)) for m in marks):
+        extra = [m for m in _INLINE_NUM.finditer(body)
+                 if not any(abs(m.start() - x.start()) < 4 for x in marks)]
+        if extra:
+            marks = sorted(marks + extra, key=lambda m: m.start())
     if not marks:
         marks = list(_BRACKET.finditer(body))
     if not marks:

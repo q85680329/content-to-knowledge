@@ -56,7 +56,7 @@ def pick(conn: sqlite3.Connection, limit: int, only: str) -> list[sqlite3.Row]:
     按 note 筛只能捞到 25 条。
     """
     rows = conn.execute(
-        """select i.uid, i.native_id, i.title, i.play_urls, i.bucket,
+        """select i.uid, i.native_id, i.title, i.play_urls, i.bucket, i.platform,
                   t.text, t.halluc_note, t.polish_status
            from items i join transcripts t on t.uid = i.uid
            where t.status='ok' and t.text != ''
@@ -66,7 +66,7 @@ def pick(conn: sqlite3.Connection, limit: int, only: str) -> list[sqlite3.Row]:
     for r in rows:
         if only and only not in r["uid"] and only not in r["native_id"]:
             continue
-        if has_loop(detect_text(r["text"] or "").flags):
+        if has_loop(detect_text(r["text"] or "", r["platform"]).flags):
             out.append(r)
     return out[:limit] if limit else out
 

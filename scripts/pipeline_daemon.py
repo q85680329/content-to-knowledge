@@ -742,12 +742,20 @@ def run_selfcheck() -> str | None:
     把自检挂进主循环，等于给「口径漂移」装了个自动报警器。
 
     只读，不改任何数据状态；失败只记录，不影响流水线继续跑。
+
+    E5（2026-12-16）：跑 --fast 快模式（selfcheck.py 的 A+B+E 口径漂移守卫）。
+    覆盖索引到位前 pending_counts 单次 42s、全量自检 18 分钟，守护 180s
+    超时每轮被跳过；快模式实测 58s，真正每轮生效。全量仍由 patrol 覆盖。
     """
     if not SELFCHECK_SCRIPT.exists():
         return None
     try:
+        # E5（2026-12-16）：守护每轮自检改跑 --fast（A+B+E 口径漂移守卫）。
+        # 全量自检 18 分钟远超 180s 上限 → 每轮超时被跳过、形同虚设；
+        # 快模式实测 58s，真正每轮生效。静态守卫（排版/源码/嵌套 pytest）
+        # 由 patrol 的 600s 全量覆盖，不占守护轮次。
         proc = subprocess.run(
-            [str(PY), str(SELFCHECK_SCRIPT)],
+            [str(PY), str(SELFCHECK_SCRIPT), "--fast"],
             cwd=str(ROOT), capture_output=True, timeout=180,
             creationflags=proc_flags.HIDDEN,
         )

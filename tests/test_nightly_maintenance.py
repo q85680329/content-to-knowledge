@@ -22,36 +22,53 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import nightly_maintenance as nm  # noqa: E402
 
 
+def _by_name(steps, name):
+    return next(s for s in steps if s["name"] == name)
+
+
 def test_build_steps_order_and_content():
     steps = nm.build_steps(backup_keep=10, rotate_apply=False,
                            enrich_limit=30, skip=set())
     names = [s["name"] for s in steps]
-    assert names == ["collect", "enrich_retry", "backup", "rotate"]
+    assert names == ["collect", "enrich_retry", "backup", "rotate", "selfcheck"]
     # collect 一键收网必须带 --apply（收网是自动入库的编排目标）
-    assert "--apply" in steps[0]["cmd"]
+    assert "--apply" in _by_name(steps, "collect")["cmd"]
     # enrich_retry 带 seed + limit
-    assert "--seed" in steps[1]["cmd"] and "30" in steps[1]["cmd"]
+    er = _by_name(steps, "enrich_retry")["cmd"]
+    assert "--seed" in er and "30" in er
+    # R223：selfcheck 必须跑**全量**——绝不能带 --fast 退化成快模式，
+    # 否则 C~W 静态守卫又没有自动触发路径（这正是本轮修的缺口）。
+    sc = _by_name(steps, "selfcheck")["cmd"]
+    assert "selfcheck.py" in sc[-1] and "--fast" not in sc
 
 
 def test_rotate_defaults_to_dry_run():
     steps = nm.build_steps(backup_keep=5, rotate_apply=False,
                            enrich_limit=10, skip=set())
-    rotate = steps[-1]
+    rotate = _by_name(steps, "rotate")
     assert "--apply" not in rotate["cmd"]
     assert "--rotate" in rotate["cmd"]
     # backup_keep=5 会被抬到最低 10（保守下限）
-    backup = steps[-2]
+    backup = _by_name(steps, "backup")
     assert "--keep" in backup["cmd"] and "10" in backup["cmd"]
 
     steps2 = nm.build_steps(backup_keep=10, rotate_apply=True,
                             enrich_limit=10, skip=set())
-    assert "--apply" in steps2[-1]["cmd"]
+    assert "--apply" in _by_name(steps2, "rotate")["cmd"]
+    # rotate-apply 不得误伤 selfcheck（它仍是不带 --apply 的全量自检）
+    assert "--fast" not in _by_name(steps2, "selfcheck")["cmd"]
 
 
 def test_skip_removes_steps():
     steps = nm.build_steps(backup_keep=10, rotate_apply=False,
                            enrich_limit=10, skip={"rotate", "backup"})
-    assert [s["name"] for s in steps] == ["collect", "enrich_retry"]
+    assert [s["name"] for s in steps] == ["collect", "enrich_retry", "selfcheck"]
+
+    # selfcheck 也可单独跳过（例如紧急排障、避免长耗时自检挡住备份）
+    steps2 = nm.build_steps(backup_keep=10, rotate_apply=False,
+                            enrich_limit=10, skip={"selfcheck"})
+    assert "selfcheck" not in [s["name"] for s in steps2]
+    assert [s["name"] for s in steps2] == ["collect", "enrich_retry", "backup", "rotate"]
 
 
 def test_dry_run_executes_nothing(tmp_path):

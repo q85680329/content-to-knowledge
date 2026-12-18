@@ -210,23 +210,87 @@ def test_r208_video_note_keeps_collapsed_examples_at_end():
     assert "> [!example]- 原图（1 张，点击展开）" in full
 
 
-def test_r210_gone_note_has_failed_status_and_warning():
+def test_r210_gone_note_has_archived_status_and_warning():
     extra = _mk_extra()
     extra["gone_at"] = "2026-12-10T10:58:09+00:00"
     fname, full, _imgs = bo.build_note(
         _mk_gone_row(), extra, "11-0064", "AI 与效率", {}, "ok")
-    assert 'status: "已失效"' in full
+    # 2026-12-16 改名收口：「已失效/原内容已失效」旧口径作废，统一「已离库（非链接失效）」
+    assert 'status: "已离库"' in full
     assert '失效日期: "2026-12-10"' in full
-    assert "> [!warning] 原内容已失效" in full
+    assert "> [!warning] 已离库（非链接失效）" in full
 
 
 def test_r210_platform_field_written():
     for uid, expect in (("douyin:x", "douyin"),
                         ("bilibili:BV1", "bilibili"),
-                        ("wechatfav:x", "wechatfav")):
+                        ("wechatfav:x", "wechatfav"),
+                        ("wps:abc123", "wps")):  # G1：WPS 不再兜底成抖音
         _fname, full, _i = bo.build_note(
             _mk_gone_row(uid), _mk_extra(), "11-0001", "AI 与效率", {}, "ok")
         assert f"platform: {expect}" in full
+
+
+def test_r227_wps_archive_fields_and_quicklook():
+    """G1：WPS 走档案式 frontmatter + 档案速览首屏，不渲染知识卡四段。"""
+    row = _mk_gone_row("wps:abc123")
+    row["title"] = "(2024.5.14)大连办事处费用项目稽核表.xlsx"
+    row["source_url"] = "file:///C:/WPS%20Cloud/WPSDrive/x/费用表.xlsx"
+    extra = _mk_extra()
+    extra["summary"] = "大连办事处费用稽核汇总"
+    extra["chars"] = 5000
+    _fname, full, _i = bo.build_note(row, extra, "21-0001", "待归类", {}, "ok")
+    for field in ("platform: wps", "type: 工作资料", "档案类别:", "系列:",
+                  "期间: \"2024-05\"", "部门:", "文件格式: \"xlsx\"", "档案状态: \"正常\""):
+        assert field in full, field
+    assert "## 档案速览" in full
+    assert "## 讲了什么" not in full and "## 要点" not in full
+    assert "收藏/工作资料" in full and "收藏/抖音" not in full
+
+
+def test_r227_non_wps_unchanged():
+    """G1：非 WPS 条目渲染完全不变（知识卡四段仍在，不冒出档案字段）。"""
+    row = _mk_gone_row("douyin:x")
+    extra = _mk_extra()
+    extra["summary"] = "摘要"
+    _fname, full, _i = bo.build_note(row, extra, "11-0001", "AI 与效率", {}, "ok")
+    assert "## 讲了什么" in full  # 要点需 points 非空，此处只验四段入口未被 WPS 分支吞掉
+    assert "档案类别:" not in full and "type: 收藏" in full
+
+
+def test_r227_workdoc_meta_pure_functions():
+    """G1：元数据纯函数——提取不到留空、不猜；系列归一去版本/期号。"""
+    sys.path.insert(0, str(ROOT / "core"))
+    from core import workdoc_meta as wm
+    assert wm.normalize_series("(大连)竞赛活动明细表(111.xlsx") == "(大连)竞赛活动明细表"
+    assert wm.normalize_series("营销工作会议纪要(十三).docx") == "营销工作会议纪要"
+    assert wm.extract_period("(2021.5.14）大连办事处费用项目稽核表") == "2021-05"
+    assert wm.extract_period("无日期报表") == ""
+    assert wm.extract_dept("大连办事处费用申请") == "大连办事处"
+    assert wm.extract_dept("费用申请") == ""
+    assert wm.classify_doc("中秋采购协议") == "合同协议"
+    assert wm.doc_status(50) == "空壳"
+    assert wm.doc_status(5000, dup_hint=True) == "疑似重复"
+    assert wm.doc_status(5000, parse_failed=True) == "解析失败"
+
+
+def test_r227_work_base_generated():
+    """G1：工作资料.base 三视图 + platform==wps 过滤。"""
+    import tempfile
+    from pathlib import Path as _P
+    with tempfile.TemporaryDirectory() as td:
+        old_nav = bo.NAV
+        try:
+            bo.NAV = _P(td)
+            bo.write_bases({})
+            txt = (bo.NAV / "工作资料.base").read_text(encoding="utf-8")
+            assert 'platform == "wps"' in txt
+            assert "按系列" in txt and "按期间" in txt and "待定与空壳" in txt
+            assert '档案状态 == "空壳"' in txt
+            home = (bo.NAV / "首页.md").read_text(encoding="utf-8")
+            assert "工作资料.base" in home
+        finally:
+            bo.NAV = old_nav
 
 
 def test_r210_rules_files_defined():
@@ -244,8 +308,8 @@ def test_r210_gone_view_and_bases_migration_filters():
         try:
             bo.NAV = _P(td)
             bo.write_bases({})
-            text = (bo.NAV / "失效收藏.base").read_text(encoding="utf-8")
-            assert 'status == "已失效"' in text
+            text = (bo.NAV / "离库存档.base").read_text(encoding="utf-8")
+            assert 'status == "已离库"' in text
             dy = (bo.NAV / "抖音收藏.base").read_text(encoding="utf-8")
             # 迁移期双口径：platform 字段 + tag 兜底并存
             assert 'platform == "douyin"' in dy
@@ -293,7 +357,7 @@ def test_r210c_gone_warning_first_screen():
     _fname, full, _imgs = bo.build_note(
         _mk_gone_row(), extra, "11-0064", "AI 与效率", {}, "ok")
     # 风险提示紧贴标题，先于第一屏内容
-    assert full.index("> [!warning] 原内容已失效") < full.index("## 讲了什么")
+    assert full.index("> [!warning] 已离库（非链接失效）") < full.index("## 讲了什么")
 
 
 def test_r210c_rule_doc_layout_v2():
@@ -329,22 +393,28 @@ def test_r210c_sweep_orphans(tmp_path, monkeypatch):
     monkeypatch.setattr(bo, "COLLECT", collect)
     monkeypatch.setattr(bo, "PENDING", tmp_path / "pending")
     monkeypatch.setattr(bo, "ARCHIVE", tmp_path / "archive")
+    monkeypatch.setattr(bo, "MOVE_LOG", tmp_path / "moves.jsonl")
     (tmp_path / "pending").mkdir()
     (tmp_path / "archive").mkdir()
-    deleted, kept = bo.sweep_orphans({"11-0001", "11-0003"}, {"12-0005"})
+    deleted, kept = bo.sweep_orphans(
+        {"no:11-0001", "no:11-0003"}, {"no:12-0005"})
     assert deleted == 1 and not orphan.exists()
+    # E7：清理改成「移动到归档区」，不是 unlink——可回滚且留审计日志
+    assert (tmp_path / "archive" / "自动清理孤儿" / "旧笔记.md").exists()
+    assert (tmp_path / "moves.jsonl").exists()
     assert kept == [str(manual)] and manual.exists()   # 手写孤儿保留
     assert rule.exists() and valid.exists()
 
-    # 失效迁移：条目已失效（no 沿用原槽位），主卷旧位置的文件是孤儿，
-    # 失效区里同 no 的新文件是正主不能删
-    stale = collect / "已失效旧主卷.md"
+    # 离库迁移：条目已离库（no 沿用原槽位），主卷旧位置的文件是孤儿，
+    # 离库存档区里同 no 的新文件是正主不能删
+    stale = collect / "已离库旧主卷.md"
     stale.write_text(note("12-0005"), encoding="utf-8")
-    gone_keep = tmp_path / "archive" / "失效收藏"
+    gone_keep = tmp_path / "archive" / "离库存档"
     gone_keep.mkdir()
-    gone_valid = gone_keep / "失效区正主.md"
+    gone_valid = gone_keep / "离库区正主.md"
     gone_valid.write_text(note("12-0005"), encoding="utf-8")
-    deleted2, _kept2 = bo.sweep_orphans({"11-0001", "11-0003"}, {"12-0005"})
+    deleted2, _kept2 = bo.sweep_orphans(
+        {"no:11-0001", "no:11-0003"}, {"no:12-0005"})
     assert deleted2 == 1 and not stale.exists() and gone_valid.exists()
 
 
@@ -725,3 +795,155 @@ def test_r214_self_retracted_detection():
     # 正常确凿问题 → 不降级
     assert not cc._self_retracted(
         {"clean": False}, {"reason": "两条定义对同一事实互斥。"})
+
+
+# ---- E7：可回滚清单 / uid 稳定身份 / 目录自愈 ----
+
+
+def _e7_row(uid="douyin:e7-1"):
+    return {"title": "E7 测试", "seq": 7, "author": "", "source_url": "",
+            "media_kind": "video", "decision_layer": "core",
+            "decision_status": "keep", "tags": [], "uid": uid}
+
+
+def _e7_extra():
+    return {"points": "", "summary": "摘要", "text": "", "ocr": "",
+            "images": [], "concepts": [], "tools": [], "questions": [],
+            "value": ""}
+
+
+def test_e7_uid_frontmatter_and_fingerprint():
+    _f, full, _i = bo.build_note(
+        _e7_row("douyin:e7-1"), _e7_extra(), "11-0001", "AI 与效率", {}, "ok")
+    assert 'uid: "douyin:e7-1"' in full
+    assert 'no: "11-0001"' in full and "seq: 7" in full
+    # 只换 uid 也要换指纹，否则老笔记永远拿不到 uid
+    assert bo.content_fingerprint("同一段正文", "douyin:a") != \
+        bo.content_fingerprint("同一段正文", "douyin:b")
+
+
+def test_e7_uid_only_change_rewrites_existing_note(tmp_path):
+    path = tmp_path / "note.md"
+    _f, before, _i = bo.build_note(
+        _e7_row("douyin:old"), _e7_extra(), "11-0001", "AI 与效率", {}, "ok")
+    path.write_text(before, encoding="utf-8")
+    _f, after, _i = bo.build_note(
+        _e7_row("douyin:new"), _e7_extra(), "11-0001", "AI 与效率", {}, "ok")
+    assert bo.write_user_preserved(path, after)
+    assert 'uid: "douyin:new"' in path.read_text(encoding="utf-8")
+
+
+def test_e7_note_identity_uid_first_then_legacy():
+    text = ('---\nuid: "douyin:abc"\nno: "21-5083"\nseq: 5083\n---\n'
+            f'{bo.AUTO_BEGIN}\n正文\n{bo.AUTO_END}\n')
+    assert bo.note_identity(text) == {
+        "uid:douyin:abc", "no:21-5083", "seq:5083"}
+    legacy = '---\nno: "21-5083"\nseq: 5083\n---\n'
+    assert bo.note_identity(legacy) == {"no:21-5083", "seq:5083"}
+
+
+def test_e7_plan_apply_moves_batched_and_idempotent(tmp_path, monkeypatch):
+    collect = tmp_path / "collect"
+    collect.mkdir()
+    for name in ("a.md", "b.md", "c.md"):
+        (collect / name).write_text(
+            f'---\nno: "99-9001"\n---\n{bo.AUTO_BEGIN}\n正文\n{bo.AUTO_END}\n',
+            encoding="utf-8")
+    monkeypatch.setattr(bo, "COLLECT", collect)
+    monkeypatch.setattr(bo, "PENDING", tmp_path / "pending")
+    monkeypatch.setattr(bo, "ARCHIVE", tmp_path / "archive")
+    monkeypatch.setattr(bo, "MOVE_LOG", tmp_path / "moves.jsonl")
+    (tmp_path / "pending").mkdir()
+    (tmp_path / "archive").mkdir()
+
+    moves, _kept = bo.plan_orphan_moves(set())
+    assert len(moves) == 3
+    moved, remaining = bo.apply_moves(moves, batch=2, log_kind="orphan")
+    assert (moved, remaining) == (2, 1)
+    moved2, remaining2 = bo.apply_moves(moves, batch=2, log_kind="orphan")
+    assert (moved2, remaining2) == (1, 0)   # 源已消失＝幂等跳过
+    trash = tmp_path / "archive" / "自动清理孤儿"
+    assert len(list(trash.glob("*.md"))) == 3
+    assert len((tmp_path / "moves.jsonl").read_text(
+        encoding="utf-8").splitlines()) == 3
+    # 已归档的孤儿不会被下一轮 plan 再搬一次
+    again, _ = bo.plan_orphan_moves(set())
+    assert again == []
+
+
+def test_e7_ensure_vault_layout_creates_all_dirs(tmp_path, monkeypatch):
+    target = tmp_path / "vault"
+    dirs = tuple(target / d.relative_to(bo.VAULT) for d in bo.VAULT_DIRS)
+    monkeypatch.setattr(bo, "VAULT_DIRS", dirs)
+    bo.ensure_vault_layout()
+    assert all(d.is_dir() for d in dirs)
+    assert (target / "10-知识库" / "00-导航").is_dir()
+    assert (target / "10-知识库" / "04-工作资料").is_dir()
+
+
+# ---- P1（12-17 用户拍板 B）：大表外链根治 ----
+# 2026-12-18 修订：源文件缺失时不再内联全文（改为「摘要+首段+缺失提示+外链位」），
+# 实测旧规则把 vault 从 98MB 撑到 1.9GB（218 份大表全文内联，合计 1.84GB）。
+
+def test_p1_external_link_rule_below_threshold_returns_none(tmp_path):
+    f = tmp_path / "表.xlsx"
+    f.write_text("x", encoding="utf-8")
+    src = "file:///" + str(f).replace("\\", "/")
+    assert bo.external_link_rule({"source_url": src}, "x" * 99999) is None
+
+
+def test_p1_external_link_rule_missing_source_marks_degraded(tmp_path):
+    """源文件缺失 → 返回降级标记（不再内联全文），且保留原路径外链位。"""
+    src = "file:///" + str(tmp_path / "不存在.xlsx").replace("\\", "/")
+    r = bo.external_link_rule({"source_url": src}, "x" * 200000)
+    assert r is not None
+    assert r["source_missing"] is True
+    assert r["url"] == src
+    assert r["label"] == "不存在"
+
+
+def test_p1_external_link_rule_missing_source_no_paren1_fallback(tmp_path):
+    """源文件与 (1) 重名副本都不在 → 仍是降级标记，不静默回退到全文内联。"""
+    src = "file:///" + str(tmp_path / "报表(1).xlsx").replace("\\", "/")
+    r = bo.external_link_rule({"source_url": src}, "x" * 200000)
+    assert r is not None and r["source_missing"] is True
+
+
+def test_p1_external_link_rule_non_file_scheme_returns_none():
+    assert bo.external_link_rule({"source_url": "https://a.com/x"}, "x" * 200000) is None
+
+
+def test_p1_external_link_rule_existing_source_returns_link(tmp_path):
+    f = tmp_path / "报表.xlsx"
+    f.write_text("x", encoding="utf-8")
+    src = "file:///" + str(f).replace("\\", "/")
+    r = bo.external_link_rule({"source_url": src}, "x" * 200000)
+    assert r is not None
+    assert "source_missing" not in r
+    assert r["url"].startswith("file:///")
+    assert r["label"] == "报表"
+
+
+def test_p1_external_link_rule_recovers_paren1_duplicate(tmp_path):
+    f = tmp_path / "报表.xlsx"
+    f.write_text("x", encoding="utf-8")
+    missing = "file:///" + str(tmp_path / "报表(1).xlsx").replace("\\", "/")
+    r = bo.external_link_rule({"source_url": missing}, "x" * 200000)
+    assert r is not None and r["label"] == "报表"
+    assert "source_missing" not in r
+    assert "%3A" not in r["url"]   # 盘符冒号不能被编码
+    assert r["url"].startswith("file:///C:/")
+
+
+def test_p1_excerpt_head_cuts_at_line_boundary():
+    """首段截断必须落在换行处，别把表格行切成半行。"""
+    text = "\n".join(f"| 行{i} | 值{i} |" for i in range(200))
+    head = bo.excerpt_head(text, 120)
+    assert head.endswith("…（后续内容略，完整表格见源文件）")
+    body_lines = [ln for ln in head.splitlines() if ln.startswith("|")]
+    assert all(ln.count("|") == 3 for ln in body_lines)
+    assert len(head) < 200
+
+
+def test_p1_excerpt_head_short_text_untouched():
+    assert bo.excerpt_head("短文本", 2000) == "短文本"

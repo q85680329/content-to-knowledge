@@ -74,7 +74,43 @@ FAITHFULNESS_SCHEMA: dict[str, Any] = {
 
 # Q73：LLM 调用记账。写入失败**绝不能**影响调用本身——
 # 成本统计是辅助功能，不能因为它把主流程搞挂。
-_CALL_DB = Path(__file__).resolve().parents[1] / "config" / "state" / "catalog.sqlite3"
+#
+# E5（2026-12-16）：从 4.1GB 主库 catalog.sqlite3 拆到专用小库
+# llm_calls.sqlite3。原来每笔记账都要跟守护 / 摘要 / 重建抢主库写锁，
+# 失败记录直接丢；小库只有这一路写者，锁冲突从根上消失。
+# 旧库历史不清空，读者经 core.llm_ledger.ledger_reader() 合并读取。
+_CALL_DB = Path(__file__).resolve().parents[1] / "config" / "state" / "llm_calls.sqlite3"
+_READY_DBS: set[str] = set()
+
+
+def _call_table_exists(path: Path) -> bool:
+    """只读探测账本表是否已经建好（不拿写锁、不等锁）。"""
+    import sqlite3
+    if not path.exists():
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=1)
+        try:
+            return bool(conn.execute(
+                "select count(*) from sqlite_master "
+                "where type='table' and name='llm_calls'").fetchone()[0])
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def _ensure_call_db(path: Path) -> None:
+    """首次写入前幂等建表；表已存在时只读探测直接返回，不抢写锁。"""
+    key = str(path)
+    if key in _READY_DBS:
+        return
+    if _call_table_exists(path):
+        _READY_DBS.add(key)
+        return
+    from core.llm_ledger import ensure_ledger
+    ensure_ledger(path)
+    _READY_DBS.add(key)
 
 
 def _log_call(model: str, task: str, prompt_tokens: int, eval_tokens: int,
@@ -85,13 +121,18 @@ def _log_call(model: str, task: str, prompt_tokens: int, eval_tokens: int,
     成本记录整段丢失（实测：守护在写库时记账全部失败，报告里 0 条记录，
     看不出是「没调用」还是「记不上」）。
 
-    现在：等锁重试（core.db_retry 的 tenacity）→ 仍失败就打到 stderr，
-    让控制台的日志里能看到「成本记账失败」。
+    现在：写专用小库（不与 4.1GB 主库抢锁）+ 短退避，仍失败就打到
+    stderr，让控制台的日志里能看到「成本记账失败」。
     """
     try:
         from datetime import datetime, timezone
         import sqlite3
         import time
+        try:
+            _ensure_call_db(_CALL_DB)
+        except sqlite3.OperationalError:
+            # 建表也会撞锁：本轮跳过，insert 循环下面还有短退避。
+            pass
         conn = sqlite3.connect(_CALL_DB, timeout=2)
         try:
             params = (task or "", model or "", 1 if ok else 0,

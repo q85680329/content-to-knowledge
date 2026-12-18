@@ -137,10 +137,11 @@ def rescan(conn: sqlite3.Connection, limit: int = 0,
     # 而且每轮都用规则结果覆盖 clean 行的 note，会把采样一致性 / 人工复核
     # 留下的痕迹抹掉。规则变更后跑一次 --rescan-clean 即可，且只升级不覆盖。
     sql = """
-        select uid, native_id, text, halluc_status from transcripts
-        where status = 'ok' and chars > 0
-          and (halluc_status = '' or halluc_status is null)
-        order by uid
+        select t.uid, t.native_id, t.text, t.halluc_status, i.platform
+        from transcripts t join items i on i.uid = t.uid
+        where t.status = 'ok' and t.chars > 0
+          and (t.halluc_status = '' or t.halluc_status is null)
+        order by t.uid
     """
     if limit > 0:
         sql += f" limit {int(limit)}"
@@ -149,7 +150,7 @@ def rescan(conn: sqlite3.Connection, limit: int = 0,
     # Q81（2026-12-05）：每 10 条一 commit 缩短写锁窗口（本脚本为纯规则
     # 判定无 LLM 调用，事务窗本来就短，此处是与其他审查脚本保持同一节奏）。
     for i, row in enumerate(rows, 1):
-        result = detect_text(row["text"] or "")
+        result = detect_text(row["text"] or "", row["platform"])
         conn.execute(
             "update transcripts set halluc_status=?, halluc_note=? where uid=?",
             (result.status, result.note, row["uid"]),
@@ -274,15 +275,16 @@ def rescan_clean(conn: sqlite3.Connection, limit: int = 0) -> dict[str, int]:
     复核写进 note 的痕迹，不被规则结果覆盖）。
     """
     sql = (
-        "select uid, text, halluc_note from transcripts "
-        "where status='ok' and chars > 0 and halluc_status='clean'"
+        "select t.uid, t.text, t.halluc_note, i.platform "
+        "from transcripts t join items i on i.uid = t.uid "
+        "where t.status='ok' and t.chars > 0 and t.halluc_status='clean'"
     )
     if limit > 0:
         sql += f" limit {int(limit)}"
     rows = conn.execute(sql).fetchall()
     upgraded = 0
     for row in rows:
-        result = detect_text(row["text"] or "")
+        result = detect_text(row["text"] or "", row["platform"])
         if result.status != "suspect":
             continue
         try:

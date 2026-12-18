@@ -7,7 +7,8 @@
 设计约束（避免给现有链路带出新问题）：
 - 平台单独记为 web / file，uid 用 `platform:hash`，不与抖音条目冲突；
 - 文本已结构化，跳过 LLM 纠错与 Whisper 幻觉检测（polish/halluc 直接置 ok/clean）；
-- 用户主动导入，keep_status 直接 keep，不再跑抖音专用的价值过滤；
+- 手动导入的条目，keep_status 直接 keep，不再跑抖音专用的价值过滤
+  （标记串取 core.decision_policy.USER_IMPORT_MARKER，判定链认下同一条声明）；
 - media_kind=article，关键帧/OCR 队列不会拾取；
 - 同一 URL / 同一文件内容重复导入会跳过，不覆盖已有摘要和纠错结果；
 - --dry-run 只看不写。
@@ -35,6 +36,7 @@ sys.path.insert(0, str(ROOT))
 sys.stdout.reconfigure(encoding="utf-8")
 
 from core import store  # noqa: E402
+from core.decision_policy import USER_IMPORT_MARKER  # noqa: E402
 
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 NOTE_DIR = ROOT / "generic-kb"
@@ -289,14 +291,16 @@ def _persist(uid: str, platform: str, native_id: str, title: str, author: str,
             "note_path": str(note_path), "source": f"generic-{platform}",
             "media_kind": media_kind, "image_urls": "", "ocr_text": ocr_text,
         })
-        # 用户主动导入：直接 keep，跳过抖音价值过滤。
+        # 手动导入的条目：直接 keep，跳过抖音价值过滤。
         # keep_* 三列是生产库历史迁移列、基础 SCHEMA 没有（实测新库缺列），
         # 条件写入以兼容全新部署，不因为缺列让整条导入失败。
+        # keep_reason 的标记串**唯一来源**是 core.decision_policy.USER_IMPORT_MARKER
+        # ——判定链认下同一条声明（否则这批内容被打两遍，见 decision_policy 注释）。
         _item_cols = {r[1] for r in conn.execute("pragma table_info(items)")}
         if "keep_status" in _item_cols:
             conn.execute(
                 "update items set keep_status='keep', keep_score=10, keep_reason=? where uid=?",
-                ("用户主动导入，跳过抖音价值过滤", uid),
+                (f"{USER_IMPORT_MARKER}，跳过抖音价值过滤", uid),
             )
         store.save_transcript(
             conn, uid=uid, native_id=native_id, text=text, duration=0,

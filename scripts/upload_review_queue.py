@@ -52,6 +52,17 @@ _SUSPECT_FROM = f"""
     left join transcripts t on t.uid=i.uid and t.status='ok'
     where {store.REVIEW_PENDING_JOINED_WHERE}
 """
+
+# 转录质量栏的独立口径（2026-12-18 用户拍板：转录质量与摘要忠实度分队列）。
+# 人工复核队列（_SUSPECT_FROM）只认摘要忠实度疑点；转录疑似幻觉另立一栏，
+# 不占人工待办。对应 NVIDIA NeMo Curator 的 skip_me 语义：质量标记独立于
+# 内容门禁。依赖别名 i（items）、t（transcripts，status='ok'）。
+_QUALITY_FROM = f"""
+    from items i
+    left join summaries s on s.uid=i.uid and s.status='ok'
+    left join transcripts t on t.uid=i.uid and t.status='ok'
+    where {store.TRANSCRIPT_QUALITY_JOINED_WHERE}
+"""
 _SOURCE_COND = {
     "all": "1=1",
     "faith": "s.faith_status='suspect'",
@@ -229,6 +240,9 @@ def suspect_page(limit: int = 20, offset: int = 0, source: str = "all",
         #                              就是 source+档位的 count），无档位时即
         #                              source_total。
         src = _SOURCE_COND[source]
+        # 【2026-12-18】source='halluc' 走转录质量栏的独立口径；
+        # 其余（all/faith）走人工复核队列口径（只摘要忠实度疑点）。
+        base_from = _QUALITY_FROM if source == "halluc" else _SUSPECT_FROM
         agg = conn.execute(
             "select count(*),"
             " sum(case when s.faith_status='suspect' then 1 else 0 end),"
@@ -237,10 +251,15 @@ def suspect_page(limit: int = 20, offset: int = 0, source: str = "all",
             f" sum(case when {src} and {_TIER_C} then 1 else 0 end),"
             f" sum(case when {src} and {_TIER_B} and not {_TIER_C} then 1 else 0 end),"
             f" sum(case when {src} and not {_TIER_C} and not {_TIER_B} then 1 else 0 end)"
-            f" {_SUSPECT_FROM}"
+            f" {base_from}"
         ).fetchone()
+        # 转录质量总数独立统计：人工队列口径里已不含 halluc 条目，
+        # 在它上面求和恒为 0（实测 24 条会显示成 0）。
+        n_quality = conn.execute(
+            f"select count(*) {_QUALITY_FROM}"
+        ).fetchone()[0]
         rows = conn.execute(
-            f"select {_SUSPECT_COLS} {_SUSPECT_FROM} and {cond} "
+            f"select {_SUSPECT_COLS} {base_from} and {cond} "
             "order by i.uid limit ? offset ?",
             (limit, offset),
         ).fetchall()
@@ -263,17 +282,25 @@ def suspect_page(limit: int = 20, offset: int = 0, source: str = "all",
         "counts": {
             "all": int(agg[0] or 0),
             "faith": int(agg[1] or 0),
-            "halluc": int(agg[2] or 0),
+            "halluc": int(n_quality or 0),
         },
     }
 
 
 def suspect_detail(uid: str) -> dict | None:
-    """单条全文：摘要、原文、纠错后文本，用于左右对照。"""
+    """单条全文：摘要、原文、纠错后文本，用于左右对照。
+
+    【2026-12-18】取数口径放宽为「人工复核队列 ∪ 转录质量栏」——
+    转录质量条目不再进人工队列，但仍要能点开看原文（控制台质量页签）。
+    """
     conn = _conn()
     try:
         row = conn.execute(
-            f"select {_SUSPECT_COLS} {_SUSPECT_FROM} and i.uid=? limit 1", (uid,)
+            f"select {_SUSPECT_COLS} from items i "
+            "left join summaries s on s.uid=i.uid and s.status='ok' "
+            "left join transcripts t on t.uid=i.uid and t.status='ok' "
+            f"where ({store.REVIEW_PENDING_JOINED_WHERE} "
+            f"or {store.TRANSCRIPT_QUALITY_JOINED_WHERE}) and i.uid=? limit 1", (uid,)
         ).fetchone()
     finally:
         conn.close()

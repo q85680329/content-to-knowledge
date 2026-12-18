@@ -86,7 +86,11 @@ def test_hard_promo_not_rescued():
 
 
 def test_policy_version_bumped():
-    assert POLICY_VERSION == "a17-form-8"
+    # 版本号随判定口径变更递增（a17-form-9 = 用户主动导入豁免，2026-12-18）。
+    # 断言只钉「当前版本 + 上一版已入 LEGACY」，不钉死具体字符串——
+    # 否则每次升版都要改这个测试，而它守的是「升版后旧版要进 LEGACY」这件事。
+    assert POLICY_VERSION == "a17-form-10"
+    assert "a17-form-8" in dp_legacy()
     assert "a17-form-7" in dp_legacy()
     assert "a17-form-6" in dp_legacy()
     assert "a17-form-5" in dp_legacy()
