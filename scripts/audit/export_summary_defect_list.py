@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # R267：同目录的 _defect_patterns.py
 
 from core.store import in_volume_where  # noqa: E402
 from core.forms import speech_evidence_chars  # noqa: E402
@@ -31,9 +32,9 @@ FAKE_NUM_IDS = [
     ("7704952861028863242", "摘要写「WorkBuddy 8.0」，证据里没有任何版本号，OCR 原文为「面向企业的全场景 AI 办公平台」"),
 ]
 
-IMG_SELF = ["图文", "画面文字仅", "核心信息在原图", "画面展示", "本条内容为图文", "图文笔记"]
-NOINFO_SELF = ["未提及", "未包含", "未提供", "无有效", "无实际", "仅包含", "无法提取",
-               "未涉及", "未讲解", "内容混乱", "无意义", "乱码"]
+# R267：判据词表收敛到单一来源（scripts/audit/_defect_patterns.py）。
+# 原先本文件与 audit_summary_defects.py 各写一份逐项相同的副本。
+from _defect_patterns import IMG_SELF, NOINFO_SELF  # noqa: E402
 NUM = None
 
 

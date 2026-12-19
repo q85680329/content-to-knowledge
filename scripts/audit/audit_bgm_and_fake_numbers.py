@@ -12,13 +12,14 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # R267：同目录的 _defect_patterns.py
 
 from core.store import in_volume_where  # noqa: E402
 
 DB = Path("config/state/catalog.sqlite3")
 
-BGM_MARKS = ["本歌曲来自", "云上工作室", "作词", "作曲", "编曲：", "未经许可",
-             "请不吝点赞", "打赏支持", "明镜与点点", "字幕由", "翻唱", "纯音乐"]
+# R267：判据词表收敛到单一来源（scripts/audit/_defect_patterns.py）。
+from _defect_patterns import BGM_MARKS  # noqa: E402
 LATIN_RATIO = re.compile(r"[A-Za-z]")
 
 NUM = re.compile(r"\d+(?:\.\d+)?")

@@ -5585,6 +5585,37 @@ def check_r35_render(conn) -> None:
                         f"{_p.relative_to(ROOT).as_posix()}:{_ln}")
         _ro_connect_ok = not _ro_connect_bad
 
+        # ⑤ 审计脚本的判据词表必须从单一来源导入（不得留本地副本）
+        #    R267 审查发现 scripts/audit/ 下 IMG_SELF / NOINFO_SELF
+        #    在两个脚本里各写一份逐项相同的副本（6 项 / 12 项）。
+        #    两份当前一致，但改一处不同步另一处 → 同一个库两种判据两份报告。
+        #    判据：脚本顶层不得再有这些 list 字面量（用 AST 取，不用 grep——
+        #    grep 会命中 import 行与注释）。
+        _audit_dup = []
+        _audit_map = {
+            "audit_summary_defects.py": ("IMG_SELF", "NOINFO_SELF"),
+            "export_summary_defect_list.py": ("IMG_SELF", "NOINFO_SELF"),
+            "audit_meta_descriptions.py": (
+                "IMG_HINT", "LYRIC_HINT", "GARBLE_HINT", "PATS"),
+            "audit_bgm_and_fake_numbers.py": ("BGM_MARKS",),
+        }
+        for _sname, _words in _audit_map.items():
+            _sp = ROOT / "scripts" / "audit" / _sname
+            if not _sp.is_file():
+                continue
+            _stree = ast.parse(_sp.read_text(encoding="utf-8"))
+            _local = set()
+            for _node in _stree.body:
+                if isinstance(_node, ast.Assign) and len(_node.targets) == 1:
+                    _tg = _node.targets[0]
+                    if (isinstance(_tg, ast.Name)
+                            and isinstance(_node.value, ast.List)):
+                        _local.add(_tg.id)
+            for _w in _words:
+                if _w in _local:
+                    _audit_dup.append(f"{_sname}:{_w}")
+        _audit_dup_ok = not _audit_dup
+
         _q267_ok = (
             _has_truth
             and _raw_needs_rewrite == 0
@@ -5594,6 +5625,7 @@ def check_r35_render(conn) -> None:
             and _keep_markers_gone
             and _milestone_exists
             and _ro_connect_ok
+            and _audit_dup_ok
         )
         _q267_detail = (
             f"真相源存在={_has_truth}｜残留裸 SQL={_raw_needs_rewrite}"
@@ -5602,13 +5634,14 @@ def check_r35_render(conn) -> None:
             f"shopping_filter 两份一致={_sf_same}｜"
             f"KEEP_MARKERS 已删={_keep_markers_gone}｜"
             f"备份路径只读连接={_ro_connect_ok}"
-            f"{('（' + ', '.join(_ro_connect_bad[:3]) + '）') if _ro_connect_bad else ''}"
+            f"{('（' + ', '.join(_ro_connect_bad[:3]) + '）') if _ro_connect_bad else ''}｜"
+            f"审计词表本地副本={_audit_dup or '无'}"
         )
     except Exception as exc:  # noqa: BLE001
         _q267_detail = f"{type(exc).__name__}: {exc}"
     check(
-        "Q267 needs_rewrite 打标记走单一真相源 + shopping_filter 两份一致 + "
-        "KEEP_MARKERS 已删 + 备份路径只读连接",
+        "Q267 单一真相源收敛：needs_rewrite 打标记 + shopping_filter 两份一致 + "
+        "KEEP_MARKERS 已删 + 备份路径只读连接 + 审计词表无本地副本",
         _q267_ok,
         "needs_rewrite 的真相源函数若零调用、而各处手写裸 SQL，"
         "改判据必然漏改（真相源存在≠被使用）；"
@@ -5616,7 +5649,9 @@ def check_r35_render(conn) -> None:
         "子项目还是独立 git 仓库 → 两份会静默漂移，判据一改只改一边；"
         "KEEP_MARKERS 已被 MILESTONE_MARKERS 取代，留着会误导人去改错常量；"
         "只读审计脚本若用非只读 connect 指向备份路径，"
-        "sqlite3 会创建 0 字节空文件当伪备份，污染轮转输入。",
+        "sqlite3 会创建 0 字节空文件当伪备份，污染轮转输入；"
+        "审计判据词表若在多个脚本各留一份副本，改一处不同步另一处，"
+        "同一个库会出两种判据、两份互不可比的报告。",
     )
 
 

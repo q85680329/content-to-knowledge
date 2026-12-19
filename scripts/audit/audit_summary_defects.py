@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # R267：同目录的 _defect_patterns.py
 
 from core.store import in_volume_where  # noqa: E402
 from core.forms import speech_evidence_chars  # noqa: E402
@@ -23,9 +24,10 @@ from core.evidence import ocr_evidence_chars  # noqa: E402
 from core.keyframe_text import onscreen_only  # noqa: E402
 
 DB = Path("config/state/catalog.sqlite3")
-IMG_SELF = ["图文", "画面文字仅", "核心信息在原图", "画面展示", "本条内容为图文", "图文笔记"]
-NOINFO_SELF = ["未提及", "未包含", "未提供", "无有效", "无实际", "仅包含", "无法提取",
-               "未涉及", "未讲解", "内容混乱", "无意义", "乱码"]
+# R267：判据词表收敛到单一来源（scripts/audit/_defect_patterns.py）。
+# 原先本文件与 export_summary_defect_list.py 各写一份逐项相同的副本，
+# 改一处不同步另一处 → 同一个库两种判据两份报告。
+from _defect_patterns import IMG_SELF, NOINFO_SELF  # noqa: E402
 
 q = ("select i.native_id,i.title,i.author,i.media_kind,i.ocr_text,t.duration,"
      "i.transcript_status,s.uid,s.summary,s.status,s.faith_status,"

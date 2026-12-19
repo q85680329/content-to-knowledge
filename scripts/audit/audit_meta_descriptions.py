@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # R267：同目录的 _defect_patterns.py
 
 from core.store import in_volume_where  # noqa: E402
 from core.forms import speech_evidence_chars  # noqa: E402
@@ -23,19 +24,10 @@ from core.keyframe_text import onscreen_only  # noqa: E402
 
 DB = Path("config/state/catalog.sqlite3")
 
-PATS = [
-    "%仅包含%", "%转录内容%", "%转录正文%", "%无实际内容%", "%无有效内容%",
-    "%无法确定%", "%未提供%", "%没有可%", "%不包含%", "%仅有一段%",
-    "%无意义%", "%乱码%", "%无相关信息%", "%与标题无关%", "%无法识别%",
-    "%无可提取%", "%没有可核验%", "%核心信息在原图%", "%画面文字仅%",
-    "%未涉及%", "%未提及%", "%未讲解%", "%未包含%",
-]
-
-IMG_HINT = ["核心信息在原图", "图文内容", "图文笔记", "图文形式", "画面文字仅",
-            "这是一条图文", "本条内容为图文", "这是一份"]
-LYRIC_HINT = ["歌词", "仅包含品牌", "仅包含无关", "仅包含一段", "仅包含字符",
-              "仅包含‘", '仅包含"', "仅包含 e", "旁白", "朗读", "抒情诗"]
-GARBLE_HINT = ["乱码", "识别错误", "无意义", "无逻辑", "错别字", "语音识别", "无法提取"]
+# R267：判据词表收敛到单一来源（scripts/audit/_defect_patterns.py）。
+from _defect_patterns import (  # noqa: E402
+    GARBLE_HINT, IMG_HINT, LYRIC_HINT, PATS,
+)
 
 
 def main():
