@@ -229,7 +229,12 @@ douyin.cmd login --source like
 ollama pull qwen3.5:9b
 ```
 
-再跑 `scripts/build_summary.py`。没有 ollama 也能用，只是没有摘要，只有口播原文。
+再跑 `scripts/summarize_batch.py`（用本地模型给已转录的条目写摘要卡片）。
+没有 ollama 也能用，只是没有摘要，只有口播原文。
+
+> 注：`scripts/build_summary.py` 已于 R264 归档（它基于早期一次性快照
+> `scripts/rows.json` 生成主题摘要，不用本地模型）。本节入口是
+> `summarize_batch.py` —— 唯一「用本地模型写 L0 摘要」的脚本。
 
 显存建议 8GB 以上。本项目全部脚本默认就用 `qwen3.5:9b`（纠错 / 摘要 / 质检 / 关键帧四处都用它）。
 
@@ -341,7 +346,7 @@ python scripts/nightly_maintenance.py --install-task  # 打印挂 Windows 开机
 |---|---|---|
 | collect | 一键收网 | 扫 config.json 配置的两个输入根（F:\本地仓库 + F:\Obsidian仓库）入库，uid 幂等 |
 | enrich_retry | 待补重试 | 补抓失败正文重试一批（默认 30 条，指数退避） |
-| backup | 数据库快照 | 在线备份 + integrity 校验，保留至少 10 份 |
+| backup | 数据库快照 | 在线备份 + integrity 校验（`backup_db.py --keep`，默认保留最近 **14** 份） |
 | rotate | 备份轮转 | **默认只列出会删谁**；真删必须加 `--rotate-apply` |
 | selfcheck | 全量自检 | 只读，跑 selfcheck.py 全量守卫（A~W）。守护每轮只跑 `--fast`，静态项靠这里兜底；失败只记报告、不拦备份。**R224/F5 签名缓存**：源码+库结构未变且上次全绿时秒级复用结论（日志有「[F5] 签名缓存命中」），不再每次登录都烧 18 分钟；要强制真跑用 `selfcheck.py --force` |
 
