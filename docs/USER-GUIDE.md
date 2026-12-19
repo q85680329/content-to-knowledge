@@ -396,3 +396,26 @@ frontmatter 属性（domain/no/seq/status/faith/evidence）供 Bases 筛选、�
 你在 AUTO 区外「我的笔记」手写的内容永不覆盖。
 程序**不碰** `00-收件箱`、`90-模板`、`.obsidian/`（主题/插件配置原样保留）。图片本地化另跑
 `python scripts/download_obsidian_images.py`，与生成器共用同一个 vault 配置。
+
+---
+
+## 最后核对
+
+> 本行由 Q268 守卫校验。改了本文档里的路径/数字/基线，**同批更新本块**；
+> 守卫会拿这里的事实与现码/生产库对账，对不上就报红（不是"戳存在"就算过）。
+
+- **核对日期**：2026-12-19
+- **核对方式**：`python scripts/selfcheck.py --force`（全量）+ 生产库 SQL 只读对账
+- **本轮基线**：`items 4182` 条｜`selfcheck 295 通过 / 0 警告 / 0 失败`｜
+  `pytest 554 passed`｜`audit 18 PASS / 2 WARN / 0 FAIL`
+- **控制台地址**：`http://127.0.0.1:18888/`（只监听本机）
+- **Obsidian 真身**：`F:\Obsidian仓库`｜收件箱目录名 `00-收件箱`
+
+<!-- Q268-FACTS
+items=4182
+selfcheck=295
+pytest=554
+daemon_port=18735
+console_port=18888
+-->
+
