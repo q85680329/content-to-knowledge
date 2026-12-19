@@ -3024,6 +3024,24 @@ def check_r35_render(conn) -> None:
         "桌面 ≥1041px 用顶部吸顶导航（R99），.tabs 必须 flex-wrap:wrap "
         "——历史教训：页签被横向裁掉且滚动条隐藏，用户永远找不到后半页签。",
     )
+    # R269 修正：Q161 上面那条断言钉的是「文件里出现过 1680px 这个字符串」，
+    # 而 R269 把**实际生效**的容器宽度改成了 1440px（源顺序在后，覆盖 R99）。
+    # 结果：守卫全绿，但断言的字面量与真正生效的值已经脱节 ——
+    # 正是禁错清单反复警告的「守卫钉住字面量而不是钉住行为」。
+    # 修法：断言**最后一条生效规则**里的宽度，而不是全文出现过就算。
+    # 写法：取所有 ".shell {" 块里出现的 max-width，最后一个即生效值。
+    _shell_widths = re.findall(r"\.shell\s*\{[^}]*?max-width:\s*(\d+)px",
+                               panel, re.S)
+    _effective_w = _shell_widths[-1] if _shell_widths else None
+    check(
+        "Q161b 容器宽度断言跟得上实际生效值（R269：1440，非全文出现的 1680）",
+        _effective_w == "1440",
+        f"实际生效的 .shell max-width = {_effective_w}px，"
+        "期望 1440px。R269 把内容行宽从 1680 收到 1440（超宽屏上行太长、"
+        "视觉不聚焦）；若要再改宽度，**必须同时改这里的期望值**，"
+        "否则会出现「守卫绿但界面与设计意图不符」——"
+        "Q161 那条只查全文出现过 1680，已被覆盖失效（禁错清单同族坑）。",
+    )
 
     # Q162/Q163：复核队列口径与档位计数（2026-12-12）。
     # 用户实测症状：复核队列点完后页签仍显示 24 条；三个档位按钮全是 0。
@@ -5713,6 +5731,95 @@ def check_r35_render(conn) -> None:
     )
 
 
+
+
+def check_q269_css_var_consumers() -> None:
+    """Q269（R269，2026-12-19）：控制台 JS 写入的 CSS 变量必须都有消费点。
+
+    独立成函数（不放进 check_q268_doc_facts）：Q268 要用「本轮实际项数」
+    对账文档里的基线，它用 len(results)+1 估算。若把 Q269 写在 Q268 函数体
+    内部，Q269 会在 Q268 **之后**才注册 → Q268 少算自己这一项 →
+    戳永远差 1、永远报红（R269 实测踩到：改完自检从 296 变 298，
+    但戳写 298 时守卫算 296，写 296 时又报 296 vs 298，来回死锁）。
+    故 Q269 必须是 Q268 的**前序**兄弟：main 里先调 Q269、再调 Q268，
+    len(results) 才同时包含两者。
+    """
+    # ── Q269（R269，2026-12-19）：控制台「写而不读」的 CSS 变量必须有人消费 ──
+    #
+    # 【为什么需要这条守卫】R269 修掉一个**空转了 9 个月的真 BUG**：
+    #   R96（12-12）实现了「iOS 镜面高光跟随」——JS 在 .top 上挂 pointermove
+    #   监听并 setProperty('--lg-mx' / '--lg-my')，注释还写明是给
+    #   「液态不明显、动效不够」那次反馈补课。
+    #   但**全文件 CSS 里没有任何 var(--lg-mx) 消费者**——4 处写入全是空转，
+    #   这个效果从来没生效过，而当时没有任何检查发现它。
+    #   根因：这类代码「看起来做了」——有监听、有赋值、有注释，
+    #   唯独没有「谁读它」这一环。人眼和「字符串存在性」检查都看不出。
+    #
+    # 【守卫判据：绑「写入—消费」的配对关系，不是绑字面量】
+    #   对每个「JS 里 setProperty 的自定义属性」，必须能在 CSS 里找到
+    #   至少一个 var(--该属性) 的消费点。两者缺一即报红。
+    #   这不是钉当前值，是钉**配对关系**——符合 §7.10 第 2 条
+    #   「守卫要绑跟随关系，不是绑当前值」：将来加新变量只要有消费就放过，
+    #   删掉消费点才会报红。
+    _q269_missing_consumer = []
+    _q269_checked = 0
+    try:
+        _panel269 = (ROOT / "admin-panel" / "console.html").read_text(encoding="utf-8")
+        # JS 里写入的自定义属性
+        _written = set(re.findall(r"setProperty\(\s*['\"](--[a-z0-9-]+)['\"]",
+                                  _panel269))
+        # CSS 段（style 标签内）里被消费的
+        _css_part = "\n".join(re.findall(r"<style[^>]*>(.*?)</style>",
+                                          _panel269, re.S))
+        for _var in sorted(_written):
+            _q269_checked += 1
+            if f"var({_var}" not in _css_part:
+                _q269_missing_consumer.append(_var)
+        # 跟随高光的三件套必须配套齐全：
+        #   JS 写坐标 → CSS 有消费者 → 液态档才启用（display:block）
+        _follow_ok = (
+            "--lg-mx" in _written
+            and "var(--lg-mx" in _css_part
+            and "--glass-follow" in _css_part
+            and "html.glass-liquid" in _css_part
+        )
+        _glass_tiers = all(
+            f"html.glass-{_lv}" in _css_part for _lv in ("solid", "std", "liquid")
+        )
+        _q269_ok = not _q269_missing_consumer and _follow_ok and _glass_tiers
+        _q269_detail = (
+            f"检查 JS 写入的 CSS 变量 { _q269_checked } 个"
+            f"｜无人消费={_q269_missing_consumer or '无'}"
+            f"｜跟随高光三件套={_follow_ok}｜三档定义齐全={_glass_tiers}"
+        )
+    except Exception as exc:  # noqa: BLE001
+        _q269_ok = False
+        _q269_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q269 控制台 JS 写入的 CSS 变量都有消费点（防 R96 式空转）",
+        _q269_ok,
+        "JS 里 setProperty('--x') 却没有 CSS 侧 var(--x) 消费 = 该效果"
+        "从未生效。R96 的跟随高光就是这样空转了 9 个月（12-12 → 12-19 才"
+        "被发现）。守卫查的是**配对关系**不是字面量：加新变量只要有消费就"
+        "放过，删掉消费点才报红。",
+    )
+
+
+_cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
+check(
+    "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",        'def _alert_level(line: str, source: str = "")' in _cs177
+    and 'source == "selfcheck.log" and line.lstrip().startswith("✓")' in _cs177
+    and '_alert_level(ln, name)' in _cs177          # 调用处必须传 source
+    and '_task_lock = threading.Lock()' in _cs177
+    and '_task_cache["epoch"] += 1' in _cs177       # invalidate 递增 epoch
+    and 'epoch = _task_cache["epoch"]' in _cs177    # 查询前快照 epoch
+    and 'if epoch == _task_cache["epoch"]:' in _cs177,  # 写回前比对
+    "selfcheck 检查项描述里带 Traceback/ERROR/告警字样（如 Q152），"
+    "旧正则把 ✓ 通过行判成 fail，每轮刷假告警淹掉真错误；"
+    "ThreadingHTTPServer 下任务缓存无锁，写操作作废后并发查询可能把旧状态写回。",
+)
+
+
 def check_q268_doc_facts(conn) -> None:
     """Q268（R267，2026-12-19）：常驻文档的「最后核对」戳必须与现码对得上。
 
@@ -5791,19 +5898,8 @@ def check_q268_doc_facts(conn) -> None:
         warn=bool(_q268_missing) and not _q268_mismatch,
     )
 
-    _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
-    check(
-        "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",        'def _alert_level(line: str, source: str = "")' in _cs177
-        and 'source == "selfcheck.log" and line.lstrip().startswith("✓")' in _cs177
-        and '_alert_level(ln, name)' in _cs177          # 调用处必须传 source
-        and '_task_lock = threading.Lock()' in _cs177
-        and '_task_cache["epoch"] += 1' in _cs177       # invalidate 递增 epoch
-        and 'epoch = _task_cache["epoch"]' in _cs177    # 查询前快照 epoch
-        and 'if epoch == _task_cache["epoch"]:' in _cs177,  # 写回前比对
-        "selfcheck 检查项描述里带 Traceback/ERROR/告警字样（如 Q152），"
-        "旧正则把 ✓ 通过行判成 fail，每轮刷假告警淹掉真错误；"
-        "ThreadingHTTPServer 下任务缓存无锁，写操作作废后并发查询可能把旧状态写回。",
-    )
+
+
 
 
 def _nested_suite_signature() -> str:
@@ -6323,6 +6419,10 @@ def main() -> int:
                     check_x_guardrails()
         # Q268 必须**最后**跑：它要拿本轮实际项数与文档里的基线对账。
         # 放在守卫组里会被 --only / 分组开关跳过，项数就不准了。
+        # Q269 必须先于 Q268：Q268 用 len(results) 算本轮项数与文档基线对账，
+        # 若 Q269 还没注册，戳里的 selfcheck 数就永远差 1、永远报红。
+        print("\n[Q269] 控制台 CSS 变量消费点")
+        check_q269_css_var_consumers()
         print("\n[Q268] 常驻文档核对戳")
         check_q268_doc_facts(conn)
     finally:

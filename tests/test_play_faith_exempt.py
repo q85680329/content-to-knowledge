@@ -15,9 +15,27 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import pytest
+
 import faithfulness_check as fc  # noqa: E402
 from core.evidence import EvidencePack  # noqa: E402
 from core.performance_demo import is_performance_demo  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_real_llm(monkeypatch):
+    """整个文件都不得真调 LLM。
+
+    R269 补：本文件三个用例走的都是**规则分支**（证据不足 / 弹奏免检），
+    本来就不该走到 LLM。此前没打桩，于是测试结果取决于本机 ollama
+    是否在跑 —— 单元测试依赖外部服务是设计缺陷（与
+    tests/test_faith_insufficient.py 同族问题）。
+    这里用「真调就报错」的桩把这条依赖钉死：哪天规则分支意外走到
+    LLM，测试立刻红，而不是等到某台没有 ollama 的机器上才暴露。
+    """
+    def _boom(*a, **kw):
+        raise AssertionError("测试不得真调 LLM")
+    monkeypatch.setattr(fc.schema_llm, "chat_json", _boom)
 
 
 def _pack(title: str, *, speech: str = "", ocr: str = "",

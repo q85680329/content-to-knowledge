@@ -28,10 +28,19 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import pytest
 import faithfulness_check as fc  # noqa: E402
 from core import faith_freshness  # noqa: E402
 from core import store  # noqa: E402
 from core.evidence import EvidencePack, has_verifiable_body  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_real_llm(monkeypatch):
+    """整个文件都不得真调 LLM（单元测试不该依赖外部服务）。"""
+    def _boom(*a, **kw):
+        raise AssertionError("测试不得真调 LLM")
+    monkeypatch.setattr(fc.schema_llm, "chat_json", _boom)
 
 
 def _pack(title: str = "今日穿搭分享 #好物推荐", *, speech: str = "好看",
@@ -54,14 +63,57 @@ def test_insufficient_branch_returns_new_status():
     assert "fp=" in note
 
 
-def test_insufficient_not_confused_with_fabrication():
-    """证据够时仍判 suspect——防编造守卫不能被削弱。"""
+def test_insufficient_not_confused_with_fabrication(monkeypatch):
+    """证据够时仍判 suspect——防编造守卫不能被削弱。
+
+    ⚠ R269 修正：本用例原先**真调 LLM**（core.schema_llm.chat_json），
+    于是测试结果取决于本机 ollama 是否在跑、模型是否恰好输出违规：
+      · ollama 不在 / 模型无有效输出 → check_pack 按 fail-closed 返回
+        'unknown'（R26 起的设计：LLM 挂了不放行），断言失败；
+      · 模型输出里那条违规恰好能在原文里回溯到 → 降级成 'ok'，也失败。
+    实测（2026-12-19）该用例在有 ollama 的机器上就是**红的**，
+    与被测逻辑无关 —— 单元测试依赖外部服务是设计缺陷。
+    修法：monkeypatch 打桩 LLM，让判定链完全确定：
+      模型报一条**原文里没有**的违规（凭空捏造的协议破解），
+      期望判定为 suspect（规则回溯救不回）。
+    断言同时收紧为「必须 suspect」，不再接受 'ok' ——
+    'ok' 意味着编造被放过，正是本用例要防的。"""
+
+    def _fake_chat_json(host, model, prompt, schema, **kw):
+        # 字段名必须与 core.schema_llm.FAITHFULNESS_SCHEMA 一致：
+        #   claim（不是 quote）+ type；type 取**硬违规**类型
+        #   （fabricated_entity / distortion / title_conflict）才会判 suspect，
+        #   软类型（fabricated_number / unsupported_detail）只记提示不隔离。
+        return {"violations": [{"claim": "博主凭空提到了某品牌的私有协议破解",
+                                 "type": "fabricated_entity"}],
+                "omissions": []}
+
+    monkeypatch.setattr(fc.schema_llm, "chat_json", _fake_chat_json)
+
     speech = ("今天教大家部署这个工具箱，非常方便，三分钟就能搞定，"
               "大家可以试试看效果还不错，挺有意思的。")
     pack = _pack("小米工具箱V2 一键部署", speech=speech, ocr="")
     assert has_verifiable_body(len(speech), pack.ocr_text or "")
     status, _note = fc.check_pack(pack, "博主凭空提到了某品牌的私有协议破解。")
-    assert status in ("suspect", "ok")
+    # 证据足够 + 模型报了回溯不到的违规 → 必须 suspect（绝不能 ok）
+    assert status == "suspect"
+
+
+def test_insufficient_branch_does_not_need_llm(monkeypatch):
+    """证据不足 → 'insufficient'，且**不调用 LLM**。
+
+    R269 补：证据不足是「规则就能判」的分支，不该走到 LLM。
+    若真走到 LLM 并拿到有效输出，会被误判成 suspect/ok ——
+    那正是 R262 要消灭的「假待办」。打桩一个「LLM 若被调用就报错」的桩，
+    验证这条路径确实不依赖模型。"""
+
+    def _boom(*a, **kw):
+        raise AssertionError("证据不足分支不应调用 LLM")
+
+    monkeypatch.setattr(fc.schema_llm, "chat_json", _boom)
+    status, note = fc.check_pack(_pack(), "博主推荐了三套春季穿搭。")
+    assert status == "insufficient"
+    assert note.startswith("正文无可核验内容")
 
 
 # ---------------------------------------------------------------- 2 队列口径

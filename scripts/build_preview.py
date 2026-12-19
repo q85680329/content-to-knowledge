@@ -305,7 +305,7 @@ def md_to_html(text: str) -> str:
 CSS = """
 :root{
   --bg:#F5F7FA; --panel:#FFFFFF; --panel2:#EEF2F7; --fg:#1B2434;
-  --muted:#64748F; --line:#D9E0EB; --accent:#1D4ED8; --warn:#B45309;
+  --muted:#5F6E88; --line:#D9E0EB; --accent:#1D4ED8; --warn:#B45309;
   /* R89 浅色主题（值与 admin-panel/console.html :root 同源同值） */
   --glass:rgba(255,255,255,.72);
   --glass-line:rgba(27,36,52,.10);
