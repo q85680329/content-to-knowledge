@@ -51,6 +51,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from core.hallucination import trim_repeat_tail  # noqa: E402
+from core import store  # noqa: E402  R266：needs_rewrite 打标记走单一真相源
 
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 BACKUP_DIR = ROOT / "config" / "state" / "backups"
@@ -155,8 +156,7 @@ def main() -> int:
             (p["text"], p["polished"] or None, p["new_chars"], p["ts_segments"] or None,
              f"尾部卡带已清洗（{now}）：{p['note']}", p["uid"]))
         # 摘要按新正文重摘（否则摘要里留着旧尾巴）
-        conn.execute("update summaries set needs_rewrite=1, rewrite_attempts=0 "
-                     "where uid=?", (p["uid"],))
+        store.mark_needs_rewrite(conn, p["uid"], reset_attempts=True)
         store.set_app_state(conn, "needs_rebuild", p["uid"])
     conn.commit()
     conn.close()

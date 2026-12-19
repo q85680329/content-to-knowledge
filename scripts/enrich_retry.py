@@ -222,7 +222,7 @@ def _write_body(conn: sqlite3.Connection, row: sqlite3.Row, text: str) -> None:
         (len(text), row["uid"]))
     cols = {r[1] for r in conn.execute("pragma table_info(summaries)")}
     if "needs_rewrite" in cols:
-        conn.execute("update summaries set needs_rewrite=1 where uid=?", (row["uid"],))
+        store.mark_needs_rewrite(conn, row["uid"])
 
 
 def retry_one(conn: sqlite3.Connection, row: sqlite3.Row, *, apply: bool,

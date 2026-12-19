@@ -242,8 +242,6 @@ def cmd_verify(args) -> int:
 # 注意：不能只按 "pre-" 子串匹配，否则 `catalog-20261218-pre-xxx` 这类
 # 旧格式（pre- 后面没有标签名）也要能命中，所以用「pre- 后跟任意非数字」判定。
 _MARKER_RE = re.compile(r"pre-[a-z]")
-KEEP_MARKERS = ("pre-switch", "pre-cutover", "preswitch", "manual",
-                "prebuild", "pre-migrate", "cutover", "pre-ab", "pre-form")
 
 # R243 二次修正：实测 18 份备份里 **17 份带 pre- 标记**（94%）——
 # 项目日常每做一次操作就打一份 `pre-<动作>` 快照。若「带标记=必保留」，

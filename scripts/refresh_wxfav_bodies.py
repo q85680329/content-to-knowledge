@@ -99,7 +99,7 @@ def refresh_one(conn: sqlite3.Connection, row: sqlite3.Row, *, apply: bool,
     )
     cols = {r[1] for r in conn.execute("pragma table_info(summaries)")}
     if "needs_rewrite" in cols:
-        conn.execute("update summaries set needs_rewrite=1 where uid=?", (row["uid"],))
+        store.mark_needs_rewrite(conn, row["uid"])
     note_path = Path(row["note_path"] or "")
     if note_path.is_file():
         note_path.write_text(

@@ -165,10 +165,7 @@ def main() -> int:
         n_review += 1
 
     for r in plan.get("B", []):
-        conn.execute(
-            "update summaries set rewrite_attempts=0, needs_rewrite=1 where uid=?",
-            (r["uid"],),
-        )
+        store.mark_needs_rewrite(conn, r["uid"], reset_attempts=True)
         n_reset += 1
 
     conn.commit()

@@ -38,6 +38,7 @@ sys.path.insert(0, str(ROOT))
 
 from core.llm_json import parse_llm_json  # noqa: E402
 from core import schema_llm  # noqa: E402  Q46：JSON Schema 约束解码
+from core import store  # noqa: E402  R266：needs_rewrite 打标记走单一真相源
 from core.db_retry import _execute_locked  # noqa: E402  Q55 等写锁重试
 from core.near_match import (  # noqa: E402  (Q62 同音/近音归一)
     adjudicate as _rule_adjudicate, extract_terms, resolve_term,
@@ -936,9 +937,11 @@ def rejudge_rules(conn: sqlite3.Connection, *, apply: bool, limit: int) -> int:
             if apply:
                 # 维持 suspect：也要打 needs_rewrite，否则这条永远等不到重写。
                 # 只写标记，不动 faith_status/faith_note（保留原始证据）。
+                # R266：SQL 走单一真相源，但保留本脚本的锁重试（_execute_locked）
+                # ——faithfulness_check 与守护并发跑，裸 execute 会撞 database locked。
                 _execute_locked(
                     conn,
-                    "update summaries set needs_rewrite=1 where uid=?",
+                    store.NEEDS_REWRITE_SQL,
                     (row["uid"],),
                 )
         if index % 200 == 0:

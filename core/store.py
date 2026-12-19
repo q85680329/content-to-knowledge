@@ -1321,11 +1321,31 @@ SUMMARY_PENDING_WHERE = """
 """
 
 
-def mark_needs_rewrite(conn: sqlite3.Connection, uid: str) -> None:
-    """质检判 suspect 时打上「需要重写」标记。"""
+# 「置 needs_rewrite=1」的**唯一 SQL 口径**（R266）。
+# 此前有 9 处脚本各自手写裸 SQL，而真相源函数零调用——真相源存在却没人用，
+# 等于没有真相源：改判据（加列/改条件）必然漏改其中若干处。
+# 两份 SQL 的区别只在「是否同时清零重试次数」，语义不同，故分开列明。
+NEEDS_REWRITE_SQL = "update summaries set needs_rewrite=1 where uid=?"
+NEEDS_REWRITE_RESET_SQL = (
+    "update summaries set rewrite_attempts=0, needs_rewrite=1 where uid=?")
+
+
+def mark_needs_rewrite(conn: sqlite3.Connection, uid: str, *,
+                       reset_attempts: bool = False) -> None:
+    """质检判 suspect 时打上「需要重写」标记。
+
+    R266：这是「置 needs_rewrite=1」的**唯一真相源**。
+
+    语义要点：
+      · 默认只置标记，**不动** ``rewrite_attempts``——重试次数由重写链路自己管。
+      · ``reset_attempts=True`` 时同时把重试次数清零，用于「正文已换新，
+        之前那几次失败不再作数」的场合（如 ASR 尾部清洗后重摘）。
+      · **不 commit**：调用点多在事务中间（同一批还要写 transcripts/items），
+        提前提交会破坏调用方的原子性。调用方自行 commit。
+    """
     conn.execute(
-        "update summaries set needs_rewrite=1 where uid=?", (uid,))
-    conn.commit()
+        NEEDS_REWRITE_RESET_SQL if reset_attempts else NEEDS_REWRITE_SQL,
+        (uid,))
 
 
 def clear_needs_rewrite(conn: sqlite3.Connection, uid: str) -> None:

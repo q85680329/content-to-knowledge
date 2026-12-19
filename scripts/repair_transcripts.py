@@ -114,9 +114,7 @@ def repair_one(conn, model, row, tmp: Path) -> tuple[str, str]:
         halluc_status=halluc.status, halluc_note=halluc.note, ts_segments=ts_payload,
     )
     # 摘要基于旧正文，必须重生成；只打标记，不动正文（正文归摘要脚本）
-    conn.execute(
-        "update summaries set needs_rewrite=1 where uid=?", (row["uid"],)
-    )
+    store.mark_needs_rewrite(conn, row["uid"])
     store.log_event(
         conn, "transcribe", row["uid"],
         f"卡带修复 {len(row['text'])}→{len(text)} 字", ok=True,

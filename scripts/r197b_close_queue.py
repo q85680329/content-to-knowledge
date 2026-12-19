@@ -26,8 +26,10 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "core"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+from core import store  # noqa: E402  R266：needs_rewrite 打标记走单一真相源
 
 ROOT = Path(__file__).resolve().parent.parent
 DB = ROOT / "config/state/catalog.sqlite3"
@@ -91,8 +93,7 @@ def main() -> int:
                     (len(new_text), uid))
                 cols = {x[1] for x in conn.execute("PRAGMA table_info(summaries)")}
                 if "needs_rewrite" in cols:
-                    conn.execute(
-                        "UPDATE summaries SET needs_rewrite=1 WHERE uid=?", (uid,))
+                    store.mark_needs_rewrite(conn, uid)
                 conn.execute(
                     "UPDATE body_retry_queue SET status='done', "
                     "last_error='', "

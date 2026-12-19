@@ -43,6 +43,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT))
 
+from core import store  # noqa: E402  R266：needs_rewrite 打标记走单一真相源
+
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 LIST_MD = ROOT / "docs" / "幻觉待确认清单.md"
 DECISION_LOG = ROOT / "config" / "state" / "decision-log.jsonl"
@@ -129,9 +131,7 @@ def do_strip(uids: set[str], apply: bool) -> dict:
             conn.execute(
                 "update items set transcript_len=? where uid=?",
                 (len(cleaned), uid))
-            conn.execute(
-                "update summaries set needs_rewrite=1 where uid=? and uid in"
-                " (select uid from summaries)", (uid,))
+            store.mark_needs_rewrite(conn, uid)
             details.append(f"{uid} 剥除 {row['chars']}→{len(cleaned)} 字 {detail}")
         else:
             details.append(f"{uid} (dry)剥除 {row['chars']}→{len(cleaned)} 字 {detail}")

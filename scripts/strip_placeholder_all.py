@@ -23,6 +23,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 
+sys.path.insert(0, str(ROOT))
+from core import store  # noqa: E402  R266：needs_rewrite 打标记走单一真相源
+
 # 尾部占位句:可带引用前缀「> 」,单行(实测 74/74 在尾部)
 PH_RE = re.compile(r"\n*>{0,2}\s*未取得文章正文[^\n]*$")
 
@@ -112,9 +115,12 @@ def main() -> int:
               f" questions={len(new_qs)}字")
         if args.apply:
             sconn.execute(
-                "update summaries set summary=?, points=?, questions=?,"
-                " needs_rewrite=1 where uid=?",
+                "update summaries set summary=?, points=?, questions=? "
+                "where uid=?",
                 (new_sum, new_pts, new_qs, uid))
+            # R266：needs_rewrite 打标记走单一真相源（原先与正文更新挤在
+            # 同一条 UPDATE 里，判据一改必漏改这里）。
+            store.mark_needs_rewrite(sconn, uid)
     if args.apply:
         sconn.commit()
     sconn.close()
