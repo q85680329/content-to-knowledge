@@ -1548,8 +1548,11 @@
   <section id="view-dead" role="tabpanel" hidden>
     <div class="sec-title">死信 · 无法自动处理的同步冲突</div>
     <div class="hint" style="margin-bottom:10px">
-      「留旧数据」= 保留本地已有内容，忽略这次冲突；「采新数据」= 用冲突报告里的新内容覆盖。
-      裁决后记录标记 resolved，不再出现。
+      「留旧数据」= 保留本地已有内容，忽略这次冲突，只关掉这条死信（安全，随时可做）。
+      「采新数据」= <b>不可逆</b>：删掉该条目在库内的记录、删账本行与笔记文件（笔记会先备份到
+      <code>config/backup/</code>），等下次同步按新内容重新入库。想只是关掉死信、不动数据就用「留旧数据」。
+      <br>【2026-12-19】已判丢弃（excluded/drop）的条目不再记死信——它们本来就不进知识库，
+      不需要正文；这类误报已从源头消除。
     </div>
     <div id="deadList"><div class="empty">加载中…</div></div>
   </section>
@@ -2210,7 +2213,7 @@ async function loadToday() {
   S.coverageTotal = js.__err ? 0 : n(js.total);
   const must = [
     { label: '复核 · 必须人看', desc: '摘要/转录高置信疑点，需逐条判断', count: n(tc.C), tab: 'review' },
-    { label: '死信 · 待裁决', desc: '同步冲突，留旧数据或采新数据', count: n(dl.open), tab: 'dead' },
+    { label: '死信 · 待裁决', desc: '同步冲突；留旧数据安全，采新数据不可逆', count: n(dl.open), tab: 'dead' },
     { label: '告警 · 失败', desc: '日志里的 Traceback / ERROR 硬信号', count: al.fail, tab: 'alert' },
   ];
   const should = [
@@ -2952,6 +2955,22 @@ async function loadDeadletter() {
 $('#deadList').addEventListener('click', async ev => {
   const btn = ev.target.closest('button[data-dl]');
   if (!btn) return;
+  /* 【R264 2026-12-19】「采新数据」是**不可逆**操作，必须二次确认。
+     R264 把控制台的死信裁决改为复用 cli.drift_resolve_apply（真相源单一化），
+     副作用是 accept-new 从「只标记消解」变成了真删数据：
+       · 删 items 行（该条目的库内记录消失）
+       · 删账本行（下次同步会按新内容重新导入）
+       · 删笔记文件（会先备份到 config/backup/）
+       · 摘要/转录行不会级联删（无外键），但会变成孤儿行
+     此前按钮无任何确认 → 一次误点就丢数据。 */
+  if (btn.dataset.dl === 'accept-new') {
+    const ok = await askDialog('采新数据？',
+      '这是不可逆操作：会删除该条目在库内的记录、删掉账本行与笔记文件'
+      + '（笔记会先备份到 config/backup/），下次同步才会按新内容重新入库。'
+      + '如果只是想关掉这条死信、不想动数据，请用「留旧数据」。',
+      '确认采新（不可逆）', true);
+    if (!ok) return;
+  }
   btn.disabled = true;
   try {
     const r = await postJSON('/api/deadletter/resolve',

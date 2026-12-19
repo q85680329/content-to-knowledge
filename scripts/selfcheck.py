@@ -5376,6 +5376,82 @@ def check_r35_render(conn) -> None:
         "会让它误判「守护活着」而不拉守护，流水线停摆（§7.6-B 同族案底）。",
     )
 
+    # Q266（R264，2026-12-19）：R264 复查后的三项口径固化。
+    #
+    # ① 摘要节流桶标签必须**从阈值派生**：
+    #    此前 speech_bucket() 写死返回 "<40"，阈值却用 MIN_SPEECH_CHARS 常量
+    #    —— 阈值一改（40→50），40~49 的内容会被标成 "<40"，**标签说谎**，
+    #    且污染摘要节流指纹（改阈值前后同一内容得到不同标签 → 可能触发
+    #    不该发生的重摘，或漏掉该发生的）。
+    # ② 死信裁决的 action 白名单必须在**函数级**：
+    #    此前只有调用方校验（argparse choices / 控制台守卫），函数本身不校验
+    #    → 任何新增调用点传错值都会落进 accept-new 分支（不可逆：删 items 行
+    #    + 删账本行 + 删笔记文件）。
+    # ③ 「采新数据」按钮必须有二次确认：
+    #    R264 把控制台改为复用 CLI 的 drift_resolve_apply 后，accept-new 从
+    #    「只标记消解」变成真删数据，而前端按钮无任何确认。
+    _q266_ok = False
+    _q266_detail = ""
+    try:
+        from core import cli as _cli266, forms as _forms266
+
+        # ① 桶标签与阈值一致（用真实阈值算，而不是比字面量）
+        #    关键：必须**临时改阈值看标签是否跟随**。只比 `SPEECH_BUCKETS[1]
+        #    == f"<{MIN_SPEECH_CHARS}"` 在当前阈值恰为 40 时无法区分
+        #    「派生」与「写死 <40」——负向验证时守卫没报红就是这个原因。
+        _sp_labels = _forms266.SPEECH_BUCKETS
+        _ocr_labels = _forms266.OCR_BUCKETS
+        _old_speech = _forms266.MIN_SPEECH_CHARS
+        _old_ocr = _forms266.MIN_OCR_EVIDENCE
+        try:
+            _forms266.MIN_SPEECH_CHARS = _old_speech + 7
+            _forms266.MIN_OCR_EVIDENCE = _old_ocr + 3
+            _sp_follow = _forms266._speech_bucket_labels()[1] == f"<{_old_speech + 7}"
+            _ocr_follow = _forms266._ocr_bucket_labels()[1] == f"<{_old_ocr + 3}"
+        finally:
+            _forms266.MIN_SPEECH_CHARS = _old_speech
+            _forms266.MIN_OCR_EVIDENCE = _old_ocr
+        _bucket_ok = (
+            _sp_follow and _ocr_follow
+            and _sp_labels[1] == f"<{_old_speech}"
+            and _ocr_labels[1] == f"<{_old_ocr}"
+            and _forms266.speech_bucket(_old_speech) == _sp_labels[2]
+            and _forms266.speech_bucket(_old_speech - 1) == _sp_labels[1]
+            and _forms266.ocr_bucket(_old_ocr) == _ocr_labels[2]
+            and _forms266.ocr_bucket(_old_ocr - 1) == _ocr_labels[1]
+        )
+        # ② action 白名单在函数级（真调用，传非法值必须被拒）
+        _bad_rejected = True
+        for _bad in ("bogus", "", "ACCEPT-NEW", "keep-old ", "accept_new"):
+            _p, _rc = _cli266.drift_resolve_apply("douyin:1", _bad)
+            if _rc == 0:
+                _bad_rejected = False
+                break
+        # ③ 前端二次确认
+        _html = (ROOT / "admin-panel" / "console.html").read_text(encoding="utf-8")
+        _confirm_ok = ("btn.dataset.dl === 'accept-new'" in _html
+                       and "askDialog('采新数据？'" in _html
+                       and "不可逆" in _html)
+
+        _q266_ok = _bucket_ok and _bad_rejected and _confirm_ok
+        _q266_detail = (
+            f"桶标签派生 {'✓' if _bucket_ok else '✗'}"
+            f"（{_sp_labels[1]}/{_ocr_labels[1]}）；"
+            f"action 白名单 {'✓' if _bad_rejected else '✗'}；"
+            f"前端二次确认 {'✓' if _confirm_ok else '✗'}"
+        )
+    except Exception as exc:  # noqa: BLE001
+        _q266_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q266 桶标签随阈值派生 + action 白名单在函数级 + 采新数据有二次确认",
+        _q266_ok,
+        "桶标签写死而阈值用常量 → 阈值一改标签就说谎，还污染摘要节流指纹"
+        "（同一内容改阈值前后标签不同 → 该重摘的重摘、该跳过的跳过）；"
+        "死信裁决的 action 白名单若只在调用方，新增调用点传错值就会落进 "
+        "accept-new（不可逆：删 items 行 + 账本行 + 笔记文件）；"
+        "控制台复用 CLI 口径后 accept-new 变成真删数据，无确认按钮等于误点丢数据。",
+    )
+
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",        'def _alert_level(line: str, source: str = "")' in _cs177
