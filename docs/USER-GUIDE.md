@@ -412,7 +412,7 @@ frontmatter 属性（domain/no/seq/status/faith/evidence）供 Bases 筛选、�
 - **Obsidian 真身**：`F:\Obsidian仓库`｜收件箱目录名 `00-收件箱`
 
 <!-- Q268-FACTS
-items=4182
+items=4189
 selfcheck=298
 pytest=626
 daemon_port=18735

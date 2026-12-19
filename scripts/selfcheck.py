@@ -5820,7 +5820,7 @@ check(
 )
 
 
-def check_q268_doc_facts(conn) -> None:
+def check_q268_doc_facts(conn, full_run: bool = True) -> None:
     """Q268（R267，2026-12-19）：常驻文档的「最后核对」戳必须与现码对得上。
 
     【为什么需要】R265 建议 3 提出加「最后核对」戳，本轮落地。
@@ -5840,9 +5840,19 @@ def check_q268_doc_facts(conn) -> None:
     【为什么放在 main 末尾而不是某个守卫组】
     `--only X` 之类分组执行时，项数与全量不同；只有「所有组跑完后」
     才能算出准确项数。故本守卫不受 `want()` 分组开关控制。
+
+    【R269 修正：full_run 决定是否对账「项数」】
+    守护进程每轮跑 `selfcheck.py --fast`（A+B+E，27 项），
+    `--only` 分组执行更是项数各异。项数在这两种模式下**必然**与文档
+    基线不同 → 初版无条件对账导致**每轮报红**（守护日志 21:39:52 实测
+    「selfcheck 文档=298 现值=27」），真告警会被这个假红灯淹掉。
+    故：full_run=False 时只对账 items 数与端口（与执行模式无关），
+    跳过项数对账。full_run=True（正常全量跑）时三项全对账。
     """
     _q268_missing = []
     _q268_mismatch = []
+    # full_run：是否全量执行（决定「项数」这一项能不能对账）
+    _q268_full_run = bool(full_run)
     try:
         from core import daemon_ports as _dp268
 
@@ -5878,10 +5888,20 @@ def check_q268_doc_facts(conn) -> None:
             # 逐项对账：文档写的值必须等于现值
             _expect = {
                 "items": str(_items_now),
-                "selfcheck": str(_self_total),
                 "daemon_port": str(_dp268.DAEMON_LOCK_PORT),
                 "console_port": str(_dp268.CONSOLE_PORT),
             }
+            # ⚠ R269 修正：**项数只在全量执行时对账**。
+            #   Q268 初版无条件把「本轮项数」与文档里的基线对账，
+            #   但守护进程每轮跑的是 `selfcheck.py --fast`（A+B+E，27 项），
+            #   `--only` 分组执行更是项数各异 —— 分组时项数必然不同，
+            #   于是**每轮都报红**（守护日志 21:39:52 实测：
+            #   「selfcheck 文档=298 现值=27」），把真告警淹掉。
+            #   守卫要绑的是「文档基线 == 全量项数」这条关系，
+            #   而这个关系**只在全量跑时才有意义**。
+            #   items 数与端口与执行模式无关，任何模式下都照常对账。
+            if _q268_full_run:
+                _expect["selfcheck"] = str(_self_total)
             for _k, _want in _expect.items():
                 if _k not in _facts:
                     _q268_mismatch.append(f"{_name}: 缺事实 {_k}")
@@ -5894,7 +5914,9 @@ def check_q268_doc_facts(conn) -> None:
         "Q268 常驻文档「最后核对」戳存在且事实与现码对得上",
         (not _q268_missing) and (not _q268_mismatch),
         f"缺失={_q268_missing or '无'}｜对不上={_q268_mismatch or '无'}"
-        f"｜items={_items_now}｜selfcheck 本轮项数={len(results) + 1}",
+        f"｜items={_items_now}"
+        + (f"｜selfcheck 本轮项数={len(results) + 1}" if _q268_full_run
+           else "｜（非全量执行：跳过项数对账）"),
         warn=bool(_q268_missing) and not _q268_mismatch,
     )
 
@@ -6424,7 +6446,9 @@ def main() -> int:
         print("\n[Q269] 控制台 CSS 变量消费点")
         check_q269_css_var_consumers()
         print("\n[Q268] 常驻文档核对戳")
-        check_q268_doc_facts(conn)
+        # full_run：--fast（守护每轮跑）与 --only 分组执行时项数不同，
+        # 不能拿它们与文档里的**全量**基线对账（否则每轮假红灯）。
+        check_q268_doc_facts(conn, full_run=(not args.fast) and not only_set)
     finally:
         conn.close()
 
