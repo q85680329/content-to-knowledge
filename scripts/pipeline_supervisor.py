@@ -35,17 +35,21 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from core.failure_class import classify_failure  # noqa: E402  Q50 失败三分类
 from core import store  # noqa: E402  重写队列唯一口径（count_rewrites）
+from core.daemon_ports import (  # noqa: E402  端口与存活判定单一来源（R264）
+    DAEMON_LOCK_PORT as LOCK_PORT,
+    SUPERVISOR_LOCK_PORT as SUP_LOCK_PORT,
+)
+from core.daemon_ports import daemon_alive as _daemon_alive  # noqa: E402
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 LOG_FILE = ROOT / "logs" / "supervisor.log"
 
-LOCK_PORT = 18735
-# 看护自己的单实例锁端口（与守护的 18735 区分开）。
+# LOCK_PORT / SUP_LOCK_PORT 已从 core.daemon_ports 导入（见文件头），不再本地硬编码。
+# 看护自己的单实例锁端口与守护的 18735 区分开。
 # 2026-12-04 23:08 教训：watchdog 与 supervisor 都去拉守护，
 # 两个 supervisor 实例同时抢同一个守护锁 → 互相 rc=5 → 10 次「崩溃」
 # 额度在 20 秒内烧光 → 看护放弃 → 流水线彻底停下。
 # 看护之间也要互斥：同一时刻只允许一个 supervisor 在拉守护。
-SUP_LOCK_PORT = 18736
 MAX_RESTARTS = 10        # daemon 崩溃后最多拉起次数（防死循环烧 GPU）
 RETRY_WAVES = 5          # 失败转录的重试波次上限（过夜覆盖）
 # 单条转录最多试几次。此前这个上限只存在于 failure_class.should_retry
@@ -74,12 +78,25 @@ def log(msg: str, level: str = "info", **fields) -> None:
 
 
 def daemon_alive() -> bool:
-    """端口能连上 = 守护进程在跑（锁 socket 由它持有）。"""
-    try:
-        with socket.create_connection(("127.0.0.1", LOCK_PORT), timeout=2):
-            return True
-    except OSError:
-        return False
+    """守护是否存活。
+
+    【R264 2026-12-19】本地实现已删除，改用 core.daemon_ports.daemon_alive
+    （bind 口径）。
+
+    旧实现用 `socket.create_connection` 探测——**这正是
+    pipeline_watchdog.daemon_alive 的注释里点名不可靠的口径**：
+    「connect 在 Windows 上残留监听也会假成功，只有 bind 的结果与守护自己
+    的判断等价」。
+
+    后果不是理论上的：残留监听让 connect 假成功 → supervisor 误判
+    「守护活着」→ 不拉守护 → 流水线停摆；而 watchdog 用 bind 判出来是
+    「不在」→ 两个进程对同一件事各说各话。禁错清单 §7.6-B 记着同族案底
+    （各写一份活实例判定，合起来死循环，2026-12-05 停摆原因）。
+
+    现在两者共用 core.daemon_ports 的唯一实现（bind 口径，与守护自己的
+    单实例锁判断等价）。
+    """
+    return _daemon_alive()
 
 
 def pending_counts() -> dict[str, int]:

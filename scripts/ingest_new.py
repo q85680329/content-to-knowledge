@@ -28,9 +28,11 @@ sys.stdout.reconfigure(encoding="utf-8")
 ROOT = Path(__file__).resolve().parents[1]
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 SCRIPTS = ROOT / "scripts"
-LOCK_PORT = 18735
 
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(ROOT))
+from core.daemon_ports import DAEMON_LOCK_PORT as LOCK_PORT  # noqa: E402  端口单一来源（R264）
+from core.daemon_ports import daemon_alive  # noqa: E402  存活判定单一来源（R264）
 from refresh_new_favorites import transcriber_busy, wait_for_idle  # noqa: E402
 
 LOG = ROOT / "logs" / "ingest.log"
@@ -44,11 +46,13 @@ def log(msg: str) -> None:
 
 
 def daemon_running() -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", LOCK_PORT), timeout=2):
-            return True
-    except OSError:
-        return False
+    """守护是否在跑。
+
+    【R264 2026-12-19】改用 core.daemon_ports.daemon_alive（bind 口径）。
+    旧实现用 connect —— 那是 watchdog 注释里点名不可靠的口径（Windows
+    残留监听会假成功）。
+    """
+    return daemon_alive()
 
 
 def pending_counts() -> dict[str, int]:

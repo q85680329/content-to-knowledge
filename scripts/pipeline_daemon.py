@@ -44,12 +44,13 @@ from core import store
 from core.store import FAITH_PENDING_FROM, FAITH_PENDING_WHERE  # noqa: E402  待抽检口径唯一来源
 from core import store as store_mod  # noqa: E402  # Q79 app_state 读写
 from core import wakeup  # noqa: E402  Q74 探活
+from core.daemon_ports import DAEMON_LOCK_PORT as LOCK_PORT  # noqa: E402  端口单一来源（R264）
 
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 LOG_DIR = ROOT / "logs"
 LOG_FILE = LOG_DIR / "pipeline.log"
-LOCK_PORT = 18735
+# LOCK_PORT 已从 core.daemon_ports 导入（见文件头），不再本地硬编码。
 
 MIN_FREE_GB = 5.0          # 磁盘剩余低于此值停止流水线，防止写满系统盘
 OLLAMA_HOST = "http://127.0.0.1:11434"

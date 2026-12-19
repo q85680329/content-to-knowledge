@@ -28,7 +28,12 @@ if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import proc_flags  # noqa: E402  统一的无窗口启动方式，见 proc_flags.py
+from core.daemon_ports import (  # noqa: E402  端口与探测单一来源（R264）
+    DAEMON_LOCK_PORT,
+    port_in_use as _port_in_use,
+)
 SYNC_EXE = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "douyin-favorites-knowledge.exe"
 LOG = ROOT / "logs" / "refresh.log"
 ALERT_LOG = ROOT / "logs" / "sync_alerts.log"
@@ -242,26 +247,12 @@ def new_item_titles(stdout: str) -> list[str]:
         return []
 
 
-def _port_in_use(port: int) -> bool:
-    """bind 判定端口占用——与守护自己的单实例锁口径一致。
-    不用 socket.connect：Windows 残留监听会让 connect 假成功（2026-12-04 踩坑）。"""
-    import socket
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("127.0.0.1", port))
-        return False
-    except OSError:
-        return True
-    finally:
-        s.close()
-
-
 def ensure_daemon() -> None:
     """兜底自恢复：若守护没在跑，拉起看护；若看门狗没在跑，也拉起它。
     本机计划任务注册权限受限，每天两次的同步任务是现成调度入口。
     全部是空操作条件式检查；启动失败只记日志，绝不影响同步本身结果。"""
     py = str(ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe")
-    if not _port_in_use(18735):
+    if not _port_in_use(DAEMON_LOCK_PORT):
         try:
             proc_flags.popen(
                 [py, str(ROOT / "scripts" / "pipeline_supervisor.py")],

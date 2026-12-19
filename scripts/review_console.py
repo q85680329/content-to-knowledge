@@ -6,9 +6,10 @@
 看卷），file:// 下 JS 既读不了 SQLite 也写不了本地文件，所以必须加这一层。
 
 本服务的边界（写死在代码里，自检 Q11–Q16 会守）：
-  * 只 bind 127.0.0.1，默认端口 18737。**不能再用 18735/18736**：
-    pipeline_daemon.py 的 LOCK_PORT=18735、pipeline_supervisor.py 的
-    SUP_LOCK_PORT=18736 都是守护链单实例互斥端口。冲突后果是双向的——
+  * 只 bind 127.0.0.1，默认端口 18737。**不能再用守护链的两个互斥端口**：
+    core/daemon_ports.py 的 DAEMON_LOCK_PORT=18735（守护）、
+    SUPERVISOR_LOCK_PORT=18736（看护）都是单实例互斥端口。
+    冲突后果是双向的——
     看护在跑时本服务 bind 失败；本服务先起时看护会误判「已有实例」而退出，
     直接掐断守护链（2026-12-06 23:09 实测发现，自检 Q12 现做交叉校验）。
   * **写操作只落 v13 的 human_decisions 表 + events 审计**，

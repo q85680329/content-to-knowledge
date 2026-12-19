@@ -1,14 +1,16 @@
 """流水线看门狗：定时检测守护卡死/掉线并自动干预。
 
 信号（不依赖 psutil / PowerShell，纯标准库）：
-  1. 端口 18735 能否连上 = 守护主进程存活
+  1. 端口 18735 **能否 bind**（绑不上 = 被占 = 守护持锁 = 存活）
+     【R264 修正】原文写的是「能否连上」，与实际用的 bind 判据相反，
+     也会误导人用 connect 去实现（Windows 残留监听会让 connect 假成功）。
   2. output/流水线进度报告.md 的 mtime = 守护心跳（每轮覆盖写）
   3. logs/child-*.log 的最新 mtime = 子进程活动
 
 判定：
-  - 有待办但端口不通            → 掉线，拉起看护
-  - 端口通但心跳 > STALE_MIN 分钟 → 卡死：级联终止守护进程树 → 拉起看护
-  - 待办清零                     → 不干预（正常收尾）
+  - 有待办但端口可绑（= 没人占 = 守护不在） → 掉线，拉起看护
+  - 端口被占但心跳 > STALE_MIN 分钟           → 卡死：级联终止守护进程树 → 拉起看护
+  - 待办清零                                  → 不干预（正常收尾）
 
 干预前后都写 watchdog.log + 告警（微信/面板），失败只记日志不影响主流程。
 用法：python scripts/pipeline_watchdog.py [--once] [--dry-run]
@@ -26,13 +28,19 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core.daemon_ports import (  # noqa: E402  端口与存活判定单一来源（R264）
+    DAEMON_LOCK_PORT as LOCK_PORT,
+)
+from core.daemon_ports import daemon_alive as _daemon_alive  # noqa: E402
+
 sys.stdout.reconfigure(encoding="utf-8")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import proc_flags  # noqa: E402  统一的无窗口启动方式，见 proc_flags.py
 LOG = ROOT / "logs" / "watchdog.log"
 HEARTBEAT = ROOT / "output" / "流水线进度报告.md"
-LOCK_PORT = 18735
+# LOCK_PORT 已从 core.daemon_ports 导入（见文件头），不再本地硬编码（R264）。
 CHECK_MIN = 5
 STALE_MIN = 25          # 心跳超过 25 分钟 = 卡死（转录单轮上限 55 分钟，故取子进程日志兜底）
 CHILD_STALE_MIN = 20    # 所有子进程日志都超过 20 分钟没动 = 子进程也死了
@@ -70,18 +78,15 @@ def alert(msg: str) -> None:
 def daemon_alive() -> bool:
     """守护存活 = 18735 端口已被占用（bind 失败）。
 
+    【R264 2026-12-19】本地实现已删除，改用 core.daemon_ports.daemon_alive
+    —— 与 pipeline_supervisor.daemon_alive 共用同一实现（此前两个同名函数
+    判据相反：一个 bind、一个 connect）。
+
     用 bind 而非 netstat/connect：守护本身也是 bind 这个端口做单实例锁，
     口径完全一致；netstat 在受限会话里可能看不到监听，connect 在 Windows
     上残留监听也会假成功，只有 bind 的结果与守护自己的判断等价。
     """
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("127.0.0.1", LOCK_PORT))
-        return False  # 能绑上 = 没人占 = 守护不在
-    except OSError:
-        return True   # 绑不上 = 守护占着
-    finally:
-        s.close()
+    return _daemon_alive()
 
 
 def daemon_pid() -> int | None:

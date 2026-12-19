@@ -43,24 +43,12 @@ if sys.stderr is None:
     sys.stderr = _NullStream()
 sys.stdout.reconfigure(encoding="utf-8")
 
-DAEMON_PORT = 18735
-SUP_PORT = 18736
-
-
-def port_in_use(port: int) -> bool:
-    """用 bind 判端口占用（不用 connect：Windows 残留监听会让 connect 假成功）。
-
-    不能设 SO_REUSEADDR——Windows 上它允许抢占已被监听的地址，
-    实测设了它，bind 在端口被占时依然成功，判定会永远是「未占用」。
-    """
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("127.0.0.1", port))
-        return False
-    except OSError:
-        return True
-    finally:
-        s.close()
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core.daemon_ports import (  # noqa: E402  端口与探测单一来源（R264）
+    DAEMON_LOCK_PORT as DAEMON_PORT,
+    SUPERVISOR_LOCK_PORT as SUP_PORT,
+    port_in_use,
+)
 
 
 def spawn(script: str, log_name: str) -> int:
