@@ -3954,7 +3954,12 @@ def check_r35_render(conn) -> None:
         "body_retry_queue" in _er197
         # 表名绝不能复用 R30 的 enrich_queue（state 列 + G40 僵尸口径）
         and "enrich_queue" not in _er197
-        and "body_retry_queue" in _st197 and "SCHEMA_VERSION = 17" in _st197
+        # R270 修正：原断言钉死了 "SCHEMA_VERSION = 17"，于是**任何**升版本
+        # （比如 R270 加 create_time 列）都会让这条报红 —— 它想验的其实是
+        # 「body_retry_queue 表在 SCHEMA 里」，跟版本号无关。
+        # 版本一致性已由 Q11 单独守（code_v == db_v），此处不重复钉。
+        # 这与 R269 的 Q161b 同族：守卫钉字面量而不钉行为 → 必然过期。
+        and "body_retry_queue" in _st197
         # jina 兜底与直抓共用 mp 白名单
         and "r.jina.ai" in _er197
         and _er197.split("def fetch_jina")[1].split("def clean_jina_text")[0]
@@ -5820,6 +5825,193 @@ check(
 )
 
 
+def check_q271_audit_scripts_covered(conn) -> None:
+    """Q271（R270，2026-12-19）：审计脚本的判据必须有单测覆盖。
+
+    【为什么需要这条守卫】
+    scripts/audit/ 下 15 个脚本是**顶层直接执行 SQL** 的一次性审计工具
+    —— 它们不调 LLM、不改库，但**判据（哪些算缺陷、哪些算噪声）藏在
+    各个模块级常量与纯函数里**：
+      · 词表（IMG_SELF / NOINFO_SELF / PATS / BGM_MARKS …）
+      · 正则（LATIN_RATIO / NUM / VER / _MUSIC_NOTE / _REPEAT）
+      · 纯函数（suspicious_reasons / pieces / _apply_repl）
+      · 人工裁决表（OK_RULINGS / REWRITE / NOISE_IDS / FAKE_NUM_IDS）
+    这些东西**改错了不会报错**，只会让审计报告的结论悄悄变掉 ——
+    而「审计报告说有几条缺陷」是要给人做处置决策的。
+
+    【判据：查「覆盖关系」，不查具体行数】
+    找出所有定义了判据型常量（list/dict/set/编译正则）或可测纯函数的
+    审计脚本，要求**每一个**都在测试文件里被引用到。
+    这样：
+      · 新增一个审计脚本且带判据却忘了写测试 → 报红；
+      · 判据被改坏 → 已有测试会先红（tests/test_audit_scripts.py 钉住行为）；
+      · 测试删了某个脚本的覆盖 → 本守卫报红。
+    绑定的是「有判据 ⇒ 必须有测试」这条关系，不是「测试文件里有几行」。
+
+    【为什么不用「覆盖率百分比」】
+    覆盖率是数字，会随代码变动漂移，写死必然过期（Q161b 同族教训）。
+    """
+    _missing = []
+    _audited = 0
+    try:
+        import ast as _ast
+
+        _audit_dir = ROOT / "scripts" / "audit"
+        _tests_dir = ROOT / "tests"
+        # 测试文件里出现过的文本（拼起来做包含判断）
+        _test_texts = []
+        for _tp in sorted(_tests_dir.glob("test_*.py")):
+            _test_texts.append((_tp.name, _tp.read_text(encoding="utf-8")))
+
+        # 「判据型」的判定：模块级 list/dict/set 字面量、
+        # re.compile(...)、以及名字像判据的纯函数（返回 list/dict）
+        for _sp in sorted(_audit_dir.glob("*.py")):
+            if _sp.name.startswith("_"):
+                continue          # 共享模块（_defect_patterns）本身不是脚本
+            _src = _sp.read_text(encoding="utf-8")
+            _tree = _ast.parse(_src)
+            _has_criterion = False
+            for _node in _tree.body:
+                if isinstance(_node, _ast.Assign) and len(_node.targets) == 1:
+                    _tg = _node.targets[0]
+                    _nm = getattr(_tg, "id", "")
+                    if not isinstance(_nm, str):
+                        continue
+                    _v = _node.value
+                    if isinstance(_v, (_ast.List, _ast.Dict, _ast.Set)):
+                        _has_criterion = True
+                    elif isinstance(_v, _ast.Call):
+                        _fn = getattr(_v.func, "attr", "") or \
+                            getattr(_v.func, "id", "")
+                        if _fn == "compile":
+                            _has_criterion = True
+                # 纯函数：返回 list/dict/tuple 的模块级函数
+                elif isinstance(_node, _ast.FunctionDef):
+                    _ret = None
+                    for _r in _ast.walk(_node):
+                        if isinstance(_r, _ast.Return) and _r.value is not None:
+                            _ret = _r.value
+                            break
+                    if isinstance(_ret, (_ast.List, _ast.Dict)):
+                        _has_criterion = True
+            if not _has_criterion:
+                continue
+            _audited += 1
+            _hit = [name for name, txt in _test_texts
+                    if _sp.name in txt]
+            if not _hit:
+                _missing.append(_sp.name)
+    except Exception as exc:  # noqa: BLE001
+        _missing.append(f"{type(exc).__name__}: {exc}")
+    check(
+        "Q271 带判据的审计脚本都有单测覆盖（改判据不会静默改结论）",
+        not _missing,
+        f"带判据的审计脚本 {_audited} 个｜无测试覆盖={_missing or '无'}"
+        f"（tests/test_audit_scripts.py 已覆盖）",
+    )
+
+
+def check_q270_create_time_semantics(conn) -> None:
+    """Q270（R270，2026-12-19）：内容时间字段的语义与落库链路必须守住。
+
+    【为什么需要这条守卫】
+    R270 实测：**抖音收藏接口不返回「收藏时间」**（原始响应 122 个键里
+    没有任何 collect/favorite 时间字段），能拿到的只有 `create_time`
+    ——那是**视频发布时间**。
+    这个区分极易被后人搞混：
+      · 把 create_time 当成「我什么时候收藏的」→ 功能语义说错，用户按它
+        找「上周收藏的东西」会找不到（收藏时间与发布时间是两回事）；
+      · 用 observed_at 代替 create_time → observed_at 是**采集**时刻，
+        实测最大一批 2999 条共用同一个时间戳，当时间维度用等于没有维度；
+      · 把 create_time 塞进内容哈希 → 存量条目的 content_sha256 全漂移，
+        触发全量重导。
+
+    【守卫判据：查「语义声明 + 链路完整」，不查具体数值】
+    ① core/store.py 的 SCHEMA 里有 create_time 列 + VERSIONED_MIGRATIONS
+       里有 v18 的 add column + 建索引；
+    ② 子项目把 create_time 排除在内容哈希之外（_content_hash_payload）；
+    ③ 子项目把 create_time 写进 frontmatter，宿主 core/catalog.py 读它；
+    ④ 宿主 upsert 冲突时**只在非 0 时覆盖**（否则 rebuild 会抹掉已记的值）；
+    ⑤ 库里的列确实是 integer 且默认值 0（未知）；
+    ⑥ SCHEMA_VERSION 与生产库 user_version 一致（Q185 已查，这里再确认
+       「改 schema 后守护被重启过」——旧守护会把 user_version 写回旧值）。
+
+    【为什么不用数字断言】覆盖率会随采集推进变化，写死数字必然过期；
+    绑「链路完整性」才是稳定的不变量。
+    """
+    _missing = []
+    _bad = []
+    try:
+        _store_src = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+        _catalog_src = (ROOT / "core" / "catalog.py").read_text(encoding="utf-8")
+        _sub_root = ROOT / "douyin-favorites-to-knowledge" / "src" / \
+            "douyin_favorites_knowledge"
+        _wf_src = (_sub_root / "workflow.py").read_text(encoding="utf-8")
+        _bc_src = (_sub_root / "browser_collector.py").read_text(encoding="utf-8")
+
+        # ① schema 侧
+        if "create_time     integer default 0" not in _store_src:
+            _missing.append("store.py: items 表缺 create_time 列定义")
+        # add column 必须落在**幂等的 MIGRATIONS** 里，不能在 VERSIONED_MIGRATIONS：
+        # 新库 SCHEMA 已带这列，而新库 user_version=0 会执行所有版本化迁移 →
+        # 那里若含 alter add column 就会 duplicate column（Q223/Q225 实测报红）。
+        if '("items", "create_time",' not in _store_src:
+            _missing.append("store.py: MIGRATIONS 缺 create_time 的幂等补列"
+                            "（存量库会缺列）")
+        if 'alter table items add column create_time' in _store_src.split(
+                "VERSIONED_MIGRATIONS")[1].split(")\n\n\ndef")[0]:
+            _bad.append("store.py: VERSIONED_MIGRATIONS 里含 create_time 的 "
+                        "add column —— 新库 SCHEMA 已带该列，会 duplicate column")
+        if "idx_items_create_time" not in _store_src:
+            _missing.append("store.py: 缺 create_time 索引")
+
+        # ② 内容哈希排除（防存量哈希漂移）
+        if '"content_sha256", "note", "observed_at", "create_time"' not in _wf_src:
+            _bad.append("workflow.py: create_time 未排除在内容哈希之外"
+                        "（存量条目哈希会全漂移 → 触发全量重导）")
+
+        # ③ 采集侧取值 + frontmatter 落地 + 宿主读取
+        if "create_time: Number(item.create_time || 0)" not in _bc_src:
+            _missing.append("browser_collector.py: JS 映射未取 create_time")
+        if 'f"create_time: {int(item[\'create_time\'])}"' not in _wf_src:
+            _missing.append("workflow.py: frontmatter 未写 create_time")
+        if '"create_time": _int_or_zero(meta.get("create_time", ""))' \
+                not in _catalog_src:
+            _missing.append("catalog.py: iter_notes 未读 frontmatter 的 create_time")
+
+        # ④ upsert 冲突不覆盖为 0
+        if "create_time=case when excluded.create_time != 0" not in _store_src:
+            _bad.append("store.py: upsert 冲突时会用 0 覆盖已有的 create_time"
+                        "（rebuild 路径拿不到该字段 → 已记的时间戳被抹掉）")
+
+        # ⑤ 库里的实际列类型
+        _cols = {r[1]: r for r in conn.execute("pragma table_info(items)")}
+        if "create_time" not in _cols:
+            _missing.append("生产库 items 表无 create_time 列（迁移未执行？）")
+        else:
+            _ctype = _cols["create_time"][2]
+            _cdefault = _cols["create_time"][4]
+            if "int" not in (_ctype or "").lower():
+                _bad.append(f"create_time 列类型应为 integer，实为 {_ctype}")
+            if str(_cdefault) not in ("0", "None"):
+                _bad.append(f"create_time 默认值应为 0（未知），实为 {_cdefault}")
+
+        # ⑥ 版本号一致（守护必须已用新版本重启）
+        _db_ver = conn.execute("pragma user_version").fetchone()[0]
+        _m = re.search(r"^SCHEMA_VERSION\s*=\s*(\d+)", _store_src, re.M)
+        _code_ver = int(_m.group(1)) if _m else -1
+        if _code_ver != _db_ver:
+            _bad.append(f"SCHEMA_VERSION={_code_ver} 与生产库 user_version={_db_ver} "
+                        "不一致 —— 守护进程可能仍持有旧版本号并会把 user_version 写回")
+    except Exception as exc:  # noqa: BLE001
+        _bad.append(f"{type(exc).__name__}: {exc}")
+    check(
+        "Q270 内容时间字段 create_time 的语义与落库链路完整（是发布时间≠收藏时间）",
+        not _missing and not _bad,
+        f"缺失={_missing or '无'}｜问题={_bad or '无'}",
+    )
+
+
 def check_q268_doc_facts(conn, full_run: bool = True) -> None:
     """Q268（R267，2026-12-19）：常驻文档的「最后核对」戳必须与现码对得上。
 
@@ -6445,6 +6637,13 @@ def main() -> int:
         # 若 Q269 还没注册，戳里的 selfcheck 数就永远差 1、永远报红。
         print("\n[Q269] 控制台 CSS 变量消费点")
         check_q269_css_var_consumers()
+        # Q270 必须先于 Q268（同理：Q268 用 len(results) 算本轮项数对账，
+        # 若 Q270 还没注册，戳里的 selfcheck 数会少 1 → 假红灯）
+        print("\n[Q270] 内容时间字段 create_time 语义与链路")
+        check_q270_create_time_semantics(conn)
+        # Q271 同样必须先于 Q268
+        print("\n[Q271] 审计脚本判据的单测覆盖")
+        check_q271_audit_scripts_covered(conn)
         print("\n[Q268] 常驻文档核对戳")
         # full_run：--fast（守护每轮跑）与 --only 分组执行时项数不同，
         # 不能拿它们与文档里的**全量**基线对账（否则每轮假红灯）。

@@ -45,7 +45,20 @@ create table if not exists items (
     keyframe_status text default '',
     keep_status     text default '',
     keep_score      integer default -1,
-    keep_reason     text default ''
+    keep_reason     text default '',
+    -- 【R270 新增】内容发布时间（Unix 秒，来自抖音接口的 create_time）。
+    --
+    -- 语义要说准：这是**视频的发布时间**，不是「我收藏它的时间」。
+    -- 抖音收藏接口**不返回收藏时间**（实测 122 个原始键里没有任何
+    -- collect/favorite 时间字段），所以「我什么时候收藏的」在数据上
+    -- 不可得 —— 这不是没做，是源头就没有。
+    -- 能拿到的是内容自身的时间维度，用来做「按内容新旧检索/分层」。
+    --
+    -- 0 = 未知（历史条目在 12-19 之前采集，当时没记这个字段）。
+    -- 不用 observed_at 代替：那是**采集**时刻，同一批几千条共用一个
+    -- 时间戳（实测最大一批 2999 条共用同一 observed_at），
+    -- 当时间维度用会把「采集时间」误当「内容时间」。
+    create_time     integer default 0
 );
 create unique index if not exists idx_items_platform on items(platform, native_id);
 create index if not exists idx_items_bucket on items(bucket);
@@ -241,6 +254,12 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
      "alter table summaries add column faith_note text default ''"),
     ("summaries", "faith_note_history",
      "alter table summaries add column faith_note_history text not null default ''"),
+    # R270（2026-12-19）：内容发布时间（Unix 秒，0 = 未知）。
+    # 放 MIGRATIONS 而不是 VERSIONED_MIGRATIONS 的原因见 VERSIONED 段注释：
+    # 新库 SCHEMA 已带这列，版本化迁移若再 alter 会 duplicate column；
+    # MIGRATIONS 是幂等的（先查列是否存在），新库/存量库都安全。
+    ("items", "create_time",
+     "alter table items add column create_time integer default 0"),
 )
 
 # Q82（2026-12-05）：schema 版本号与版本化迁移队列。
@@ -249,7 +268,7 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # SCHEMA_VERSION += 1 并在 VERSIONED_MIGRATIONS 追加 (目标版本, ddl)。
 # 注意：改表走 VERSIONED（SQLite 无 add column if not exists，同一条
 # alter 不能同时进 MIGRATIONS，否则存量库会 duplicate column——实测踩中）。
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 # ---------------------------------------------------------------------------
 # E5（2026-12-16）：热路径计数查询的覆盖索引。
@@ -541,6 +560,29 @@ VERSIONED_MIGRATIONS: tuple[tuple[int, str], ...] = (
          "created_at text not null default '', "
          "updated_at text not null default '')"),
     (17, "create index if not exists idx_body_retry_due on body_retry_queue(status, next_retry_at)"),
+    # ── R270（2026-12-19）：内容发布时间（视频发布时刻，Unix 秒）──────
+    # 抖音收藏接口不返回「收藏时间」（实测原始响应 122 个键里没有任何
+    # collect/favorite 时间字段），但有 create_time（视频发布时间）。
+    # 落这一列是为了拿到一个**真实**内容时间维度，用于按内容新旧检索/分层；
+    # 不用 observed_at 代替 —— 那是采集时刻，同批几千条共用一个时间戳。
+    # 0 = 未知（12-19 之前采集的历史条目）。
+    #
+    # ⚠ 改 schema 必须同时重启守护进程：守护持有的旧 SCHEMA_VERSION 会在
+    #   connect() 时把 user_version 写回旧值，与本次升级打架
+    #   （generate_video_keyframes.py 头注释记录过该竞态）。
+    #
+    # ⚠ 这里**只放索引，不放 add column**（R270 实测踩坑）：
+    #   新库走 executescript(SCHEMA) 时 items 表已带 create_time 列，
+    #   而新库的 user_version=0 → migrate() 会执行所有 versioned 迁移
+    #   （条件 version < target <= SCHEMA_VERSION）→ 若 v18 里含
+    #   `alter table items add column create_time` 就会报
+    #   **duplicate column name: create_time**（Q223/Q225 建临时库的
+    #   两条守卫当场报红）。
+    #   正确分工（与 play_urls 那 6 列同一套惯例）：
+    #     · SCHEMA            → 建列（新库直接有）
+    #     · MIGRATIONS        → 幂等补列（存量库缺列时补，已存在则跳过）
+    #     · VERSIONED_MIGRATIONS → 只放索引（create index if not exists 幂等）
+    (18, "create index if not exists idx_items_create_time on items(create_time)"),
 )
 
 
@@ -823,10 +865,11 @@ def upsert_item(conn: sqlite3.Connection, item: dict[str, Any]) -> None:
         """
         insert into items (uid, platform, native_id, title, author, observed_at, source_url,
                            bucket, transcript_status, transcript_len, note_path, source,
-                           first_seen, last_seen, media_kind, image_urls, ocr_text)
+                           first_seen, last_seen, media_kind, image_urls, ocr_text,
+                           create_time)
         values (:uid,:platform,:native_id,:title,:author,:observed_at,:source_url,
                 :bucket,:transcript_status,:transcript_len,:note_path,:source,:now,:now,
-                :media_kind,:image_urls,:ocr_text)
+                :media_kind,:image_urls,:ocr_text,:create_time)
         on conflict(uid) do update set
             title=excluded.title,
             author=excluded.author,
@@ -849,13 +892,18 @@ def upsert_item(conn: sqlite3.Connection, item: dict[str, Any]) -> None:
             last_seen=excluded.last_seen,
             media_kind=case when excluded.media_kind != '' then excluded.media_kind else items.media_kind end,
             image_urls=case when excluded.image_urls != '' then excluded.image_urls else items.image_urls end,
-            ocr_text=case when excluded.ocr_text != '' then excluded.ocr_text else items.ocr_text end
+            ocr_text=case when excluded.ocr_text != '' then excluded.ocr_text else items.ocr_text end,
+            -- R270：内容发布时间。冲突时**只在传入非 0 时覆盖** ——
+            -- 重建路径（catalog.rebuild）拿不到 create_time，若无脑覆盖会把
+            -- 已经记上的时间戳抹成 0。
+            create_time=case when excluded.create_time != 0
+                             then excluded.create_time else items.create_time end
         """,
         {**{key: item.get(key, "") for key in (
             "uid", "platform", "native_id", "title", "author", "observed_at",
             "source_url", "bucket", "transcript_status", "transcript_len",
             "note_path", "source", "media_kind", "image_urls", "ocr_text",
-        )}, "now": now},
+        )}, "now": now, "create_time": int(item.get("create_time") or 0)},
     )
 
 

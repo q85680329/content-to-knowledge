@@ -59,6 +59,18 @@ def _tags_of(raw: str) -> list[str]:
     return [str(tag) for tag in parsed] if isinstance(parsed, list) else []
 
 
+def _int_or_zero(raw: Any) -> int:
+    """把 frontmatter 里的整数字段转成 int；缺失/非法一律 0。
+
+    R270：create_time 用它。0 = 未知（存量条目），不与「1970 年」混淆。
+    """
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0
+    return value if value > 0 else 0
+
+
 def transcript_length(text: str) -> int:
     """统计「### 转录」小节的正文字数；没有该小节就是 0。"""
     marker = "### 转录"
@@ -142,6 +154,9 @@ def iter_notes(knowledge_dir: Path) -> Iterator[dict[str, Any]]:
             "media_kind": meta.get("media_kind", ""),
             "image_urls": meta.get("image_urls", ""),
             "ocr_text": meta.get("ocr_text", ""),
+            # R270：内容发布时间（Unix 秒）。frontmatter 里没有就是 0（未知）——
+            # 存量笔记在 12-19 之前采集，当时没记这个字段。
+            "create_time": _int_or_zero(meta.get("create_time", "")),
         }
 
 

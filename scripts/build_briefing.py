@@ -38,6 +38,12 @@ sys.stdout.reconfigure(encoding="utf-8")
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 OUT_DIR = ROOT / "ima-export"
 
+# 进卷口径单一来源（R270：内容时间线卷必须与其它卷用同一套进卷判定，
+# 不能自己写一套 —— 写两套必然漂移）。
+from core.store import in_volume_where  # noqa: E402
+
+IN_VOLUME_WHERE = in_volume_where("i", include_asset=True)
+
 
 def _period_start(days: int) -> str:
     return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(
@@ -293,12 +299,113 @@ def build_full(conn: sqlite3.Connection) -> str:
     return "\n".join(lines)
 
 
+def build_timeline(conn: sqlite3.Connection) -> str:
+    """内容维时间分层卷（R270 新增）。
+
+    【与现有三卷的区别】
+      · 01-每日简报 / 02-每周简报 → **采集**维（按 first_seen，即「什么时候
+        被收进库」）。注释里把 first_seen 称作「收藏时间」是不准确的 ——
+        实际是采集时刻，且实测最大一批 2999 条共用同一时间戳。
+      · 03-知识库画像 → 总量与主题分布，无时间维度。
+      · 04-内容时间线（本卷）→ **内容**维（按 items.create_time，即
+        「这条视频是什么时候发布的」）。
+
+    【为什么这个维度有意义】
+    有了 create_time，就能回答「我关注的领域里，最近一年都是些什么内容」
+    这类**内容本身**的问题 —— 它不受「什么时候采集的」影响。
+
+    【口径边界（必须写在卷面上）】
+    create_time 是**视频发布时间**，不是「我收藏它的时间」。
+    抖音收藏接口不返回收藏时间（实测原始响应 122 个键里没有任何
+    collect/favorite 时间字段），所以「我上周收藏了什么」在数据上不可得。
+    卷面必须写清这一点，避免读者误用。
+
+    create_time=0 的条目（12-19 之前采集、当时没记这个字段）单列一节，
+    不混进任何月份 —— 宁可显示「未知」，不显示错的时间。
+    """
+    now = datetime.now()
+    total_known = conn.execute(
+        "select count(*) from items where coalesce(create_time,0)>0").fetchone()[0]
+    total_unknown = conn.execute(
+        "select count(*) from items where coalesce(create_time,0)=0").fetchone()[0]
+
+    # 按年月分层（只算进卷条目 —— 不进卷的内容不在交付范围内）
+    rows = conn.execute(
+        "select strftime('%Y-%m', create_time, 'unixepoch') as ym, "
+        "       count(*) as n "
+        "from items i "
+        "where coalesce(i.create_time,0)>0 "
+        f"  and {IN_VOLUME_WHERE} "
+        "group by ym order by ym desc").fetchall()
+
+    lines = [
+        "# 内容时间线",
+        "",
+        f"> 生成于 {now:%Y-%m-%d %H:%M}",
+        "",
+        "## 口径说明（先读这一段）",
+        "",
+        "本卷按**内容发布时间**分层 —— 即「这条视频是哪天发布的」。",
+        "",
+        "⚠️ **不是「我什么时候收藏的」**：抖音收藏接口不返回收藏时间，",
+        "   那个时间在数据上不可得。想看「最近收了什么」，看 01-每日简报",
+        "   （那是**采集**维：什么时候被收进库的）。",
+        "",
+        f"- 有发布时间：{total_known} 条（全库口径）",
+        f"- 无发布时间：{total_unknown} 条（12-19 之前采集，当时未记录该字段）",
+        "",
+        "## 按发布年月分层（仅进卷条目）",
+        "",
+        "| 发布年月 | 条数 |",
+        "|---|---:|",
+    ]
+    for r in rows:
+        lines.append(f"| {r['ym']} | {r['n']} |")
+    if not rows:
+        lines.append("| （暂无数据） | 0 |")
+
+    # 每个时间层的主题分布（只取条数最多的 3 个时间层，避免卷面过长）
+    if rows:
+        lines += ["", "## 近期时间层的主题分布", ""]
+        for r in rows[:3]:
+            ym = r["ym"]
+            topics = conn.execute(
+                "select t.name, count(*) as n "
+                "from items i "
+                "join topic_entries te on te.uid = i.uid "
+                "join topics t on t.id = te.topic_id "
+                "where strftime('%Y-%m', i.create_time, 'unixepoch') = ? "
+                f"  and {IN_VOLUME_WHERE.replace('i.', 'i.')} "
+                "group by t.name order by n desc limit 5", (ym,)).fetchall()
+            lines += [f"### {ym}（{r['n']} 条）", ""]
+            if topics:
+                lines += ["| 主题 | 条数 |", "|---|---:|"]
+                for t in topics:
+                    lines.append(f"| {t['name']} | {t['n']} |")
+            else:
+                lines.append("_（该时间层暂无主题归属）_")
+            lines.append("")
+
+    if total_unknown:
+        lines += [
+            "## 未知发布时间",
+            "",
+            f"{total_unknown} 条没有发布时间（12-19 之前采集）。",
+            "它们**不计入**上表任何月份 —— 宁可显示未知，也不显示错误的时间。",
+            "",
+        ]
+    lines += ["---", "", "口径与实现见 `docs/未闭环与计划总表.md` §6.33。", ""]
+    return "\n".join(lines)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="每日/每周收藏简报")
     ap.add_argument("--daily", action="store_true")
     ap.add_argument("--weekly", action="store_true")
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--all", action="store_true")
+    ap.add_argument("--timeline", action="store_true",
+                    help="内容时间线卷（按内容发布时间分层，R270）")
     ap.add_argument("--apply", action="store_true",
                     help="真投递到 ima（默认只生成本地文件）")
     ap.add_argument("--confirm-upload", action="store_true",
@@ -319,6 +426,11 @@ def main() -> int:
         targets.append(("02-每周简报", build_weekly(conn)))
     if args.full or args.all:
         targets.append(("03-知识库画像", build_full(conn)))
+    # R270：内容时间线卷。默认**不**跟 --all 一起生成 ——
+    # 它依赖 create_time 的覆盖率（回填进行中），等覆盖率稳定后再纳入 --all，
+    # 避免每天生成一卷「已知/未知」比例在变的文件。
+    if args.timeline:
+        targets.append(("04-内容时间线", build_timeline(conn)))
     conn.close()
 
     written = []
