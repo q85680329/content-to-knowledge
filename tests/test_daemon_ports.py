@@ -49,8 +49,22 @@ def _code_without_comments_and_strings(src: str) -> str:
 
     out = []
     try:
+        # 【R271 修正】Python 3.12+ 把 f-string 拆成 FSTRING_START /
+        # FSTRING_MIDDLE / FSTRING_END 三个 token，其中 FSTRING_MIDDLE
+        # 是**文案字面量**（例：「守护进程 rc=5 但端口 18735 空闲」）。
+        # 只剥 STRING 剥不掉它 → 日志文案里的端口号被误判成「代码硬编码
+        # 端口」。这正是 selfcheck 的 Q265 与本测试长期报红的同一根因：
+        # 6 个守护链文件**全部已导入 core.daemon_ports**（单源已建），
+        # 唯一命中点是 pipeline_supervisor.py 的一句 log 文案。
+        # 判据要问的是「代码逻辑依赖这个端口字面量」，不是「文本里出现过
+        # 这个数字」——文案不是依赖。
+        skip = {tokenize.COMMENT, tokenize.STRING}
+        for _name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END"):
+            _t = getattr(tokenize, _name, None)
+            if _t is not None:
+                skip.add(_t)
         for tok in tokenize.generate_tokens(io.StringIO(src).readline):
-            if tok.type in (tokenize.COMMENT, tokenize.STRING):
+            if tok.type in skip:
                 continue
             out.append(tok.string)
     except tokenize.TokenError:
@@ -94,6 +108,36 @@ def test_no_hardcoded_port_in_daemon_chain():
             if "18735" in line or "18736" in line:
                 offenders.append(f"{rel}: {line.strip()[:70]}")
     assert not offenders, "守护链仍有硬编码端口：\n" + "\n".join(offenders)
+
+
+def test_strip_detects_hardcoded_port_inside_fstring():
+    """【R271 负向验证】剥词器不能被改废。
+
+    R271 修了一个真缺陷：Python 3.12+ 把 f-string 拆成 FSTRING_MIDDLE，
+    而旧剥词器只剥 STRING → **日志文案里**的端口号被当成「代码硬编码」。
+    修法是一并跳过 FSTRING 系列 token。
+
+    但这个修法有个风险：万一 FSTRING_MIDDLE 里是**真的代码依赖**
+    （例：`f"端口 {18735}"`），跳过它就等于放过了真硬编码。
+    所以必须有这条负向测试钉住：**f-string 里的真硬编码仍要被抓到**。
+
+    同时钉住另一侧：纯文案（f"…端口 18735 空闲…"）不应被抓到。
+    """
+    code_with_hardcoded = 'x = f"守护端口 {18735}"\n'
+    stripped = _code_without_comments_and_strings(code_with_hardcoded)
+    assert "18735" in stripped, (
+        "f-string 里的真实硬编码被漏掉了 —— 剥词器改坏了")
+
+    plain_text_only = 'log(f"守护进程 rc=5 但端口 18735 空闲——属启动失败")\n'
+    stripped2 = _code_without_comments_and_strings(plain_text_only)
+    assert "18735" not in stripped2, (
+        "日志文案里的端口号不该被判成代码硬编码")
+
+    # 普通字符串与注释同样不该被抓
+    assert "18735" not in _code_without_comments_and_strings(
+        '# 端口 18735 是守护锁\n')
+    assert "18735" not in _code_without_comments_and_strings(
+        'DOC = "端口 18735"\n')
 
 
 def test_port_in_use_uses_bind_not_connect():

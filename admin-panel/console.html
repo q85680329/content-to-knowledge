@@ -611,6 +611,72 @@
     flex: 1 1 auto; min-height: 0; overflow: auto; overflow-wrap: anywhere; }
   .dialog .foot { display: flex; gap: var(--sp-2); justify-content: flex-end;
     margin-top: var(--sp-4); flex: none; }
+
+  /* ── R271：待拍板弹窗 ──────────────────────────────────────────────
+     比普通 dialog 宽（9 项事项每项要放下背景 + 选项后果），
+     列表区自己滚动，foot 固定在底部。 */
+  .pd-dialog { width: min(880px, 100%); }
+  /* R271 修正：`.dialog p` 的通用规则是 `flex: 1 1 auto; min-height: 0;
+     overflow: auto`（那是给「正文可滚动」的普通弹窗用的）。
+     ⚠ 权重坑：`.dialog p` 的权重是 (0,1,1)，`.pd-lead` 只有 (0,1,0)
+     ——**通用规则会赢**，光写 `.pd-lead { flex: none }` 不够。
+     实测踩过：说明行被压成 1px（文字裁成一条细缝）。
+     故这里用 `.pd-dialog .pd-lead`（0,2,0）明确压过通用规则，
+     并把 min-height / overflow 一并放开。 */
+  .pd-dialog .pd-lead {
+    flex: 0 0 auto; min-height: auto; overflow: visible;
+    font-size: 13px; color: var(--fg-dim); line-height: 1.6;
+    margin: 0 0 var(--sp-3);
+  }
+  .pd-list {
+    flex: 1 1 auto; min-height: 0; overflow-y: auto;
+    display: flex; flex-direction: column; gap: var(--sp-3);
+    margin: 0 calc(var(--sp-2) * -1); padding: 0 var(--sp-2);
+  }
+  .pd-item {
+    border: 1px solid var(--border-2); border-radius: var(--r-md);
+    padding: var(--sp-3) var(--sp-4); background: var(--surface-2);
+  }
+  .pd-item.decided { opacity: .62; }
+  .pd-head { display: flex; align-items: baseline; gap: var(--sp-2); }
+  .pd-id {
+    font-size: 11px; font-weight: 700; letter-spacing: .04em;
+    color: var(--fg-dim); border: 1px solid var(--border-2);
+    border-radius: 5px; padding: 1px 6px; flex: none;
+  }
+  .pd-title { font-size: 14px; font-weight: 600; color: var(--fg); flex: 1; }
+  .pd-sev { font-size: 11px; flex: none; }
+  .pd-sev.blocker { color: var(--danger); }
+  .pd-sev.normal { color: var(--warn); }
+  .pd-sev.low { color: var(--fg-dim); }
+  .pd-bg {
+    font-size: 12.5px; color: var(--fg-dim); line-height: 1.6;
+    margin: var(--sp-2) 0; white-space: pre-wrap;
+  }
+  .pd-opts { display: flex; flex-direction: column; gap: 6px; }
+  .pd-opt {
+    display: flex; gap: var(--sp-2); align-items: flex-start;
+    padding: 7px 9px; border-radius: 8px; cursor: pointer;
+    border: 1px solid transparent; transition: background .15s, border-color .15s;
+  }
+  .pd-opt:hover { background: var(--surface-3); }
+  .pd-opt input { margin: 3px 0 0; flex: none; accent-color: var(--accent); }
+  .pd-opt.on { border-color: var(--accent); background: var(--surface-3); }
+  .pd-opt-label { font-size: 13px; color: var(--fg); display: block; }
+  .pd-rec {
+    font-size: 10px; font-weight: 700; color: var(--accent);
+    border: 1px solid currentColor; border-radius: 4px;
+    padding: 0 4px; margin-left: 6px; vertical-align: 1px;
+  }
+  .pd-opt-detail {
+    font-size: 12px; color: var(--fg-dim); line-height: 1.55;
+    margin-top: 3px; display: block;
+  }
+  .pd-why {
+    font-size: 12px; color: var(--fg-dim); line-height: 1.55;
+    margin-top: 6px; padding-left: 9px; border-left: 2px solid var(--border-2);
+  }
+  .pd-done { font-size: 12px; color: var(--ok); margin-top: 6px; }
   .toasts {
     position: fixed; left: 50%; top: var(--sp-5); transform: translateX(-50%);
     z-index: 70; display: flex; flex-direction: column; gap: var(--sp-2); align-items: center;
@@ -1931,6 +1997,10 @@
     <div class="crumb" id="crumb">今日关注</div>
     <div class="top-right">
       <span class="fresh" id="freshInfo">连接中…</span>
+      <button class="icon-btn" id="btnPending" title="未闭环任务 · 待你拍板" aria-label="未闭环任务 · 待你拍板">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>
+        <span class="count zero" id="pdCount"></span>
+      </button>
       <button class="icon-btn" id="btnPause" title="暂停自动刷新" aria-label="暂停自动刷新" aria-pressed="false">
         <svg id="pauseIcon" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
       </button>
@@ -1986,6 +2056,8 @@
       </div>
       <div id="tdBands"><div class="empty">加载中…</div></div>
     </div>
+    <!-- R271：待拍板入口（未闭环且需要用户选择的事项） -->
+    <div class="card" id="pdEntryBox"><div class="empty">待拍板清单加载中…</div></div>
     <div class="card">
       <div class="card-h"><h2>流水线状态</h2><span class="right" id="tdPipeTime"></span></div>
       <div id="tdCoverage"><div class="empty">覆盖率加载中…</div></div>
@@ -2270,6 +2342,22 @@
     <div class="foot">
       <button class="btn ghost" id="modalCancel">取消</button>
       <button class="btn" id="modalOk">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- R271：未闭环任务 · 待拍板弹窗（复用 .modal/.dialog 玻璃材质）
+     数据源 GET /api/pending（config/pending.json），选择落 POST /api/pending/decide。
+     边界：只**记录**选择，不执行动作、不写生产库。 -->
+<div class="modal" id="pdModal" role="dialog" aria-modal="true" aria-labelledby="pdTitle">
+  <div class="dialog pd-dialog" tabindex="-1">
+    <h3 id="pdTitle">未闭环任务 · 请你拍板</h3>
+    <p class="pd-lead" id="pdLead">加载中…</p>
+    <div class="pd-list" id="pdList"></div>
+    <div class="foot">
+      <button class="btn ghost" id="pdAdoptAll">全部采纳推荐</button>
+      <button class="btn ghost" id="pdClose">稍后再说</button>
+      <button class="btn primary" id="pdSave">保存选择</button>
     </div>
   </div>
 </div>
@@ -2679,6 +2767,277 @@ async function loadSnap() {
     $('#staleText').textContent = `${d.title}：${d.detail}`;
     $('#brandDot').className = 'dot ' + d.tone;
   }
+}
+
+/* ── R271：未闭环任务 · 待拍板弹窗 ──────────────────────────────────────
+   数据源 GET /api/pending（config/pending.json），落盘 POST /api/pending/decide。
+   【边界】弹窗只**记录**选择，不执行动作、不写生产库——点一下不会删 4GB。
+   自动弹出策略：会话内首次加载且存在未决项才弹；用户点「稍后再说」后
+   本次会话不再自动弹（sessionStorage 标记），但顶栏入口一直可点开。
+   与 R95 已读角标同源用 sessionStorage：刷新页面恢复提示，关闭重开再提醒。 */
+const PD = { items: [], open: false, picked: {}, touched: new Set() };
+const PD_SEV_CN = { blocker: '阻塞', normal: '常规', low: '低优' };
+
+function pdAutoPopKey() { return 'pdAutoPopped'; }
+
+/* 拉清单 + 渲染。返回未决数（用于顶栏角标与今日关注入口）。 */
+async function loadPending() {
+  let data;
+  try {
+    data = await getJSON('/api/pending', 8000);
+  } catch (e) {
+    /* 清单读不到不能变成静默——今日关注页会显示「—」并说明原因 */
+    const d = describeFetchError(e, '/api/pending');
+    PD.items = [];
+    renderPendingBadge(0);
+    const box = $('#pdEntryHint');
+    if (box) box.textContent = `待拍板清单读取失败：${d.title}`;
+    return 0;
+  }
+  if (!data || !data.ok) {
+    PD.items = [];
+    renderPendingBadge(0);
+    const box = $('#pdEntryHint');
+    if (box) box.textContent = '待拍板清单读取失败：' + ((data && data.error) || '未知原因');
+    return 0;
+  }
+  PD.items = data.items || [];
+  PD.picked = {};
+  /* R271 修正：区分「默认预填的推荐项」与「用户明确选的」。
+     【为什么必须区分】savePending 遍历 PD.items 提交，若不区分，
+     用户只想改 1 项，保存时会把其余 7 项**按推荐一并提交** ——
+     等于替用户做了 7 个决定（实测：保存 1 项后未决数从 8 直接掉到 0）。
+     touched 只记录用户**动过**的项：手改 radio / 点「全部采纳推荐」。 */
+  PD.touched = new Set();
+  PD.items.forEach(it => {
+    if (it.decided && it.chosen_key) PD.picked[it.id] = it.chosen_key;
+    else {
+      const rec = (it.options || []).find(o => o.recommended);
+      if (rec) PD.picked[it.id] = rec.key;
+    }
+  });
+  renderPendingBadge(data.pending || 0);
+  const box = $('#pdEntryHint');
+  if (box) {
+    box.textContent = data.pending
+      ? `${data.pending} 项待你拍板（共 ${data.total} 项）`
+      : '全部已拍板，无待决事项';
+  }
+  return data.pending || 0;
+}
+
+function renderPendingBadge(n) {
+  const el = $('#pdCount');
+  if (!el) return;
+  el.textContent = n ? String(n) : '';
+  el.className = 'count' + (n ? '' : ' zero');
+}
+
+/* 渲染弹窗内容。已决项也渲染（标「已选 X」），不隐藏——
+   隐藏会让用户以为没记录过。 */
+function renderPending() {
+  const list = $('#pdList');
+  if (!list) return;
+  if (!PD.items.length) {
+    list.innerHTML = '<div class="empty">没有待拍板事项</div>';
+    $('#pdLead').textContent = '当前没有需要你选择的事项。';
+    return;
+  }
+  const undec = PD.items.filter(it => !it.decided).length;
+  $('#pdLead').textContent = undec
+    ? `共 ${PD.items.length} 项，其中 ${undec} 项待你拍板。每项已标出推荐选项与理由，选完点「保存选择」。`
+    : `共 ${PD.items.length} 项，均已拍板。可改选，改完点「保存选择」。`;
+  list.innerHTML = '';
+  PD.items.forEach(it => {
+    const box = document.createElement('div');
+    box.className = 'pd-item' + (it.decided ? ' decided' : '');
+    const sevCn = PD_SEV_CN[it.severity] || it.severity;
+    const head = document.createElement('div');
+    head.className = 'pd-head';
+    head.innerHTML = `<span class="pd-id">${it.id}</span>`
+      + `<span class="pd-title"></span>`
+      + `<span class="pd-sev ${it.severity}">${sevCn}</span>`;
+    head.querySelector('.pd-title').textContent = it.title;
+    box.appendChild(head);
+
+    const bg = document.createElement('div');
+    bg.className = 'pd-bg';
+    bg.textContent = it.background;
+    box.appendChild(bg);
+
+    const opts = document.createElement('div');
+    opts.className = 'pd-opts';
+    (it.options || []).forEach(o => {
+      const lab = document.createElement('label');
+      lab.className = 'pd-opt';
+      const inp = document.createElement('input');
+      inp.type = 'radio';
+      inp.name = 'pd_' + it.id;
+      inp.value = o.key;
+      inp.checked = PD.picked[it.id] === o.key;
+      if (inp.checked) lab.classList.add('on');
+      inp.addEventListener('change', () => {
+        PD.picked[it.id] = o.key;
+        PD.touched.add(it.id);   // 用户明确动过这一项
+        opts.querySelectorAll('.pd-opt').forEach(x => x.classList.remove('on'));
+        lab.classList.add('on');
+      });
+      const txt = document.createElement('div');
+      const line = document.createElement('span');
+      line.className = 'pd-opt-label';
+      line.textContent = o.label;
+      if (o.recommended) {
+        const tag = document.createElement('span');
+        tag.className = 'pd-rec';
+        tag.textContent = '推荐';
+        line.appendChild(tag);
+      }
+      const det = document.createElement('span');
+      det.className = 'pd-opt-detail';
+      det.textContent = o.detail;
+      txt.appendChild(line);
+      txt.appendChild(det);
+      lab.appendChild(inp);
+      lab.appendChild(txt);
+      opts.appendChild(lab);
+    });
+    box.appendChild(opts);
+
+    const why = document.createElement('div');
+    why.className = 'pd-why';
+    why.textContent = '为什么推荐：' + (it.why_recommended || '');
+    box.appendChild(why);
+
+    if (it.decided) {
+      const dn = document.createElement('div');
+      dn.className = 'pd-done';
+      dn.textContent = `已选：${it.chosen_label || it.chosen_key}`
+        + (it.decided_at ? `（${it.decided_at}）` : '');
+      box.appendChild(dn);
+    }
+    list.appendChild(box);
+  });
+}
+
+function openPending() {
+  renderPending();
+  $('#pdModal').classList.add('on');
+  PD.open = true;
+  const dlg = document.querySelector('#pdModal .dialog');
+  if (dlg) dlg.focus();
+}
+
+function closePending() {
+  $('#pdModal').classList.remove('on');
+  PD.open = false;
+}
+
+/* 保存选择。**只提交用户动过的项**（PD.touched）。
+   【为什么】默认预填的推荐项不代表用户的选择——若一并提交，
+   用户只想改 1 项却会被系统替其余 7 项做决定（实测未决数 8→0）。
+   逐项 POST（失败项单独报，不因一项失败丢掉其余）。 */
+async function savePending() {
+  const btn = $('#pdSave');
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '保存中…';
+  let ok = 0, fail = 0, firstErr = '';
+  const targets = PD.items.filter(it => PD.touched.has(it.id));
+  if (!targets.length) {
+    btn.disabled = false;
+    btn.textContent = old;
+    toast('没有改动要保存（要全部采纳推荐请点「全部采纳推荐」）', 'ok');
+    closePending();
+    return;
+  }
+  for (const it of targets) {
+    const key = PD.picked[it.id];
+    if (!key) continue;
+    try {
+      const r = await postJSON('/api/pending/decide', { id: it.id, key: key });
+      if (r && r.ok) ok++; else { fail++; if (!firstErr) firstErr = (r && r.error) || '未知原因'; }
+    } catch (e) {
+      fail++; if (!firstErr) firstErr = e.message;
+    }
+  }
+  btn.disabled = false;
+  btn.textContent = old;
+  if (fail) {
+    toast(`已保存 ${ok} 项，${fail} 项失败：${firstErr}`, 'fail');
+  } else {
+    toast(`已记录 ${ok} 项选择（未执行任何动作）`, 'ok');
+  }
+  closePending();
+  await loadPending();
+  renderPendingBadge(PD.items.filter(i => !i.decided).length);
+}
+
+/* 全部采纳推荐：把每项都设成推荐项——**这是明确的批量意图**，
+   所以全部标记为 touched（保存时会一并提交）。 */
+function adoptAllRecommended() {
+  PD.items.forEach(it => {
+    const rec = (it.options || []).find(o => o.recommended);
+    if (rec) { PD.picked[it.id] = rec.key; PD.touched.add(it.id); }
+  });
+  renderPending();
+  toast('已按推荐预选全部，点「保存选择」生效', 'ok');
+}
+
+/* 今日关注页的入口卡片 */
+function renderPendingEntry() {
+  const box = $('#pdEntryBox');
+  if (!box) return;
+  const undec = PD.items.filter(i => !i.decided).length;
+  if (!PD.items.length) {
+    box.innerHTML = '<div class="empty">暂无待拍板事项</div>';
+    return;
+  }
+  const sev = { blocker: 0, normal: 0, low: 0 };
+  PD.items.forEach(i => { sev[i.severity] = (sev[i.severity] || 0) + 1; });
+  box.innerHTML = '';
+  const head = document.createElement('div');
+  head.className = 'card-h';
+  head.innerHTML = '<h2>待你拍板</h2>';
+  const right = document.createElement('span');
+  right.className = 'right';
+  right.textContent = undec ? `${undec} 项待决 / 共 ${PD.items.length} 项` : `全部已决（共 ${PD.items.length} 项）`;
+  head.appendChild(right);
+  box.appendChild(head);
+
+  const hint = document.createElement('div');
+  hint.className = 'hint';
+  hint.style.marginBottom = '12px';
+  hint.id = 'pdEntryHint';
+  hint.textContent = undec ? `${undec} 项待你拍板（共 ${PD.items.length} 项）` : '全部已拍板，无待决事项';
+  box.appendChild(hint);
+
+  const rows = document.createElement('div');
+  PD.items.forEach(it => {
+    const r = document.createElement('div');
+    r.className = 'pd-item' + (it.decided ? ' decided' : '');
+    r.style.marginBottom = '8px';
+    const h = document.createElement('div');
+    h.className = 'pd-head';
+    h.innerHTML = `<span class="pd-id">${it.id}</span><span class="pd-title"></span>`
+      + `<span class="pd-sev ${it.severity}">${PD_SEV_CN[it.severity] || it.severity}</span>`;
+    h.querySelector('.pd-title').textContent = it.title;
+    r.appendChild(h);
+    const st = document.createElement('div');
+    st.className = 'pd-bg';
+    st.textContent = it.decided
+      ? `已选：${it.chosen_label || it.chosen_key}`
+      : `推荐：${((it.options || []).find(o => o.recommended) || {}).label || ''}`;
+    r.appendChild(st);
+    rows.appendChild(r);
+  });
+  box.appendChild(rows);
+
+  const btn = document.createElement('button');
+  btn.className = 'btn primary';
+  btn.textContent = '打开拍板弹窗';
+  btn.style.marginTop = '10px';
+  btn.addEventListener('click', openPending);
+  box.appendChild(btn);
 }
 
 /* ── 今日关注（R35）───────────────────────────────────────────────────
@@ -4256,6 +4615,22 @@ $('#btnRefresh').addEventListener('click', () => {
   if (S.tab === 'unclassified') loadUnclassified();
 });
 
+/* R271：待拍板弹窗的入口与按钮。
+   顶栏铃铛常驻可点开（不依赖自动弹窗）；自动弹窗只在会话首次且有未决项时触发。 */
+$('#btnPending').addEventListener('click', () => {
+  loadPending().then(() => {
+    renderPendingEntry();
+    openPending();
+  });
+});
+$('#pdClose').addEventListener('click', () => {
+  closePending();
+  /* 「稍后再说」= 本次会话不再自动弹，但入口一直在 */
+  try { sessionStorage.setItem(pdAutoPopKey(), '1'); } catch (e) {}
+});
+$('#pdSave').addEventListener('click', savePending);
+$('#pdAdoptAll').addEventListener('click', adoptAllRecommended);
+
 /* 暂停自动刷新（Grafana 惯例）：只拦定时轮询与可见性触发，
    手动「立即刷新」照常可用。状态不落 localStorage——刷新即恢复，
    避免长期暂停后数据静默过期而人没察觉。 */
@@ -4505,6 +4880,8 @@ document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape') {
     if ($('#modal').classList.contains('on')) { $('#modalCancel').click(); return; }
     if ($('#cmpModal').classList.contains('on')) { $('#cmpClose').click(); return; }
+    /* R271：待拍板弹窗也响应 ESC（等同「稍后再说」） */
+    if ($('#pdModal').classList.contains('on')) { $('#pdClose').click(); return; }
     if (S.review.selected.size) { $('#bulkClear').click(); }
   }
 });
@@ -4567,6 +4944,21 @@ else {
 // 页签时上面走 switchTab 分支，loadToday 不执行 → 复核/质量/今日角标
 // 全空、点谁谁才出现。启动时无条件刷一次今日数据，角标就有了。
 if (bootTab && bootTab !== 'today') loadToday();
+
+/* ── R271：待拍板清单加载 + 会话内首次自动弹窗 ──────────────────────
+   自动弹只在「本次会话第一次加载」且「存在未决项」时发生；点过
+   「稍后再说」后本次会话不再自动弹（sessionStorage 标记）。
+   无论弹不弹，顶栏铃铛与今日关注入口始终可点开 —— 自动弹只是提醒，
+   不是唯一入口（否则用户关掉后就再也找不回来）。 */
+loadPending().then(n => {
+  renderPendingEntry();
+  let seen = '0';
+  try { seen = sessionStorage.getItem(pdAutoPopKey()) || '0'; } catch (e) {}
+  if (n > 0 && seen !== '1') {
+    openPending();
+    try { sessionStorage.setItem(pdAutoPopKey(), '1'); } catch (e) {}
+  }
+});
 
 /* ── iOS 镜面高光跟随（R268 修复 + 扩展）──────────────────────────────
    【R268 修的真 BUG】R96 这段代码在 .top 上挂了 pointermove 监听并

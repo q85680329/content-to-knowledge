@@ -502,6 +502,46 @@ def decide_batch(uids: list[str], decision: str) -> dict:
     return {"ok": ok > 0, "changed": ok, "failed": len(failed), "message": msg}
 
 
+def pending_page() -> dict:
+    """待拍板决策清单（R271）：未闭环且需要用户选择的事项。
+
+    数据源是 ``config/pending.json``（结构化），不是 Markdown 台账——
+    台账是散文表格，解析「当前未决项」必然脆。两者由 Q272 守卫双向对账。
+
+    本接口**只读**：返回清单 + 已记录的选择，不执行任何动作。
+    """
+    from core import pending as _pending
+    try:
+        decisions = _pending.load_decisions()
+        items = _pending.list_items(decisions=decisions)
+    except ValueError as exc:
+        # 清单/记录损坏时不返回 500 噪声，给出可读的失败态
+        return {"ok": False, "error": str(exc), "items": [],
+                "pending": 0, "total": 0}
+    return {
+        "ok": True,
+        "items": items,
+        "pending": _pending.pending_count(items),
+        "total": len(items),
+    }
+
+
+def pending_decide(item_id: str, option_key: str) -> dict:
+    """记录一次选择（R271）。**只落盘，不执行。**
+
+    落盘位置：``config/state/pending_decisions.json``（不进生产库）。
+    破坏性动作由下一步按落盘的决策单独执行，且各自仍需前置检查
+    （备份、实测）——弹窗不构成「点一下就删 4GB」的按钮。
+    """
+    from core import pending as _pending
+    try:
+        table = _pending.save_decision(item_id, option_key)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "decided": item_id, "key": option_key,
+            "count": len(table)}
+
+
 def deadletter_page() -> dict:
     """Q79：死信列表（deadletter 表 status=open 的记录）。"""
     from core import store
@@ -1936,6 +1976,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/deadletter":
                 self._json(deadletter_page())
                 return
+            # ---- R271：待拍板决策清单（只读） ----
+            if path == "/api/pending":
+                self._json(pending_page())
+                return
             # ---- R209：占位队列 + 摘要对照（只读） ----
             if path == "/api/bodyqueue":
                 self._json(bodyqueue_page())
@@ -2071,6 +2115,16 @@ class Handler(BaseHTTPRequestHandler):
                 if res.get("ok"):
                     invalidate_caches()
                 self._json(res)
+                return
+            if path == "/api/pending/decide":
+                # R271：记录一次选择。写侧车 JSON，不碰生产库、不执行动作。
+                if not _token_ok(self):
+                    return
+                item_id = str(body.get("id", "")).strip()
+                option_key = str(body.get("key", "")).strip()
+                if not item_id or not option_key:
+                    raise BadRequest("id 与 key 都不能为空")
+                self._json(pending_decide(item_id, option_key))
                 return
             if path == "/api/gold/label":
                 # R85：盲标保存（写侧车 JSON，不碰生产库）

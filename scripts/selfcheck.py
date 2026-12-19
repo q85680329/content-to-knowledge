@@ -40,6 +40,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
+
+# Q268（R271）：文档事实戳里 items 的容差条数。
+# items 是**活数据**（随采集增长），精确相等会每采一条新收藏就假红灯。
+# 上限取 200：实测日增量个位数到几十条，200 相当于「一个多月没核对」
+# 才报红——既能发现长期失修，又不被日常采集刷屏。
+_Q268_ITEMS_DRIFT_LIMIT = 200
 try:  # pytest 的 stdout capture 对象可能没有 reconfigure，别因此无法 import
     sys.stdout.reconfigure(encoding="utf-8")
 except AttributeError:
@@ -5353,9 +5359,24 @@ def check_r35_render(conn) -> None:
         from core import daemon_ports as _dp265
 
         def _strip265(src: str) -> str:
+            # 【R271 修正】Python 3.12+ 把 f-string 拆成
+            # FSTRING_START / FSTRING_MIDDLE / FSTRING_END 三个 token，
+            # 其中 FSTRING_MIDDLE 是**文案字面量**（例：
+            # 「守护进程 rc=5 但端口 18735 空闲——属启动失败」）。
+            # 只剥 STRING 剥不掉它 → 日志文案里的端口号被误判成
+            # 「代码硬编码端口」。实测这正是 Q265 长期报红的唯一原因：
+            # 6 个守护链文件**全部已导入 core.daemon_ports**（单源已建），
+            # 唯一命中点是 supervisor.py:448 的一句 log 文案。
+            # 判据要问的是「代码逻辑依赖这个端口字面量」，
+            # 不是「文本里出现过这个数字」——文案不是依赖。
+            _skip = {_tk265.COMMENT, _tk265.STRING}
+            for _name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END"):
+                _t = getattr(_tk265, _name, None)
+                if _t is not None:
+                    _skip.add(_t)
             out = []
             for tok in _tk265.generate_tokens(_io265.StringIO(src).readline):
-                if tok.type in (_tk265.COMMENT, _tk265.STRING):
+                if tok.type in _skip:
                     continue
                 out.append(tok.string)
             return " ".join(out)
@@ -5911,6 +5932,221 @@ def check_q271_audit_scripts_covered(conn) -> None:
     )
 
 
+def check_q272_pending_sync(conn) -> None:
+    """Q272（R271，2026-12-19）：待拍板清单与台账必须双向对账。
+
+    【为什么需要这条守卫】
+    R271 实测发现一个**真实存在的漂移**：台账自称是「唯一未闭环汇总口径」，
+    但 grep R269 / R270 / create_time 在台账里**出现次数均为 0**——
+    也就是说已有两个 commit 完成、代码已改、报告已出，台账却零回写。
+    台账规则 2 明写「任何里程碑完成后必回写」，这条规则当时是**空的**。
+
+    有了弹窗之后，漂移的代价更大：弹窗里每条「推荐」都带着具体数字
+    （4.17GB / 33 个 / 32 处），数字漂了用户就是照着错数字做决策。
+
+    【对账关系是双向的，不是一边倒】
+      ① config/pending.json 每项的 ledger_anchor 必须在台账里能找到
+         ——防止清单里出现台账根本没有的凭空事项；
+      ② 台账 §八「待拍板清单」表里的每个编号必须在 pending.json 有对应项
+         ——防止台账登记了却没进弹窗（用户看不到 = 事实上的丢失）。
+    只做①会漏掉「台账写了但弹窗没收录」；只做②会漏掉「弹窗有但台账没记」。
+
+    【为什么不用「项数相等」】
+    项数相等挡不住「A 项换成 B 项但总数不变」这种对调漂移，
+    而对调漂移恰恰是最伤的一种（用户点开发现推荐的不是自己以为的那条）。
+    """
+    try:
+        from core import pending as _pending
+    except Exception as exc:  # noqa: BLE001
+        check("Q272 待拍板清单与台账双向对账", False,
+              f"core.pending 导入失败：{type(exc).__name__}: {exc}")
+        return
+
+    _errs: list[str] = []
+    _items: list[dict] = []
+    try:
+        _items = _pending.list_items()
+    except Exception as exc:  # noqa: BLE001
+        _errs.append(f"pending.json 结构非法：{type(exc).__name__}: {exc}")
+
+    _ledger_path = ROOT / "docs" / "未闭环与计划总表.md"
+    _ledger = ""
+    if _ledger_path.exists():
+        _ledger = _ledger_path.read_text(encoding="utf-8")
+    else:
+        _errs.append(f"台账不存在：{_ledger_path}")
+
+    if _ledger and _items:
+        # ① pending.json → 台账：锚点必须在台账里出现
+        for it in _items:
+            anchor = str(it.get("ledger_anchor") or "").strip()
+            if not anchor:
+                _errs.append(f"{it.get('id')} 缺 ledger_anchor")
+                continue
+            # 锚点可能写成「§三 C5 / §6.32 F」这种多段形式，逐段校验
+            parts = [p.strip() for p in anchor.split("/") if p.strip()]
+            missing = [p for p in parts if p not in _ledger]
+            if missing:
+                _errs.append(
+                    f"{it.get('id')} 的锚点在台账里找不到：{missing}")
+
+        # ② 台账 §八 → pending.json：登记表里的编号必须有对应项
+        _ids = {str(i.get("id")) for i in _items}
+        _sec8 = ""
+        _in_sec8 = False
+        for _ln in _ledger.splitlines():
+            if _ln.startswith("## "):
+                _in_sec8 = _ln.lstrip("# ").strip().startswith("八")
+                continue
+            if _in_sec8:
+                _sec8 += _ln + "\n"
+        if not _sec8.strip():
+            _errs.append("台账缺少 §八「待拍板清单」表")
+        else:
+            import re as _re
+            for _m in _re.finditer(r"\bP\d+\b", _sec8):
+                if _m.group(0) not in _ids:
+                    _errs.append(
+                        f"台账 §八 登记了 {_m.group(0)}，但 pending.json 里没有")
+
+    check(
+        "Q272 待拍板清单与台账双向对账（弹窗推荐不能建在漂移的数字上）",
+        not _errs,
+        f"清单 {len(_items)} 项｜问题={_errs or '无'}"
+        f"（config/pending.json ↔ docs/未闭环与计划总表.md §八）",
+    )
+
+
+def check_q273_pending_facts(conn) -> None:
+    """Q273（R271，2026-12-19）：弹窗里的「当前基线数字」必须与文档戳一致。
+
+    【为什么需要这条守卫】
+    弹窗 P1 的背景写着「已过 selfcheck 301/0/0 与 pytest 687 passed」——
+    这是**会过期的事实**（每加一个守卫、每改一次代码就变）。
+    本轮实测就踩了一次：写清单时抄的是 300/0/0 与 652，
+    而同轮修完两个守卫后实际已是 301/0/0 与 687。
+    「弹窗里的话会过期」比「文档里的话会过期」更危险——
+    用户是照着弹窗做决策的（点「保存选择」就是采信）。
+
+    【为什么只盯这两个数字】
+    清单里绝大多数数字是**历史引用**（台账 C5 的旧值 87 个 513M、
+    R240 实测的 192 条、提问原话「剩 65 条」）——它们本就该保持原样，
+    改了反而是篡改留档。
+    只有 selfcheck / pytest 这两个是**当前基线**，且**已由 Q268 写在
+    常驻文档的事实戳里**，可自动对账，无需新增事实源。
+
+    【判据】
+    清单文本里出现的 `selfcheck N/M/K` 与 `pytest N passed`，
+    必须与 docs/RUNBOOK.md 的 Q268-FACTS 块一致。
+    清单里没写这两个数字 → 放过（不是每项都要提基线）。
+    """
+    _mismatch: list[str] = []
+    try:
+        from core import pending as _pending
+        _items = _pending.list_items()
+    except Exception as exc:  # noqa: BLE001
+        check("Q273 弹窗当前基线数字与文档戳一致", False,
+              f"清单读取失败：{type(exc).__name__}: {exc}")
+        return
+
+    _rb = ROOT / "docs" / "RUNBOOK.md"
+    if not _rb.is_file():
+        check("Q273 弹窗当前基线数字与文档戳一致", False,
+              f"RUNBOOK 不存在：{_rb}")
+        return
+    _txt = _rb.read_text(encoding="utf-8")
+    if "Q268-FACTS" not in _txt:
+        check("Q273 弹窗当前基线数字与文档戳一致", False,
+              "RUNBOOK 缺 Q268-FACTS 事实块")
+        return
+    _blk = _txt.split("Q268-FACTS", 1)[1].split("-->", 1)[0]
+    _facts = {}
+    for _ln in _blk.splitlines():
+        if "=" in _ln:
+            _k, _v = _ln.split("=", 1)
+            _facts[_k.strip()] = _v.strip()
+
+    import re as _re
+    for it in _items:
+        _blob = " ".join(str(it.get(f) or "") for f in
+                         ("title", "background", "evidence", "detail"))
+        _m = _re.search(r"selfcheck\s+(\d+)/(\d+)/(\d+)", _blob)
+        if _m:
+            _want = _facts.get("selfcheck", "")
+            if _m.group(1) != _want:
+                _mismatch.append(
+                    f"{it.get('id')} 写 selfcheck {_m.group(1)}，"
+                    f"文档戳={_want}")
+        _p = _re.search(r"pytest\s+(\d+)\s+passed", _blob)
+        if _p:
+            _want = _facts.get("pytest", "")
+            if _p.group(1) != _want:
+                _mismatch.append(
+                    f"{it.get('id')} 写 pytest {_p.group(1)}，"
+                    f"文档戳={_want}")
+
+    check(
+        "Q273 弹窗当前基线数字与文档戳一致（用户照着弹窗做决策）",
+        not _mismatch,
+        f"清单 {len(_items)} 项｜对不上={_mismatch or '无'}"
+        f"（数字纪律：先实测再登记）",
+    )
+
+
+def check_q274_pending_touched_semantics() -> None:
+    """Q274（R271，2026-12-19）：弹窗只能提交「用户明确动过」的事项。
+
+    【为什么需要这条守卫】
+    R271 浏览器端到端实测抓到一个**真 bug**（静态断言看不出来）：
+    `savePending()` 原本遍历 `PD.items` 逐项提交，而 `PD.picked` 里
+    **默认预填了每项的推荐项** —— 于是用户只想改 1 项，点一次「保存选择」
+    会把其余 7 项**按推荐一并提交**，等于替用户做了 7 个决定。
+    实测症状：保存 1 项后未决数从 8 **直接掉到 0**。
+    修法：引入 `PD.touched`（用户动过的项集合），保存只提交 touched。
+
+    【为什么必须用守卫钉住】
+    这个 bug 的形态是「功能看起来能用、但语义是错的」——
+    页面上「保存 1 项」成功、toast 显示成功、落盘也成功，
+    **没有任何错误信号**，只有看未决数才发现多提交了 7 项。
+    删掉 touched 过滤（回到旧写法）不会有任何报错，只会静默多提交。
+
+    【判据】查三件事（都是**配对关系**，不查字面量）：
+      ① 存在 touched 集合（用户动过的记录）；
+      ② savePending 的提交目标**按 touched 过滤**，不是遍历全部 items；
+      ③ 「全部采纳推荐」会**主动**把全部项标记为 touched
+         （那是明确的批量意图，应当一并提交）。
+    """
+    _ok = True
+    _detail = ""
+    try:
+        _panel = (ROOT / "admin-panel" / "console.html").read_text(
+            encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        check("Q274 弹窗只提交用户明确动过的事项", False,
+              f"读 console.html 失败：{type(exc).__name__}: {exc}")
+        return
+
+    _errs: list[str] = []
+    # ① touched 集合存在
+    if "touched: new Set()" not in _panel:
+        _errs.append("缺 PD.touched 集合（用户动过的记录）")
+    # ② 保存时按 touched 过滤
+    if "PD.touched.has(it.id)" not in _panel:
+        _errs.append("savePending 未按 touched 过滤（会替用户决定其余项）")
+    # ③ 全部采纳推荐 → 全部标记 touched
+    if "PD.touched.add(it.id)" not in _panel:
+        _errs.append("「全部采纳推荐」未标记 touched（批量意图丢失）")
+    # 反向：不能出现「遍历全部 items 提交」的旧写法
+    if "for (const it of PD.items) {\n    const key = PD.picked[it.id];" in _panel:
+        _errs.append("savePending 仍在遍历全部 PD.items 提交（旧写法）")
+
+    _ok = not _errs
+    _detail = (f"问题={_errs or '无'}｜"
+                f"（保存只提交用户动过的项；批量采纳才提交全部）")
+    check("Q274 弹窗只提交用户明确动过的事项（别替用户做决定）",
+          _ok, _detail)
+
+
 def check_q270_create_time_semantics(conn) -> None:
     """Q270（R270，2026-12-19）：内容时间字段的语义与落库链路必须守住。
 
@@ -6040,6 +6276,15 @@ def check_q268_doc_facts(conn, full_run: bool = True) -> None:
     「selfcheck 文档=298 现值=27」），真告警会被这个假红灯淹掉。
     故：full_run=False 时只对账 items 数与端口（与执行模式无关），
     跳过项数对账。full_run=True（正常全量跑）时三项全对账。
+
+    【R271 修正：items 是活数据，改区间判定而非精确相等】
+    items 随每次采集自然增长。精确相等 ⇒ 每采集一条新收藏就报红，
+    而这不是「文档过期」，是守卫把**活数据**当成了**稳定事实**——
+    违反本函数 docstring 自己写的原则（§7.10 第 2 条：守卫要绑
+    「跟随关系」，不是绑「当前值」）。实测本轮开工后几分钟内
+    4189 → 4190（守护采到 1 条新收藏），立刻触发假红灯。
+    改为双侧区间：现值 < 文档值 → 报红（库变小 = 异常清库）；
+    现值 > 文档值 + 容差 → 报红（戳长期失修）；区间内 → 通过。
     """
     _q268_missing = []
     _q268_mismatch = []
@@ -6079,7 +6324,6 @@ def check_q268_doc_facts(conn, full_run: bool = True) -> None:
                 _facts[_k.strip()] = _v.strip()
             # 逐项对账：文档写的值必须等于现值
             _expect = {
-                "items": str(_items_now),
                 "daemon_port": str(_dp268.DAEMON_LOCK_PORT),
                 "console_port": str(_dp268.CONSOLE_PORT),
             }
@@ -6091,7 +6335,7 @@ def check_q268_doc_facts(conn, full_run: bool = True) -> None:
             #   「selfcheck 文档=298 现值=27」），把真告警淹掉。
             #   守卫要绑的是「文档基线 == 全量项数」这条关系，
             #   而这个关系**只在全量跑时才有意义**。
-            #   items 数与端口与执行模式无关，任何模式下都照常对账。
+            #   端口与执行模式无关，任何模式下都照常对账。
             if _q268_full_run:
                 _expect["selfcheck"] = str(_self_total)
             for _k, _want in _expect.items():
@@ -6100,6 +6344,37 @@ def check_q268_doc_facts(conn, full_run: bool = True) -> None:
                 elif _facts[_k] != _want:
                     _q268_mismatch.append(
                         f"{_name}.{_k} 文档={_facts[_k]} 现值={_want}")
+            # ⚠ R271 修正：**items 是活数据，不能精确相等**。
+            #   items 随每次采集自然增长（实测：4189 → 4190 发生在
+            #   本轮开工后的几分钟内，来源是守护采集到 1 条新收藏）。
+            #   精确相等 ⇒ 每采集一条新收藏就报红，而这不是「文档过期」，
+            #   是守卫把**活数据**当成了**稳定事实**——恰恰违反本函数
+            #   docstring 自己写的原则（§7.10 第 2 条：守卫要绑「跟随关系」，
+            #   不是绑「当前值」）。
+            #   改成**双侧区间**判定：
+            #     · 现值 < 文档值 → 报红（库变小 = 异常清库/人删，必须说明）
+            #     · 现值 > 文档值 + 阈值 → 报红（文档长期没核对，戳已失效）
+            #     · 区间内 → 通过（正常采集增长，不算漂移）
+            #   阈值取 200 条：实测日增量个位数到几十条（4182→4190 跨约
+            #   两天），200 相当于「一个多月没核对」才报红——既能发现
+            #   长期失修，又不会被日常采集刷屏。
+            if "items" not in _facts:
+                _q268_mismatch.append(f"{_name}: 缺事实 items")
+            else:
+                try:
+                    _doc_items = int(_facts["items"])
+                except ValueError:
+                    _q268_mismatch.append(
+                        f"{_name}.items 文档值不是数字：{_facts['items']!r}")
+                else:
+                    if _items_now < _doc_items:
+                        _q268_mismatch.append(
+                            f"{_name}.items 文档={_doc_items} 现值={_items_now}"
+                            f"（库变小，需说明原因）")
+                    elif _items_now > _doc_items + _Q268_ITEMS_DRIFT_LIMIT:
+                        _q268_mismatch.append(
+                            f"{_name}.items 文档={_doc_items} 现值={_items_now}"
+                            f"（超出容差 {_Q268_ITEMS_DRIFT_LIMIT}，戳已长期失修）")
     except Exception as exc:  # noqa: BLE001
         _q268_mismatch.append(f"{type(exc).__name__}: {exc}")
     check(
@@ -6644,6 +6919,16 @@ def main() -> int:
         # Q271 同样必须先于 Q268
         print("\n[Q271] 审计脚本判据的单测覆盖")
         check_q271_audit_scripts_covered(conn)
+        # Q272 同样必须先于 Q268（同理：项数对账）
+        print("\n[Q272] 待拍板清单与台账双向对账")
+        check_q272_pending_sync(conn)
+        # Q273 依赖 Q268 的事实戳（RUNBOOK），但自身不参与项数计算，
+        # 同样必须先于 Q268 注册（否则戳里的 selfcheck 数会少 1）
+        print("\n[Q273] 弹窗当前基线数字与文档戳一致")
+        check_q273_pending_facts(conn)
+        # Q274 同样必须先于 Q268（同理：项数对账）
+        print("\n[Q274] 弹窗只提交用户明确动过的事项")
+        check_q274_pending_touched_semantics()
         print("\n[Q268] 常驻文档核对戳")
         # full_run：--fast（守护每轮跑）与 --only 分组执行时项数不同，
         # 不能拿它们与文档里的**全量**基线对账（否则每轮假红灯）。
