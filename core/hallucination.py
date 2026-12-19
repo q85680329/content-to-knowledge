@@ -499,8 +499,12 @@ def numeric_drift(raw: str, out: str, *, lost_ratio: float = 0.2, min_hits: int 
 # 调整过」，性质与忠实度待核同级 → 留主卷打提示即可。
 DRIFT_PREFIX = "数字漂移："
 
-
-SOFT_PREFIXES = ("数字漂移：", "采样一致性：", "采样不一致：")
+# 【R264 2026-12-19】原为 `SOFT_PREFIXES = ("数字漂移：", "采样一致性：", ...)`——
+# 「数字漂移：」这个字面量在 DRIFT_PREFIX 与 SOFT_PREFIXES 里**各写一份**，
+# 而 DRIFT_PREFIX 本身零引用 → 同一事实两处表述（铁律 0.4）：改前缀只改一处
+# 就会漏另一处，而这里是**软标记集合**——漏改会让数字漂移条目的隔离判定翻转。
+# 现在 SOFT_PREFIXES 引用常量，真相源唯一。
+SOFT_PREFIXES = (DRIFT_PREFIX, "采样一致性：", "采样不一致：")
 # 确定性硬证据：不是模型投票，是能直接看出来的正文损坏。
 HARD_MARKERS = (
     "连续重复", "连说", "命中已知幻觉句", "疑似「求三连」",

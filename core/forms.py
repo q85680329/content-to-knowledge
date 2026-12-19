@@ -72,8 +72,35 @@ FORM_LABELS: dict[str, str] = {
 }
 
 # 门槛分桶：给摘要节流用（指纹变了才值得重跑 LLM）
-SPEECH_BUCKETS = ("0", "<40", "<200", ">=200")
-OCR_BUCKETS = ("0", "<20", "<100", ">=100")
+#
+# 【R264 2026-12-19】桶标签改为**从阈值派生**，不再写死数字。
+# 此前 `speech_bucket()` 里写死返回 "<40"、阈值却用 `MIN_SPEECH_CHARS`
+# 常量 —— 两者分离。阈值一旦从 40 改成 50，40~49 的内容会被标成 "<40"，
+# **标签说谎**，且会污染摘要节流指纹（同一内容改阈值前后得到不同标签 →
+# 可能触发不该发生的重摘，或漏掉该发生的）。
+#
+# 现在：标签由阈值生成 → 元组常量**派生自标签函数** → 分桶函数也用同一份
+# 标签。改阈值，三处（常量元组、分桶返回值、指纹内容）自动一致。
+def _speech_bucket_labels() -> tuple[str, str, str, str]:
+    """口播分桶标签（从当前阈值派生）。
+
+    Returns:
+        ("0", "<阈值", "<200", ">=200") —— 第二段随 `MIN_SPEECH_CHARS` 变。
+    """
+    return ("0", f"<{MIN_SPEECH_CHARS}", "<200", ">=200")
+
+
+def _ocr_bucket_labels() -> tuple[str, str, str, str]:
+    """画面文字分桶标签（从当前阈值派生）。
+
+    Returns:
+        ("0", "<阈值", "<100", ">=100") —— 第二段随 `MIN_OCR_EVIDENCE` 变。
+    """
+    return ("0", f"<{MIN_OCR_EVIDENCE}", "<100", ">=100")
+
+
+SPEECH_BUCKETS = _speech_bucket_labels()
+OCR_BUCKETS = _ocr_bucket_labels()
 
 
 @dataclass(frozen=True)
@@ -174,23 +201,27 @@ def from_row(row: Any) -> Form:
 
 
 def speech_bucket(n: int) -> str:
+    """按有效口播字分桶（标签由阈值派生，见 _speech_bucket_labels）。"""
+    zero, low, mid, high = SPEECH_BUCKETS
     if n <= 0:
-        return "0"
+        return zero
     if n < MIN_SPEECH_CHARS:
-        return "<40"
+        return low
     if n < 200:
-        return "<200"
-    return ">=200"
+        return mid
+    return high
 
 
 def ocr_bucket(n: int) -> str:
+    """按有效画面文字分桶（标签由阈值派生，见 _ocr_bucket_labels）。"""
+    zero, low, mid, high = OCR_BUCKETS
     if n <= 0:
-        return "0"
+        return zero
     if n < MIN_OCR_EVIDENCE:
-        return "<20"
+        return low
     if n < 100:
-        return "<100"
-    return ">=100"
+        return mid
+    return high
 
 
 def fingerprint(form: Form, keyframe_status: Any = "") -> str:

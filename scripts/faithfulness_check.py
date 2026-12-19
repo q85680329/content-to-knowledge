@@ -231,8 +231,12 @@ SOURCE_LIMIT = 12000   # 校验原文取多少字（不是 4000：摘要覆盖�
 #   ② 规则分支也写证据指纹（此前只有 LLM 分支带 fp=xxx）。
 PROMPT_VERSION = "p4-2026-12-18"
 
-# 已被取代的口径版本。core.faith_freshness 用它识别「结论是旧口径判的」。
-STALE_PROMPT_VERSIONS = ("p4-2026-12-07",)
+# 【R264 2026-12-19】原文写「已被取代的口径版本。core.faith_freshness 用它识别
+# 『结论是旧口径判的』」——**与实现不符**：`core/faith_freshness.py` 实际用的是
+# **指纹比对**（读本模块当前的 `PROMPT_VERSION` 作现值，比对条目里存的历史指纹），
+# 从不读这个元组。保留它会让人以为「改旧口径版本号就能让一批条目自动重判」，
+# 而真实机制是改 `PROMPT_VERSION` → 指纹变了 → faith_freshness 自行识别。
+# 故删除这个零引用元组，并把机制说明写准。
 
 # 正文有效口播字数下限：低于此值视为「没有可核验的正文」。
 # 依据（2026-12-07 实测 58 条幻觉句命中）：整条只有一句 ASR 幻觉的，
@@ -325,8 +329,13 @@ def ragas_faithfulness(claims: list) -> float | None:
     return entailed / total
 
 
-# RAGAS faithfulness 分数低于这个值判 suspect。
-# 0.8 是 RAGAS 论文里常用的实践阈值（业界一般认为 ≥0.8 可用）。
+# RAGAS faithfulness 分数的实践阈值（0.8 是 RAGAS 论文里常用的业界阈值）。
+#
+# 【R264 2026-12-19】**这个阈值当前未被使用**——`ragas_faithfulness()` 本身
+# 也是零调用函数：RAGAS 评分被实现了（Q52，2026-12-05）但**从未接进判定链**，
+# 现行判定走 check_pack 的规则层 + LLM 两态裁决。原文注释写着「RAGAS 分数
+# 低于这个值判 suspect」，与实现不符——会让人以为分数在参与判定。
+# 不擅自接进判定链（那会改变 suspect 的产出口径），只把描述改准。
 FAITHFULNESS_THRESHOLD = 0.8
 
 

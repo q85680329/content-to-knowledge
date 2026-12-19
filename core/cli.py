@@ -140,7 +140,20 @@ def drift_resolve_apply(uid: str, action: str) -> tuple[dict[str, Any], int]:
     """死信裁决的核心逻辑（Q79 起控制台复用，避免两处逻辑漂移）。
 
     返回 (payload, return_code)。rc=0 成功；2 参数/账本问题。
+
+    【R264 2026-12-19】函数级加 action 白名单校验（纵深防御）。
+    此前只有调用方校验：CLI 的 argparse 有 choices、控制台的 deadletter_resolve
+    有 `resolution not in (...)` 守卫 → 两条现有路径都安全。但函数本身不校验，
+    意味着**任何新增调用点传错值都会落进 accept-new 分支**——而 accept-new 是
+    不可逆操作（删 items 行 + 删账本行 + 删笔记文件）。实测传 `bogus` 会直接
+    走 accept-new 路径。函数是「真相源」，白名单必须写在它自己身上。
     """
+    if action not in ("keep-old", "accept-new"):
+        return {
+            "status": "error",
+            "uid": uid,
+            "error": f"action 必须是 keep-old 或 accept-new，收到 {action!r}",
+        }, 2
     _, _, native_id = uid.partition(":")
     if not native_id:
         return {"status": "error", "error": "uid 需要形如 douyin:<native_id>"}, 2
