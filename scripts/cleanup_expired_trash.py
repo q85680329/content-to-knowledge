@@ -2,7 +2,7 @@
 """R263：_trash 过期归档清理（进系统回收站，可还原；分批；每批核验）。
 
 判据（比 R260 清单更严，逐条按现码重算，不信任旧清单）：
-  ① 只在 media/_trash/expired-2026-12/ 子夹内；
+  ① 只在 media/_trash/ 下（expired-2026-12 子夹 + 顶层，R267 扩范围）；
   ② 关键帧待办为 0（守护口径：media_kind='video' 且 decision_layer!='excluded'
      且 keyframe_status 空/NULL）→ 视频不是「补帧待办」的输入；
   ③ 条目在库内已有替代正文：transcripts.status='ok' 或 ocr_text>=20
@@ -24,6 +24,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 TRASH_DIR = ROOT / "media" / "_trash" / "expired-2026-12"
+# R267：顶层 media/_trash/*.mp4 也纳入清理范围（原来只清 expired-2026-12 子夹）。
+#
+# 【为什么扩大范围】实测（2026-12-19）：
+#   · 顶层 195 个 mp4 占 3.6 GB，是 media/_trash 的体积大头；
+#   · 它们是 12-15~12-18 陆续归档进来的（守护 `_trash 归档过期文件` 那条路径
+#     只搬不删，累积在顶层，没进 expired 子夹）；
+#   · 顶层这批**没有一条**是「补帧待办」的输入（非 excluded 的 video 且
+#     keyframe_status 为空 → 实测 0 条）；
+#   · 判据与子夹完全相同（下面 classify 复用），只是原先被范围排除在外。
+#
+# 【判据没变】classify() 是唯一判据，本轮只扩扫描范围、**不改判据内容**。
+# 必留项（keep_no_body：既无 ok 转录也无足够 OCR → 视频是唯一正文载体）
+# 同样适用——实测顶层有 5 条属此类，自动保留。
+TRASH_TOP = ROOT / "media" / "_trash"
 MIN_OCR = 20
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -57,10 +71,19 @@ def classify(conn: sqlite3.Connection, path: Path) -> tuple[str, str]:
 
 
 def collect(conn: sqlite3.Connection) -> dict:
-    if not TRASH_DIR.exists():
-        return {"clear": [], "keep": []}
+    """收集待清文件。
+
+    R267：范围 = expired-2026-12 子夹 + media/_trash 顶层（两个目录都是
+    顶层 glob("*.mp4")，子目录互不重叠——顶层只匹配直属文件，子夹单独扫）。
+    判据（classify）两者共用，未做任何改动。
+    """
     clear, keep = [], []
-    for p in sorted(TRASH_DIR.glob("*.mp4")):
+    targets = []
+    if TRASH_DIR.exists():
+        targets.extend(sorted(TRASH_DIR.glob("*.mp4")))
+    if TRASH_TOP.exists():
+        targets.extend(sorted(TRASH_TOP.glob("*.mp4")))
+    for p in targets:
         verdict, uid = classify(conn, p)
         size = p.stat().st_size
         if verdict == "clear":
