@@ -53,6 +53,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
+
+# 端口常量的单一来源（R264 建 core/daemon_ports.py；R266 补齐控制台端口）。
+# 必须在下面 PORT 定义之前导入。
+sys.path.insert(0, str(ROOT))
+from core import daemon_ports as _dp  # noqa: E402
+
 PANEL = ROOT / "admin-panel" / "console.html"      # 本机控制台（离线、无 CDN）
 CLOUD_PANEL = ROOT / "admin-panel" / "index.html"   # 云端/手机面板，同域另一个路由
 PREVIEW_DIR = ROOT / "docs" / "kb-preview"          # 卷预览（R33 合并到统一入口）
@@ -76,7 +82,7 @@ if _HOST_FILE.exists():
 else:
     HOST = os.environ.get("KB_CONSOLE_HOST", "127.0.0.1")
 LAN_MODE = HOST not in ("127.0.0.1", "localhost")
-PORT = int(os.environ.get("KB_CONSOLE_PORT", "18888"))
+PORT = int(os.environ.get("KB_CONSOLE_PORT", str(_dp.CONSOLE_PORT)))
 
 # pythonw 下 stdout/stderr 是 None，被 import 的模块若调用 sys.stdout.reconfigure
 # 会直接抛 AttributeError。先塞一个哑流兜住——注意它必须带 reconfigure，

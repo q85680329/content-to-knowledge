@@ -5619,6 +5619,85 @@ def check_r35_render(conn) -> None:
         "sqlite3 会创建 0 字节空文件当伪备份，污染轮转输入。",
     )
 
+
+def check_q268_doc_facts(conn) -> None:
+    """Q268（R267，2026-12-19）：常驻文档的「最后核对」戳必须与现码对得上。
+
+    【为什么需要】R265 建议 3 提出加「最后核对」戳，本轮落地。
+    关键设计：**戳不是装饰**——它里面放的是**可自动对账的事实**
+    （items 数、selfcheck 项数、端口），守卫拿它们与生产库/现码对账，
+    对不上就报红。
+
+    【为什么不只查「戳存在」】戳存在但内容过期 = 假安全感。
+    只查存在性的话，文档写"当前库 items 9999"也能过审。
+
+    【自证循环问题】selfcheck 项数必须**从本轮实际结果数**取，
+    不能写死数字——写死就是自证循环（§7.10 第 2 条：
+    守卫要绑「跟随关系」，不是绑「当前值」）。
+    所以本函数**必须最后执行**（main 末尾无条件调用），
+    且用 `len(results) + 1`（+1 是本守卫自己）。
+
+    【为什么放在 main 末尾而不是某个守卫组】
+    `--only X` 之类分组执行时，项数与全量不同；只有「所有组跑完后」
+    才能算出准确项数。故本守卫不受 `want()` 分组开关控制。
+    """
+    _q268_missing = []
+    _q268_mismatch = []
+    try:
+        from core import daemon_ports as _dp268
+
+        # 生产库 items 数（只读）
+        _items_now = conn.execute("select count(*) from items").fetchone()[0]
+
+        # 本轮自检项数（含本守卫自己 = +1）
+        _self_total = len(results) + 1
+
+        _q268_docs = {
+            "RUNBOOK": ROOT / "docs" / "RUNBOOK.md",
+            "USER-GUIDE": ROOT / "docs" / "USER-GUIDE.md",
+        }
+        for _name, _path in _q268_docs.items():
+            if not _path.is_file():
+                _q268_missing.append(f"{_name}: 文件不存在")
+                continue
+            _txt = _path.read_text(encoding="utf-8")
+            if "## 最后核对" not in _txt:
+                _q268_missing.append(f"{_name}: 缺「## 最后核对」区块")
+                continue
+            if "Q268-FACTS" not in _txt:
+                _q268_missing.append(f"{_name}: 缺 Q268-FACTS 事实块")
+                continue
+            # 解析事实块
+            _blk = _txt.split("Q268-FACTS", 1)[1].split("-->", 1)[0]
+            _facts = {}
+            for _ln in _blk.splitlines():
+                if "=" not in _ln:
+                    continue
+                _k, _v = _ln.split("=", 1)
+                _facts[_k.strip()] = _v.strip()
+            # 逐项对账：文档写的值必须等于现值
+            _expect = {
+                "items": str(_items_now),
+                "selfcheck": str(_self_total),
+                "daemon_port": str(_dp268.DAEMON_LOCK_PORT),
+                "console_port": str(_dp268.CONSOLE_PORT),
+            }
+            for _k, _want in _expect.items():
+                if _k not in _facts:
+                    _q268_mismatch.append(f"{_name}: 缺事实 {_k}")
+                elif _facts[_k] != _want:
+                    _q268_mismatch.append(
+                        f"{_name}.{_k} 文档={_facts[_k]} 现值={_want}")
+    except Exception as exc:  # noqa: BLE001
+        _q268_mismatch.append(f"{type(exc).__name__}: {exc}")
+    check(
+        "Q268 常驻文档「最后核对」戳存在且事实与现码对得上",
+        (not _q268_missing) and (not _q268_mismatch),
+        f"缺失={_q268_missing or '无'}｜对不上={_q268_mismatch or '无'}"
+        f"｜items={_items_now}｜selfcheck 本轮项数={len(results) + 1}",
+        warn=bool(_q268_missing) and not _q268_mismatch,
+    )
+
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
     check(
         "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",        'def _alert_level(line: str, source: str = "")' in _cs177
@@ -6149,6 +6228,10 @@ def main() -> int:
                 if want("X"):
                     print("\n[X] 审查禁错清单不变量（R242 两次自查误判的防复发检查）")
                     check_x_guardrails()
+        # Q268 必须**最后**跑：它要拿本轮实际项数与文档里的基线对账。
+        # 放在守卫组里会被 --only / 分组开关跳过，项数就不准了。
+        print("\n[Q268] 常驻文档核对戳")
+        check_q268_doc_facts(conn)
     finally:
         conn.close()
 

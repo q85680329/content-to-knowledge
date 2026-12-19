@@ -53,6 +53,12 @@ DAEMON_LOCK_PORT = 18735
 # 实例同时抢同一个守护锁 → 互相 rc=5 → 10 次「崩溃」额度在 20 秒内烧光
 # → 看护放弃 → 流水线彻底停下。
 SUPERVISOR_LOCK_PORT = 18736
+# 本机控制台（HTTP）端口。
+# R266 补：原先只硬编码在 scripts/console_server.py 的 `PORT = int(os.environ.get(
+# "KB_CONSOLE_PORT", "18888"))` 里——与上面两个端口同类（改一处漏 N 处），
+# 但当时没进本模块。现补齐，控制台侧改为从这里取默认值。
+# 注：环境变量 KB_CONSOLE_PORT 仍可覆盖（测试/临时换端口用）。
+CONSOLE_PORT = 18888
 
 
 def port_in_use(port: int) -> bool:
