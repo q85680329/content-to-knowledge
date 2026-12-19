@@ -3863,7 +3863,12 @@ def check_r35_render(conn) -> None:
         and 'ap.add_argument("--apply"' in _rf192
         and "shutil.copy2" in _rf192
         and "store.save_transcript" in _rf192
-        and "needs_rewrite=1" in _rf192
+        # 【R266 2026-12-19】needs_rewrite 打标记收敛到单一真相源
+        # core/store.py::mark_needs_rewrite。原断言 `"needs_rewrite=1" in _rf192`
+        # 固化的是「裸 SQL 字面量」——正是铁律 0.4 的反面案例（真相源存在
+        # 却零调用、各处手写 SQL）。改为断言「调用真相源 + 本地不再有裸 SQL」。
+        and "store.mark_needs_rewrite(" in _rf192
+        and "needs_rewrite=1" not in _rf192
         and "i.platform = 'wechatfav'" in _rf192
         and "keep_status" not in _rf192
         and "ima_items" not in _rf192,
@@ -5450,6 +5455,168 @@ def check_r35_render(conn) -> None:
         "死信裁决的 action 白名单若只在调用方，新增调用点传错值就会落进 "
         "accept-new（不可逆：删 items 行 + 账本行 + 笔记文件）；"
         "控制台复用 CLI 口径后 accept-new 变成真删数据，无确认按钮等于误点丢数据。",
+    )
+
+    # Q267（R266，2026-12-19）：三个「真相源存在却没人用」的固化。
+    #
+    # ① needs_rewrite 打标记必须走单一真相源：
+    #    R266 发现 `core.store.mark_needs_rewrite()` 零调用，而 9 处脚本各自
+    #    手写裸 SQL（`update summaries set needs_rewrite=1 where uid=?`）。
+    #    真相源存在却没人用 = 没有真相源：改判据（加列/改条件）必然漏改若干处。
+    #    守卫要**数调用点**，不能只查"函数存在"（那正是原缺陷）。
+    # ② shopping_filter 两份副本必须一致：
+    #    宿主 `core/shopping_filter.py` 与子项目
+    #    `douyin_favorites_knowledge/shopping_filter.py` 逐字节相同，但两侧
+    #    各有独立消费方（宿主 decision_policy / 子项目 workflow），
+    #    且子项目是**独立 git 仓库**（宿主不跟踪其 src）→ 会各自漂移。
+    #    副本不能删（子项目要能独立分发），所以用守卫钉住一致性。
+    # ③ KEEP_MARKERS 必须已删：
+    #    它是 MILESTONE_MARKERS 的旧版（R243 二次修正时被取代），
+    #    留着会让人以为改它能影响轮转——实际判据是 MILESTONE_MARKERS。
+    _q267_ok = False
+    _q267_detail = ""
+    try:
+        from core import store as _store267
+
+        # ① 裸 SQL 必须收敛到真相源
+        _raw_needs_rewrite = 0
+        _raw_sites = []
+        for _dir in ("core", "scripts"):
+            for _p in sorted((ROOT / _dir).rglob("*.py")):
+                if "__pycache__" in _p.parts:
+                    continue
+                _rel = _p.relative_to(ROOT).as_posix()
+                if _rel == "core/store.py":
+                    continue          # 真相源自身
+                if _rel == "scripts/selfcheck.py":
+                    continue          # 本守卫的检测字符串本身，不是残留
+                _txt = _p.read_text(encoding="utf-8")
+                # 只看「写」：update/set 形式；查询与注释不算
+                for _ln, _line in enumerate(_txt.splitlines(), 1):
+                    _code = _line.split("#")[0]
+                    if "needs_rewrite" not in _code:
+                        continue
+                    if ("set needs_rewrite=1" in _code
+                            or "set needs_rewrite = 1" in _code
+                            or "needs_rewrite=1 where" in _code
+                            or "needs_rewrite = 1 where" in _code):
+                        _raw_needs_rewrite += 1
+                        _raw_sites.append(f"{_rel}:{_ln}")
+        _mark_src = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+        _has_truth = ("def mark_needs_rewrite(" in _mark_src
+                      and "NEEDS_REWRITE_SQL" in _mark_src)
+        # 调用真相源的脚本数：8 处直接调用 mark_needs_rewrite，
+        # 另 1 处（faithfulness_check）要保留本脚本的锁重试 _execute_locked，
+        # 故引用 SQL 常量而非函数——两者都算「走单一真相源」。
+        _mark_callers = sum(
+            1 for _d in ("core", "scripts")
+            for _p in (ROOT / _d).rglob("*.py")
+            if "__pycache__" not in _p.parts
+            and _p.relative_to(ROOT).as_posix() not in
+            ("core/store.py", "scripts/selfcheck.py")
+            and "mark_needs_rewrite(" in _p.read_text(encoding="utf-8"))
+        _sql_const_users = sum(
+            1 for _d in ("core", "scripts")
+            for _p in (ROOT / _d).rglob("*.py")
+            if "__pycache__" not in _p.parts
+            and _p.relative_to(ROOT).as_posix() not in
+            ("core/store.py", "scripts/selfcheck.py")
+            and "NEEDS_REWRITE_SQL" in _p.read_text(encoding="utf-8"))
+
+        # ② 两份 shopping_filter 必须一致（信号表 + 判据函数体）
+        _sf_host = (ROOT / "core" / "shopping_filter.py").read_text(encoding="utf-8")
+        _sf_sub = (ROOT / "douyin-favorites-to-knowledge" / "src"
+                   / "douyin_favorites_knowledge" / "shopping_filter.py")
+        _sf_same = False
+        if _sf_sub.is_file():
+            _sf_sub_txt = _sf_sub.read_text(encoding="utf-8")
+            _consts = ("HARD_SIGNALS", "LEAD_SIGNALS", "SOFT_SIGNALS",
+                       "KNOWLEDGE_SIGNALS", "ACTIVITY_TAGS")
+            _sf_same = True
+            for _c in _consts:
+                _ra = re.search(_c + r"\s*=\s*\((.*?)\)", _sf_host, re.S)
+                _rb = re.search(_c + r"\s*=\s*\((.*?)\)", _sf_sub_txt, re.S)
+                _ta = re.findall(r'"([^"]+)"', _ra.group(1)) if _ra else None
+                _tb = re.findall(r'"([^"]+)"', _rb.group(1)) if _rb else None
+                if _ta != _tb:
+                    _sf_same = False
+                    break
+            if _sf_same:
+                _fa = re.search(r"def classify_reason.*?(?=\ndef |\Z)",
+                                _sf_host, re.S)
+                _fb = re.search(r"def classify_reason.*?(?=\ndef |\Z)",
+                                _sf_sub_txt, re.S)
+                _sf_same = bool(_fa and _fb and _fa.group(0) == _fb.group(0))
+
+        # ③ KEEP_MARKERS 必须已删
+        _bg_src = (ROOT / "scripts" / "backup_guard.py").read_text(encoding="utf-8")
+        _keep_markers_gone = "KEEP_MARKERS" not in _bg_src
+        _milestone_exists = "MILESTONE_MARKERS" in _bg_src
+
+        # ④ 只读审计脚本不得用「非只读 connect」指向备份路径
+        #    sqlite3.connect(路径) 对不存在的文件会**创建 0 字节空文件**——
+        #    R266 实测：scripts/audit/ 的 5 个脚本因基准备份已被轮转删除，
+        #    一跑就在 config/state/backups/ 留下 5 个 0 字节伪备份，
+        #    污染轮转输入（伪备份会让「保留 N 份」算错）。
+        #    正确写法：sqlite3.connect(f"file:{path}?mode=ro", uri=True)。
+        #
+        #    判据为什么收得这么窄（两次踩坑）：
+        #    ① 第一版「上下文 3 行内出现 backup 字样」→ 把连现库 DB 的正常
+        #       写法（backup_db.py / mark_insufficient.py 等 6 处）全误报；
+        #    ② 第二版「实参含 backup 字面量」→ 漏掉用变量传参的形式
+        #       （backup_db.py 的 `sqlite3.connect(snap)` 就是连备份，
+        #        但它是**故意**读写备份的，不能拦）。
+        #    → 终版：**只查审计类脚本**（scripts/audit/ 下的只读工具）
+        #       且实参明确指向 backups 路径。职责就是管备份的
+        #       backup_db.py 不在范围内。
+        _ro_connect_bad = []
+        for _p in sorted((ROOT / "scripts" / "audit").rglob("*.py")):
+            if "__pycache__" in _p.parts:
+                continue
+            for _ln, _line in enumerate(
+                    _p.read_text(encoding="utf-8").splitlines(), 1):
+                if "sqlite3.connect(" not in _line:
+                    continue
+                if "mode=ro" in _line:
+                    continue
+                _arg = _line.split("sqlite3.connect(", 1)[1].split(")", 1)[0]
+                if "backup" in _arg.lower():
+                    _ro_connect_bad.append(
+                        f"{_p.relative_to(ROOT).as_posix()}:{_ln}")
+        _ro_connect_ok = not _ro_connect_bad
+
+        _q267_ok = (
+            _has_truth
+            and _raw_needs_rewrite == 0
+            and _mark_callers >= 8
+            and _sql_const_users >= 1
+            and _sf_same
+            and _keep_markers_gone
+            and _milestone_exists
+            and _ro_connect_ok
+        )
+        _q267_detail = (
+            f"真相源存在={_has_truth}｜残留裸 SQL={_raw_needs_rewrite}"
+            f"{('（' + ', '.join(_raw_sites[:3]) + '）') if _raw_sites else ''}｜"
+            f"调用真相源的脚本={_mark_callers} 处｜用 SQL 常量的脚本={_sql_const_users} 处｜"
+            f"shopping_filter 两份一致={_sf_same}｜"
+            f"KEEP_MARKERS 已删={_keep_markers_gone}｜"
+            f"备份路径只读连接={_ro_connect_ok}"
+            f"{('（' + ', '.join(_ro_connect_bad[:3]) + '）') if _ro_connect_bad else ''}"
+        )
+    except Exception as exc:  # noqa: BLE001
+        _q267_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q267 needs_rewrite 打标记走单一真相源 + shopping_filter 两份一致 + "
+        "KEEP_MARKERS 已删 + 备份路径只读连接",
+        _q267_ok,
+        "needs_rewrite 的真相源函数若零调用、而各处手写裸 SQL，"
+        "改判据必然漏改（真相源存在≠被使用）；"
+        "shopping_filter 在宿主与子项目各有一份且各有独立消费方，"
+        "子项目还是独立 git 仓库 → 两份会静默漂移，判据一改只改一边；"
+        "KEEP_MARKERS 已被 MILESTONE_MARKERS 取代，留着会误导人去改错常量；"
+        "只读审计脚本若用非只读 connect 指向备份路径，"
+        "sqlite3 会创建 0 字节空文件当伪备份，污染轮转输入。",
     )
 
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
