@@ -3853,8 +3853,13 @@ def check_r35_render(conn) -> None:
         "Q192 存量正文刷新：默认 dry-run + 备份 + 显著提升才覆盖 + 不碰四态/ima",
         "def is_improvement" in _rf192
         and "MIN_OLD_CHARS = 300" in _rf192
-        and "MIN_GAIN = 100" in _rf192
-        and "MIN_RATIO = 1.5" in _rf192
+        # 【R264 2026-12-19】阈值与判据改为单一来源 core/body_improve.py，
+        # 原守卫断言 `"MIN_GAIN = 100" in _rf192` 等于把「两个文件各写一份」
+        # 固化成标准（铁律 0.4 的反面案例）。现在断言「从单一来源导入 +
+        # 本地不再硬编码」。
+        and "from core.body_improve import" in _rf192
+        and "MIN_GAIN = 100" not in _rf192
+        and "MIN_RATIO = 1.5" not in _rf192
         and 'ap.add_argument("--apply"' in _rf192
         and "shutil.copy2" in _rf192
         and "store.save_transcript" in _rf192
@@ -3932,7 +3937,11 @@ def check_r35_render(conn) -> None:
         and _er197.split("def fetch_jina")[1].split("def clean_jina_text")[0]
             .count("is_mp_url") >= 1
         # 改写阈值与 R192 同口径
-        and "MIN_GAIN = 100" in _er197 and "MIN_RATIO = 1.5" in _er197
+        # 【R264 2026-12-19】原为 `"MIN_GAIN = 100" in _er197 and "MIN_RATIO = 1.5" in _er197`
+        # —— 那等于把「两个文件各写一份阈值」固化成标准。现在断言单一来源。
+        and "from core.body_improve import" in _er197
+        and "MIN_GAIN = 100" not in _er197
+        and "MIN_RATIO = 1.5" not in _er197
         # 连败降级
         and "status='dead'" in _er197 and "BACKOFF_CAP_HOURS = 72" in _er197
         # 非文章链接（图片/视频/小程序页）不进重试轮，直接降级
@@ -5205,6 +5214,166 @@ def check_r35_render(conn) -> None:
         "「摘要可能有编造」与「没有可核验正文」两种性质不同的事"
         "（实测进卷 6 条全是后者＝纯假待办）；而若 faith_freshness 不覆盖"
         "新值，证据后来到货就不会重判，R240 机制静默失效。",
+    )
+
+    # Q264（R264，2026-12-19）：每日重复死信的三个口径都要钉住。
+    #
+    # 背景：douyin:7715478667152854307 在 12-16/17/18 连续三天各开一条
+    # content 死信（id=6/7/8），每条当天被消解、次日又新开——消解不改变
+    # 根因，只是把问题挪到明天。根因两层：
+    #   ① record_content_drifts 只认「有正文」才算齐备，而已判 excluded/drop
+    #      的条目永远不会有正文 → 每天都判成「缺正文」→ 每天开一条；
+    #   ② add_deadletter 只对 status='open' 去重 → 被消解后去重保护失效。
+    #
+    # 守卫要点（行为断言，不只是源码子串——防「自证循环」）：
+    #   ① body_not_required 对 excluded/drop 条目返回 True、对 keep 返回 False；
+    #   ② 死信表里同 (uid, kind) 不得出现多行；
+    #   ③ accept-new 对正文非必需的条目必须被拒绝（rc != 0）。
+    _q264_ok = False
+    _q264_detail = ""
+    try:
+        import sqlite3 as _sq264
+        import tempfile as _tf264
+        from core import cli as _cli264, store as _store264
+
+        _c264 = _sq264.connect(":memory:")
+        _c264.row_factory = _sq264.Row
+        _c264.executescript(_store264.SCHEMA)
+        for _col in ("keep_status", "decision_layer", "decision_status"):
+            try:
+                _c264.execute(f"alter table items add column {_col} text")
+            except _sq264.OperationalError:
+                pass
+        _c264.execute(
+            "insert into items (uid,platform,native_id,transcript_status,"
+            "decision_layer,decision_status) values "
+            "('douyin:1','douyin','1','not_requested','excluded','drop'),"
+            "('douyin:2','douyin','2','not_requested','core','keep')"
+        )
+        _c264.commit()
+
+        # ① 四态判定
+        _drop_needs = _store264.body_not_required(_c264, "douyin:1")
+        _keep_needs = _store264.body_not_required(_c264, "douyin:2")
+        # drop 条目不该开死信；keep 条目必须仍开（修复不能把告警一起关掉）
+        _added_drop, _ = _cli264.record_content_drifts(
+            _c264, [{"kind": "content", "aweme_id": "1"}])
+        _added_keep, _ = _cli264.record_content_drifts(
+            _c264, [{"kind": "content", "aweme_id": "2"}])
+        # ② 同 (uid,kind) 不得多行：消解后再漂移应重开而非新增
+        _store264.resolve_deadletter(_c264, "douyin:2", "accept-new")
+        _cli264.record_content_drifts(
+            _c264, [{"kind": "content", "aweme_id": "2"}])
+        _rows264 = _c264.execute(
+            "select uid, count(*) c from deadletter group by uid, kind"
+        ).fetchall()
+        _max_dup = max((r["c"] for r in _rows264), default=0)
+        # ③ accept-new 对 drop 条目必须被拒
+        _acc_rc = None
+        try:
+            _acc_rc = _cli264.drift_resolve_apply("douyin:1", "accept-new")[1]
+        except Exception as exc:  # noqa: BLE001
+            _acc_rc = f"{type(exc).__name__}: {exc}"
+        _c264.close()
+
+        _q264_ok = (
+            _drop_needs is True and _keep_needs is False
+            and _added_drop == 0 and _added_keep == 1
+            and _max_dup == 1
+            and _acc_rc not in (0, None)
+        )
+        _q264_detail = (
+            f"drop→正文非必需={_drop_needs}；keep→正文必需={not _keep_needs}；"
+            f"drop 开信={_added_drop}；keep 开信={_added_keep}；"
+            f"同 uid+kind 最大行数={_max_dup}；accept-new 对 drop rc={_acc_rc}"
+        )
+    except Exception as exc:  # noqa: BLE001
+        _q264_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q264 每日重复死信：drop 条目不开信 + 同 uid+kind 只留一行 + accept-new 受保护",
+        _q264_ok,
+        "已判丢弃的条目永远不会有正文，若仍为它记 content 死信就会每天新开一条"
+        "（实测 12-16/17/18 连开 3 条）；死信去重若只查 status='open'，被消解后"
+        "保护失效、同样每天新增；accept-new 对 drop 条目会删 items/笔记/账本行，"
+        "语义错误且不可逆。",
+    )
+
+    # Q265（R264，2026-12-19）：守护链端口常量与存活判定必须是单一来源。
+    #
+    # 病灶：端口 18735 被五个文件各自硬编码（ingest_new / pipeline_daemon /
+    # pipeline_supervisor / pipeline_watchdog / refresh_new_favorites），
+    # 且两个同名 daemon_alive() 判据相反——watchdog 用 bind（正确），
+    # supervisor 用 connect（正是 watchdog 注释里点名不可靠的口径：
+    # Windows 残留监听会让 connect 假成功）。
+    #
+    # 后果：残留监听 → supervisor 误判「守护活着」→ 不拉守护 → 流水线停摆，
+    # 而 watchdog 判「不在」→ 两个进程对同一件事各说各话。禁错清单 §7.6-B
+    # 记着同族案底（2026-12-05 停摆原因）。
+    #
+    # 守卫要点：
+    #   ① core/daemon_ports.py 是唯一来源（端口值 + daemon_alive + port_in_use）；
+    #   ② 守护链脚本里不再硬编码 18735/18736（**剥掉注释与字符串后**判定，
+    #      否则注释里说明「为什么不用 connect」必然含裸词 → 误伤，
+    #      见禁错清单 §7.6-B「静态守卫要精确匹配代码结构」）；
+    #   ③ 判定逻辑不许用 connect / SO_REUSEADDR；
+    #   ④ 两个包装行为一致。
+    _q265_ok = False
+    _q265_detail = ""
+    try:
+        import io as _io265
+        import tokenize as _tk265
+        from core import daemon_ports as _dp265
+
+        def _strip265(src: str) -> str:
+            out = []
+            for tok in _tk265.generate_tokens(_io265.StringIO(src).readline):
+                if tok.type in (_tk265.COMMENT, _tk265.STRING):
+                    continue
+                out.append(tok.string)
+            return " ".join(out)
+
+        _chain = ("scripts/pipeline_daemon.py", "scripts/pipeline_supervisor.py",
+                  "scripts/pipeline_watchdog.py", "scripts/ingest_new.py",
+                  "scripts/start_daemon.py", "scripts/refresh_new_favorites.py")
+        _hard = []
+        _connect = []
+        for _rel in _chain:
+            _p = ROOT / _rel
+            if not _p.is_file():
+                continue
+            _code = _strip265(_p.read_text(encoding="utf-8"))
+            if "18735" in _code or "18736" in _code:
+                _hard.append(_rel)
+            if "create_connection" in _code or "SO_REUSEADDR" in _code:
+                _connect.append(_rel)
+
+        _wd265 = ROOT / "scripts" / "pipeline_watchdog.py"
+        _sp265 = ROOT / "scripts" / "pipeline_supervisor.py"
+        _wd_src = _wd265.read_text(encoding="utf-8")
+        _sp_src = _sp265.read_text(encoding="utf-8")
+        _imported = ("from core.daemon_ports import daemon_alive" in _wd_src
+                     and "from core.daemon_ports import daemon_alive" in _sp_src)
+
+        _q265_ok = (
+            _dp265.DAEMON_LOCK_PORT == 18735
+            and _dp265.SUPERVISOR_LOCK_PORT == 18736
+            and _dp265.DAEMON_LOCK_PORT != _dp265.SUPERVISOR_LOCK_PORT
+            and not _hard and not _connect and _imported
+        )
+        _q265_detail = (
+            f"端口 {int(_dp265.DAEMON_LOCK_PORT)}/{int(_dp265.SUPERVISOR_LOCK_PORT)}；"
+            f"硬编码残留 {_hard or '无'}；connect/SO_REUSEADDR 残留 {_connect or '无'}；"
+            f"统一导入 {'✓' if _imported else '✗'}"
+        )
+    except Exception as exc:  # noqa: BLE001
+        _q265_detail = f"{type(exc).__name__}: {exc}"
+    check(
+        "Q265 守护链端口与存活判定单一来源（不再各写一份 daemon_alive）",
+        _q265_ok,
+        "端口 18735 被五个文件各自硬编码，改一次漏一处就分裂；两个同名 "
+        "daemon_alive() 判据相反（一个 bind 一个 connect），supervisor 用的"
+        "正是 watchdog 注释里点名不可靠的 connect 口径——Windows 残留监听"
+        "会让它误判「守护活着」而不拉守护，流水线停摆（§7.6-B 同族案底）。",
     )
 
     _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
