@@ -146,7 +146,11 @@ def main() -> int:
         add(f"- 本地台账记录：**{len(vols)}** 卷")
         add(f"- 其中已回读校验：**{verified}** 卷")
     else:
-        add("- 本地台账不存在（`ima-export/upload-state.json`）——"
+        # R266 修正：这里原本写 `ima-export/upload-state.json`，
+        # 与本文件上方 state_path 的实际路径（config/state/ima_upload_state.json）
+        # 矛盾——同一段代码里两个路径。真相源见 build_kb.py:92 / ima_review.py:34
+        # （Q98：台账与其他状态文件同处 config/state/）。
+        add(f"- 本地台账不存在（`{state_path.relative_to(ROOT).as_posix()}`）——"
             "本轮还没投过任何卷。")
     add("")
     add("**实测：台账里记的 428 张裸图，远端一张都不存在**"
@@ -155,7 +159,15 @@ def main() -> int:
 
     add("## 五、接下来该做什么")
     add("")
-    add("1. 看 `docs/kb-preview/index.html` —— 44 卷 + 162 张图文卡片的预览")
+    # R266 修正：「44 卷」是 12-08 的旧快照，12-19 实测预览卷为 90
+    # （docs/kb-preview/v/ 下 90 个 html），卡片 162 张不变。
+    # 写成固定数字必然过期 → 改为现算。
+    _prev = ROOT / "docs" / "kb-preview" / "v"
+    _n_vol = len(list(_prev.glob("*.html"))) if _prev.is_dir() else 0
+    _n_cards = len(list((ROOT / "ima-export-cards").rglob("*.md"))) \
+        if (ROOT / "ima-export-cards").is_dir() else 0
+    add(f"1. 看 `docs/kb-preview/index.html` —— {_n_vol} 卷 + {_n_cards} 张图文卡片的预览"
+        "（卷数与卡片数现算，不写死）")
     add("2. 确认无误后执行：")
     add("   ```bash")
     add("   cd /d/douyin-knowledge")

@@ -9,6 +9,18 @@
   excluded/drop 44 → 不进卷（清 gone 只是统一状态，不改变四态归卷）。
 写前必须已用 backup_guard.py --snapshot --tag pre-gone-restore 备份。
 决策日志入 config/state/decision-log.jsonl，回滚可用该快照。
+
+⚠️ R266（2026-12-19）现状：**本脚本已无法执行**——
+它要求的回滚快照 `catalog-20261216-1751-pre-gone-restore.sqlite3`
+已在 12-18 P8-B 拍板删旧备份时被轮转删除（实测不存在）。
+脚本保留了「备份不存在就拒绝执行」的保护（不会误改库），但也意味着
+**不能再用本脚本复现那次恢复**。
+
+当下要恢复 gone 标记，走 R244 接通的**增量恢复**通道（唯一入口）：
+`core/gone.py::restore_from_sync_payload()`（采集侧回传「本轮看到的收藏」，
+只清 seen 里的、不动四态）。**不要**改用 `sync_gone` 全量判失效——
+抖音侧 md 是档案、取消收藏不删 md，判据天然空转；B站/微信历史上
+有 411 条误杀、349 条被打 gone_at 的案底（Q223 锁死）。
 """
 from __future__ import annotations
 
