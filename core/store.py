@@ -825,13 +825,33 @@ def add_deadletter(
     kind: str,
     detail: str = "",
 ) -> bool:
-    """同一 uid 的同类漂移只保留一条未处理记录，避免每天刷屏。"""
+    """同一 uid 的同类漂移只保留一条记录，避免每天刷屏。
+
+    【R264 2026-12-19】去重口径从「只看 status='open'」改为「同 uid+kind
+    历史上只保留一条」：
+
+    旧逻辑只查 `status='open'`，一旦这条被消解（人工点一次或自动消解），
+    去重保护就失效 → 次日同一问题再漂移时又 INSERT 一条新行 → 死信表
+    无限增长。实测 douyin:7715478667152854307 在 12-16/17/18 连续开了
+    3 条：每条当天被消解、次日又新开，根因没变却刷了 3 行。
+
+    现改为：同 uid+kind 若已有记录（不论 open/resolved），就**重开**那一条
+    （status='open' + 更新 detected_at/detail/清空 resolved_at），不再新增。
+    这样死信表对每个 (uid, kind) 恒定 ≤1 行，历史消解原因保留在
+    resolution 字段可追溯。
+
+    返回 True=新开了一条（表里原本没有），False=复用已有记录。
+    """
     existing = conn.execute(
-        "select id from deadletter where uid=? and kind=? and status='open'", (uid, kind)
+        "select id, status from deadletter where uid=? and kind=? "
+        "order by id desc limit 1",
+        (uid, kind),
     ).fetchone()
     if existing:
+        # 已消解过又复发 → 重开同一条，不再另起一行。
         conn.execute(
-            "update deadletter set detected_at=?, detail=? where id=?",
+            "update deadletter set status='open', detected_at=?, detail=?, "
+            "resolved_at='', resolution='' where id=?",
             (utc_now(), detail, existing["id"]),
         )
         return False
@@ -841,6 +861,55 @@ def add_deadletter(
         (uid, platform, native_id, kind, utc_now(), detail),
     )
     return True
+
+
+def body_not_required(conn: sqlite3.Connection, uid: str) -> bool:
+    """该条目的正文是否**非必需**（已判丢弃 → 补正文没有意义）。
+
+    【R264 2026-12-19】死信每日重复的根因修复。
+
+    `record_content_drifts` 过去只认「有 ok 转录或已有摘要」才算正文齐备。
+    但已判 `excluded/drop` 的条目**永远不会**有正文（价值过滤已经决定
+    不要它了），于是它每天都满足「缺正文」→ 每天新开一条 content 死信。
+    实测 12-16/17/18 连续三天为 douyin:7715478667152854307 开信，而该条
+    四态是 excluded/drop（游戏/带货类，价值过滤判丢）。
+
+    库里已有的正确原则只存在于人工操作里（id=3 的消解理由写着
+    「已被价值过滤判 drop（带货），不需要正文，关闭」），没进代码。
+
+    这里把该原则固化成单一真相源：
+    - `decision_layer='excluded'` → 已排除，任何状态都不进卷，正文无用
+    - `decision_status='drop'`   → 同上（覆盖历史遗留 keep_status='drop'）
+
+    只看四态层，不看旧字段 `keep_status`（A17 后两者分叉过，
+    见 docs/审查禁错清单.md §7.8 第 2 条：拿旧字段当保护口径会静默扩大
+    影响面）。
+
+    Args:
+        conn: 已打开的连接。
+        uid: 条目 uid。
+
+    Returns:
+        True=正文非必需（不该为它记 content 死信）。
+    """
+    # 四态列是 v12 migration 加的，老备份库与内存测试库可能没有 → 先探测。
+    cols = {r[1] for r in conn.execute("pragma table_info(items)")}
+    if not {"decision_layer", "decision_status"} <= cols:
+        # 没有四态列 = 这套库还没跑过 A17 迁移，四态不可知 → 不能凭「可能已
+        # 丢弃」就跳过死信（那会漏记真待办）。按「正文仍属必需」处理。
+        row = conn.execute(
+            "select 1 from items where uid=?", (uid,)
+        ).fetchone()
+        # 条目不存在 → 已删除，不该为它记死信。
+        return row is None
+    row = conn.execute(
+        "select decision_layer, decision_status from items where uid=?",
+        (uid,),
+    ).fetchone()
+    if not row:
+        # 条目已不存在（被 accept-new 删掉）→ 同样不需要正文。
+        return True
+    return row["decision_layer"] == "excluded" or row["decision_status"] == "drop"
 
 
 def open_deadletters(conn: sqlite3.Connection) -> list[dict[str, Any]]:

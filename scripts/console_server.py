@@ -506,16 +506,39 @@ def deadletter_page() -> dict:
 
 def deadletter_resolve(uid: str, resolution: str) -> dict:
     """Q79：死信裁决。keep-old = 留旧数据（条目没丢，只是没更新）；
-    accept-new = 采新数据。均可从控制台一键处理，不用进库手改。"""
+    accept-new = 采新数据。均可从控制台一键处理，不用进库手改。
+
+    【R264 2026-12-19】改为复用 `cli.drift_resolve_apply`（真相源单一化）。
+    旧实现直接调 `store.resolve_deadletter`，绕过了 CLI 侧的口径：
+    - accept-new 在 CLI 侧已加四态保护（已判 excluded/drop 的条目拒绝
+      accept-new，因为丢弃的条目不该"采新"），控制台侧却没有 → 两条路径
+      行为分叉，用户在控制台点一下就绕过了保护。
+    - CLI 侧 accept-new 还会删 items 行 + 删笔记 + 删账本行；控制台侧原来
+      只标记消解、不删数据 → 同一个按钮两种效果，无法解释。
+
+    禁错清单 §4.2：同一件事只一份口径，判据在别处有副本是隐患。
+    """
     if resolution not in ("keep-old", "accept-new"):
         raise BadRequest("resolution 必须是 keep-old 或 accept-new")
     if not str(uid or "").strip():
         raise BadRequest("uid 不能为空")
-    from core import store
-    with store.connect(DB) as conn:
-        changed = store.resolve_deadletter(conn, uid, resolution)
-    return {"ok": changed > 0,
-            "message": "已处理" if changed else "没有匹配的 open 记录"}
+    from core import cli
+    payload, rc = cli.drift_resolve_apply(uid, resolution)
+    if rc != 0:
+        raise BadRequest(str(payload.get("error") or "处理失败"))
+    # keep-old 走的是「有多少条 open 记录被关掉」，updated=0 表示本来就没有
+    # 开放的同 uid 死信（可能刚被同步自动消解了）——如实报告，不谎报成功。
+    updated = int(payload.get("updated") or 0)
+    if resolution == "keep-old" and updated == 0:
+        return {"ok": False,
+                "message": "没有匹配的 open 记录",
+                "action": resolution,
+                "uid": uid}
+    return {"ok": True,
+            "message": "已处理",
+            "action": resolution,
+            "uid": uid,
+            "detail": payload}
 
 
 def bodyqueue_page() -> dict:

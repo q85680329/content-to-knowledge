@@ -151,6 +151,22 @@ def drift_resolve_apply(uid: str, action: str) -> tuple[dict[str, Any], int]:
         return {"status": "resolved", "uid": uid, "action": "keep-old", "updated": changed}, 0
 
     # accept-new：删账本行 + 备份并移除旧笔记，下次同步会按新内容重新入库
+    #
+    # 【R264 2026-12-19】加四态保护：已判 excluded/drop 的条目**拒绝** accept-new。
+    # 旧逻辑无保护 → 对 drop 条目执行 accept-new 会删 items 行 + 删笔记 +
+    # 删账本行，但值过滤已判它不要正文，删完同步还会重新导入 → 死循环。
+    # 实测 douyin:7715478667152854307（excluded/drop）因此在 12-16/17/18
+    # 连开 3 条 content 死信。drop 条目的正确处置是 keep-old（留旧数据、
+    # 不重采），而不是 accept-new。
+    with store.connect(DB_PATH) as conn:
+        if store.body_not_required(conn, uid):
+            return {
+                "status": "error",
+                "uid": uid,
+                "error": "该条目已判丢弃/排除，正文非必需，不适用 accept-new；"
+                         "请用 keep-old（保留旧数据，不重新采集）",
+            }, 2
+
     key = _ledger_key(native_id)
     if key is None:
         return {"status": "error", "error": f"账本里找不到 {native_id}"}, 2
@@ -217,6 +233,16 @@ def record_content_drifts(conn: sqlite3.Connection, drifts: list[dict[str, Any]]
     判断依据与知识库一致：有转录正文（ok）或已有摘要（ok/no_body），
     就说明内容已经补齐，采集侧字段空只是老毛病，不影响入库。
 
+    【R264 2026-12-19】补第三种情形：**正文非必需**的条目不记死信。
+    已判 `excluded/drop` 的条目永远不会有正文（价值过滤已决定不要它），
+    旧逻辑只认「有正文」才消解 → 这类条目每天都被判成「缺正文」→ 每天
+    新开一条 content 死信。实测 douyin:7715478667152854307 在
+    12-16/17/18 连续开了 3 条（该条四态 excluded/drop），且每条当天被
+    消解、次日又新开——消解不改变根因，只是把问题挪到明天。
+
+    现在这类条目直接自动消解（理由写明「已判丢弃，正文非必需」），
+    同步不再为它开信。判据在 store.body_not_required()（单一真相源）。
+
     返回 (新增死信数, 自动消解数)。
     """
     recorded = resolved = 0
@@ -235,6 +261,14 @@ def record_content_drifts(conn: sqlite3.Connection, drifts: list[dict[str, Any]]
             resolved += store.resolve_deadletter(
                 conn, uid,
                 "已有转录/摘要正文，采集侧 content 字段缺失不影响入库（R30 自动消解）",
+            )
+            continue
+        # R264：正文非必需（已判 excluded/drop，或条目已不存在）→ 不记死信。
+        if store.body_not_required(conn, uid):
+            resolved += store.resolve_deadletter(
+                conn, uid,
+                "已判丢弃/排除，正文非必需，采集侧 content 字段缺失不影响入库"
+                "（R264 自动消解）",
             )
             continue
         if store.add_deadletter(
