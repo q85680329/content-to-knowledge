@@ -647,6 +647,49 @@ def ensure_seq(conn: sqlite3.Connection) -> int:
     return changed
 
 
+@contextmanager
+def atomic(conn: sqlite3.Connection, name: str = "sp"):
+    """把一段多表写入包成**原子单元**（SAVEPOINT）。
+
+    【为什么需要 SAVEPOINT 而不是 BEGIN】
+    调用方（summarize_batch 等）自己管事务与 commit。若这里用
+    ``BEGIN``，会与调用方的事务打架（SQLite 不支持嵌套 BEGIN），
+    且失败时只能整体 rollback，把调用方已做的其他写一起丢掉。
+    SAVEPOINT 是**嵌套**的：它在本事务里开一个子事务，
+    回滚只影响子事务内的写，调用方的其他写不受影响。
+
+    【解决的具体问题】
+    R267 对标 douyin-to-obsidian 的「事务提交」：
+    ``save_summary`` 一次写 **summaries + summary_versions**（旧版归档）两张表。
+    中途失败时非事务写法会留下：
+      · summaries 被写成新内容（可能只有一半字段）；
+      · summary_versions 多出一条**孤儿归档**（归档了但主表没改成）。
+    实测（R267 临时库）：非事务 → summary=HALF_WRITTEN 且归档 780→781；
+    事务 → 两者一起回滚，无半成品。
+
+    【与 PERF_INDEXES 的关系】实测无冲突：
+    6 条 PERF_INDEXES 已全部建好，索引与事务边界正交，
+    SAVEPOINT 不触发重建、不影响索引可用性。
+
+    用法：
+        with atomic(conn):
+            conn.execute(...)
+            conn.execute(...)
+        # 正常退出 = 释放 savepoint（写入保留，等调用方 commit）
+        # 抛异常   = 回滚到 savepoint（只回滚块内的写）
+    """
+    conn.execute(f"savepoint {name}")
+    try:
+        yield conn
+    except Exception:
+        # 回滚**只限**本 savepoint 内的写；调用方的事务与已做的写不受影响
+        conn.execute(f"rollback to savepoint {name}")
+        conn.execute(f"release savepoint {name}")
+        raise
+    else:
+        conn.execute(f"release savepoint {name}")
+
+
 def backup_database(db_path: Path, target: Path) -> None:
     """用 SQLite backup API 备份库文件（WAL 安全）。
 
@@ -1217,49 +1260,54 @@ def save_summary(
     # 「改 prompt 之后是变好还是变坏」。
     # 现在：同一 uid 重跑时 version 递增，**旧版本先归档到 summary_versions**，
     # prompt_hash 记下用的是哪个 prompt（同样的 prompt 重跑不升版本）。
-    version = 1
-    old = conn.execute(
-        "select version, summary, points, model, prompt_hash, status "
-        "from summaries where uid=?", (uid,)
-    ).fetchone()
-    if old is not None:
-        old_hash = old["prompt_hash"] or ""
-        old_version = int(old["version"] or 1)
-        if old_hash and old_hash == prompt_hash:
-            # 同一个 prompt 重跑 → 不升版本，直接覆盖（幂等）
-            version = old_version
-        else:
-            version = old_version + 1
-            # 归档旧版本（只在内容真的变了时归档，避免刷历史）
-            if (old["summary"] or "") != summary or (old["points"] or "") != "|".join(points):
-                conn.execute(
-                    "insert or replace into summary_versions "
-                    "(uid, version, summary, points, model, prompt_hash, status, at) "
-                    "values (?,?,?,?,?,?,?,?)",
-                    (uid, old_version, old["summary"] or "", old["points"] or "",
-                     old["model"] or "", old_hash, old["status"] or "", utc_now()),
-                )
+    # R267：归档旧版本 + 写新摘要是**两张表**的写入，必须原子。
+    # 中途失败时非事务写法会留下「主表写了一半 + 归档成了孤儿」。
+    # 用 SAVEPOINT（不是 BEGIN）——不与调用方自己的事务打架，
+    # 回滚只影响本块，调用方已做的其他写不受影响。
+    with atomic(conn, "sp_save_summary"):
+        version = 1
+        old = conn.execute(
+            "select version, summary, points, model, prompt_hash, status "
+            "from summaries where uid=?", (uid,)
+        ).fetchone()
+        if old is not None:
+            old_hash = old["prompt_hash"] or ""
+            old_version = int(old["version"] or 1)
+            if old_hash and old_hash == prompt_hash:
+                # 同一个 prompt 重跑 → 不升版本，直接覆盖（幂等）
+                version = old_version
+            else:
+                version = old_version + 1
+                # 归档旧版本（只在内容真的变了时归档，避免刷历史）
+                if (old["summary"] or "") != summary or (old["points"] or "") != "|".join(points):
+                    conn.execute(
+                        "insert or replace into summary_versions "
+                        "(uid, version, summary, points, model, prompt_hash, status, at) "
+                        "values (?,?,?,?,?,?,?,?)",
+                        (uid, old_version, old["summary"] or "", old["points"] or "",
+                         old["model"] or "", old_hash, old["status"] or "", utc_now()),
+                    )
 
-    conn.execute(
-        """
-        insert into summaries (uid, platform, native_id, summary, points, value, tags,
-                               tools, questions, concepts, evidence,
-                               model, source_len, status, error, created_at,
-                               version, prompt_hash)
-        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        on conflict(uid) do update set
-            summary=excluded.summary, points=excluded.points, value=excluded.value,
-            tags=excluded.tags, tools=excluded.tools,
-            questions=excluded.questions, concepts=excluded.concepts,
-            evidence=excluded.evidence,
-            model=excluded.model, source_len=excluded.source_len, status=excluded.status,
-            error=excluded.error, created_at=excluded.created_at,
-            version=excluded.version, prompt_hash=excluded.prompt_hash
-        """,
-        (uid, platform, native_id, summary, "|".join(points), value, "|".join(tags),
-         tool_json, "|".join(questions or []), concept_json, evidence,
-         model, source_len, status, error, utc_now(), version, prompt_hash),
-    )
+        conn.execute(
+            """
+            insert into summaries (uid, platform, native_id, summary, points, value, tags,
+                                   tools, questions, concepts, evidence,
+                                   model, source_len, status, error, created_at,
+                                   version, prompt_hash)
+            values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            on conflict(uid) do update set
+                summary=excluded.summary, points=excluded.points, value=excluded.value,
+                tags=excluded.tags, tools=excluded.tools,
+                questions=excluded.questions, concepts=excluded.concepts,
+                evidence=excluded.evidence,
+                model=excluded.model, source_len=excluded.source_len, status=excluded.status,
+                error=excluded.error, created_at=excluded.created_at,
+                version=excluded.version, prompt_hash=excluded.prompt_hash
+            """,
+            (uid, platform, native_id, summary, "|".join(points), value, "|".join(tags),
+             tool_json, "|".join(questions or []), concept_json, evidence,
+             model, source_len, status, error, utc_now(), version, prompt_hash),
+        )
 
 
 # ---------------------------------------------------------------- Q70 needs_rewrite

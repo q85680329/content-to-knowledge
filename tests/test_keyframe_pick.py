@@ -155,8 +155,16 @@ def test_picked_never_exceeds_max(tmp_path, monkeypatch):
 # ---------- ⑤ 常量自洽 ----------
 
 def test_probe_min_chars_is_low():
-    """探测门槛只判「有无」，不能拿它当质量判据（判据是 ocr_evidence_chars）。"""
-    assert kp.PROBE_MIN_CHARS <= 1
+    """探测门槛只判「有无」，不能拿它当质量判据（判据是 ocr_evidence_chars）。
+
+    ⚠️ R267 实测修正：初版取 1 字会**误报**——批量实测时有个只识别出
+    单个字母「S」的帧被判成「有文字」，白送 VLM 一趟（VLM 正确回答「无」）。
+    单字符/符号是 logo 残影、水印碎片，不是信息 → 门槛提到 4 字。
+    """
+    assert kp.PROBE_MIN_CHARS >= 4, (
+        "单字符会被当成'有文字'（实测误报：只认出字母 S 的帧）")
+    assert kp.PROBE_MIN_CHARS < 20, (
+        "探测门槛不该跟判据（20 字）一样严——那会让探测失去筛选意义")
 
 
 def test_supplement_positions_avoid_head_and_tail():

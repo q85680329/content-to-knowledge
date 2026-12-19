@@ -1768,6 +1768,21 @@ def main() -> int:
         encoding="utf-8")
     write_bases(stats)
 
+    # R267 知识总索引：补「导入总日志」（借鉴 douyin-to-obsidian 的
+    # 知识总索引.md + 导入总日志.md 两件套）。
+    # 本项目的「知识总索引」部分**已有且更强**（首页.md + 概念索引.md +
+    # 7 个 .base 视图），缺的是面向用户的「导入总日志」——
+    # 宿主有 15 个 jsonl 运维台账，但用户在 Obsidian 里看不到
+    # 「这个库什么时候更新了什么」。数据源用生产库 runs 表（采集侧权威记录）。
+    try:
+        from core import import_log as _import_log
+        _log_path = _import_log.write_log(
+            NAV, ROOT / "config" / "state" / "catalog.sqlite3")
+        print(f"导入总日志 → {_log_path}")
+    except Exception as exc:  # noqa: BLE001
+        # 日志是**附加产物**，写不进去不该让整轮镜像导出失败
+        print(f"[warn] 导入总日志未生成：{type(exc).__name__}: {exc}")
+
     print(f"vault={VAULT}")
     print(f"条目 {sum(stats.values())}｜新建 {created}｜更新 {updated}｜未变 {skipped}")
     if n_wps_moved:
