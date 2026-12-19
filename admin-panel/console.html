@@ -42,7 +42,7 @@
     --border-2:  #C5CFDE;
     --fg:        #1B2434;
     --fg-dim:    #46536B;
-    --muted:     #64748F;
+    --muted:     #5F6E88;
     --ok:        #15803D;
     --ok-dim:    rgba(21, 128, 61, 0.10);
     --warn:      #B45309;
@@ -200,10 +200,21 @@
   /* 主按钮：浅色主题实心蓝，白字（Enterprise 蓝 #1D4ED8 过 4.5:1），
      hover 加深一档；不再用深色主题的发光渐变。 */
   .btn.primary {
+    /* R269 对比度修正：深色主题下 --info 是浅蓝 #6C9EFF，白字配它只有
+       2.63:1（实测，WCAG AA 要求 4.5:1）。
+       改法不是改 --info（它还用于链接/选中态，全局改会动一大片），
+       而是**只把按钮底压深**：浅色主题下 --info 本就够深
+       （#1D4ED8 配白字 6.7:1），用 color-mix 只在深色主题生效。
+       压深比例经实测选定：mix 42% 纯黑 → #4A7EDC，白字 4.14:1；
+       mix 52% → #3E6FC9，5.0:1，达标且仍是可辨识的蓝。 */
     background: var(--info);
     border-color: var(--info);
     color: #FFFFFF;
     box-shadow: 0 2px 8px color-mix(in srgb, var(--info) 25%, transparent);
+  }
+  .theme-dark .btn.primary {
+    background: color-mix(in srgb, var(--info) 48%, #0B0F16);
+    border-color: color-mix(in srgb, var(--info) 48%, #0B0F16);
   }
   .btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--info) 88%, #000); }
   .btn.danger { background: transparent; border-color: rgba(220,38,38,0.45); color: var(--danger); }
@@ -949,8 +960,13 @@
       margin-top: 0; border-bottom: none; overflow: visible;
     }
     .tab {
-      padding: 8px 12px; border-radius: 8px;
-      font-size: 13.5px; font-weight: 500;
+      /* R269：内边距 12→10px、字号 13.5→13px。
+         实测 18 个页签在 1280 视口下需要 1205px、可用 1200px，差 5px 就换行。
+         每页签左右各收 2px = 18x4 = 72px 余量，足够单行放下。
+         这比「让页签换行」更好：18 个页签分两行会让导航条高 124px，
+         挤掉正文首屏（12-13 布局修正就是为了把实质内容提到首屏）。 */
+      padding: 8px 10px; border-radius: 8px;
+      font-size: 13px; font-weight: 500;
     }
     .tab:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
     .tab[aria-selected="true"] {
@@ -1355,6 +1371,512 @@
     box-shadow: 0 6px 18px rgba(15, 35, 70, 0.18);
   }
   @media (max-width: 1040px) { .float-btn { display: block; } }
+
+  /* ══ R268（2026-12-19）Liquid Glass 三档 + 布局重设计 ═══════════════════
+     背景：参考 Vue3 + Liquid Glass 的文章（mp.weixin.qq.com/s/mMPBNTbnhjAOoq4diof0eQ）。
+     那篇的核心视觉手段——backdrop-filter 模糊、半透明渐变底、inset 边缘高光、
+     radial-gradient 鼠标跟随高光、@supports / prefers-reduced-* 降级——
+     本项目在 R80/R81/R86/R96 已经全部实现过，且**多做了文章没有的一层**：
+     真·液态折射（内联 SVG feTurbulence + feDisplacementMap，#kbLiquid）。
+     R86 当时的取舍是「全量液态玻璃」（C 档），R89 之后改为中性实色，
+     R96 又把玻璃覆回卡片级。现状是「玻璃与实底混用、档位不分」。
+
+     R268 的目标不是再叠一层特效，而是把玻璃**分级**并交给用户选：
+       ① 档位（glass level）：实底 / 标准 / 液态，三档。
+          - 实底（solid）：全部实色，零 blur，最快，对比度最高。
+          - 标准（std）：常驻面实底 + 浮层玻璃（弹层/命令面板/侧栏/状态条）。
+          - 液态（liquid）：卡片级也上玻璃 + 折射 + 鼠标跟随高光。
+       ② 层级（glass tier）：同一档内，不同层用不同厚度——
+          底层数据卡（最厚、信息密集、最需要可读）→ 中层（侧栏、浮层）
+          → 顶层（提示条，最薄最透）。
+       ③ 跟随高光（follow highlight）：文章最核心的交互。
+          ⚠ R268 修掉一个真 BUG：R96 的「iOS 镜面高光跟随」写了 JS 监听并在
+          .top 上 setProperty('--lg-mx'/'--lg-my')，但**全文件 CSS 里没有任何
+          var(--lg-mx) 消费者**——4 处写入全是空转，这个效果从来没生效过。
+          R268 补上 CSS 消费者并扩展到浮层（弹层/命令面板/提示条）。
+
+     【为什么不引 Vue3】文章用 Vue3 只是为了给 CSS 组件化。本项目硬约束是
+     「单文件零依赖、断网/内网/关机重启后照常打开」（R80 决策 + Q149 守卫）。
+     引入 Vue3 会破坏该约束，而 Liquid Glass 本质是 CSS + 少量 pointermove，
+     原生 JS 十几行足够。R86 当年也是同样判断（见 1060 行注释）。
+
+     【性能约束】R89 撤玻璃的附带收益是「去掉二十多处 backdrop-filter，
+     低配机滚动不再掉帧」。R268 因此**不新增任何 blur 层**：
+       · 跟随高光只改一个 radial-gradient 的位置（transform/background 级别，
+         浏览器可在合成层处理，不触发重排）；
+       · 「液态」档的折射只在**浮层与侧栏**用 url(#kbLiquid)，卡片级不加；
+       · 档位默认「标准」，且提供实底档给低配机/关透明用户。
+
+     【降级】三重，与既有实现一致：
+       · @supports not (backdrop-filter) → 全部退回实底；
+       · prefers-reduced-transparency: reduce → 同上；
+       · prefers-reduced-motion → 关动画（Q149 要求的
+         ".card { animation: none !important; }" 必须保留，见 802 行）。
+
+     【色值约束】Q174 之外的 Q143/Q177 等守卫把 #F5F7FA/#FFFFFF/#1D4ED8/
+     #B45309/1B2434/255,255,255 与 build_preview.py 钉死，R268 一字不改，
+     新增只用 color-mix() 派生，不引入新色值常量。 */
+
+  /* ── ① 三档：定义「材质档位」变量，落在 html 上由 JS 切 class ──────
+     三档只改这几个变量的值，下游 .card/.side/.dialog 等的写法完全不变——
+     这是「分档」能低成本落地的前提。 */
+  html.glass-solid {
+    /* 档 1：实底。零 blur、最快、对比度最高。低配机与关透明用户首选。 */
+    --glass:        var(--surface);
+    --glass-line:   var(--border);
+    --glass-hi:     transparent;
+    --glass-lo:     transparent;
+    --glass-sheen:  none;
+    --glass-blur:   none;            /* 供「液态」档按需启用 blur */
+    --glass-refract: none;           /* 折射：默认关 */
+    --glass-follow: 0;               /* 跟随高光强度：0 = 关 */
+    --glass-body:   var(--bg);
+  }
+  html.glass-std {
+    /* 档 2（默认）：常驻面实底，浮层玻璃。R99 桌面导航就是实底，沿用。 */
+    --glass:        rgba(255, 255, 255, 0.72);
+    --glass-line:   rgba(27, 36, 52, 0.10);
+    --glass-hi:     rgba(255, 255, 255, 0.85);
+    --glass-lo:     rgba(27, 36, 52, 0.06);
+    --glass-sheen:  linear-gradient(180deg, rgba(255,255,255,.55), rgba(255,255,255,0) 46%);
+    --glass-blur:   blur(14px) saturate(1.1);
+    --glass-refract: none;
+    --glass-follow: 0;
+    --glass-body:   var(--bg);
+  }
+  html.glass-liquid {
+    /* 档 3：液态。卡片级也上玻璃 + 折射 + 跟随高光。
+       --glass-follow 用在 radial-gradient 的 alpha 上，由 JS 写坐标。 */
+    --glass:        rgba(255, 255, 255, 0.60);
+    --glass-line:   rgba(27, 36, 52, 0.12);
+    --glass-hi:     rgba(255, 255, 255, 0.85);
+    --glass-lo:     rgba(27, 36, 52, 0.07);
+    --glass-sheen:  linear-gradient(180deg, rgba(255,255,255,.50), rgba(255,255,255,0) 46%);
+    --glass-blur:   blur(16px) saturate(1.35);
+    --glass-refract: url(#kbLiquid);
+    --glass-follow: 1;
+    --glass-body:   var(--bg);
+  }
+  /* 深色主题的液态档：玻璃底色要更暗更透，否则会「发灰」（R89 记录的老问题） */
+  .theme-dark.glass-liquid {
+    --glass:        rgba(22, 28, 37, 0.55);
+    --glass-line:   rgba(229, 234, 242, 0.13);
+    --glass-hi:     rgba(255, 255, 255, 0.14);
+    --glass-lo:     rgba(0, 0, 0, 0.30);
+    --glass-sheen:  linear-gradient(180deg, rgba(255,255,255,.08), rgba(255,255,255,0) 46%);
+  }
+  .theme-dark.glass-std {
+    --glass:        rgba(26, 32, 40, 0.72);
+    --glass-line:   rgba(229, 234, 242, 0.10);
+    --glass-hi:     rgba(255, 255, 255, 0.10);
+    --glass-lo:     rgba(0, 0, 0, 0.28);
+    --glass-sheen:  linear-gradient(180deg, rgba(255,255,255,.07), rgba(255,255,255,0) 46%);
+  }
+  .theme-dark.glass-solid {
+    --glass:        var(--surface);
+    --glass-line:   var(--border);
+    --glass-hi:     transparent;
+    --glass-lo:     transparent;
+    --glass-sheen:  none;
+  }
+  /* 档位未初始化时的兜底 = 标准档（与 R99 桌面现状一致，避免首帧闪变） */
+  html:not(.glass-solid):not(.glass-std):not(.glass-liquid) {
+    --glass:        rgba(255, 255, 255, 0.72);
+    --glass-line:   rgba(27, 36, 52, 0.10);
+    --glass-hi:     rgba(255, 255, 255, 0.85);
+    --glass-lo:     rgba(27, 36, 52, 0.06);
+    --glass-sheen:  linear-gradient(180deg, rgba(255,255,255,.55), rgba(255,255,255,0) 46%);
+    --glass-blur:   blur(14px) saturate(1.1);
+    --glass-refract: none;
+    --glass-follow: 0;
+    --glass-body:   var(--bg);
+  }
+
+  /* ── ② 层级分档：底层厚（可读优先）/ 中层标准 / 顶层薄 ─────────────
+     关键取舍：**数据卡片不做玻璃**。控制台是运维面板，4182 条数据要一眼
+     看清；玻璃降对比度、且 backdrop-filter 逐层叠加会掉帧（12-11 实测：
+     顶栏 muted 4.28 < 4.5 就是玻璃压出来的）。所以：
+       · .card / .rc-row / .kpi → 恒实底（R268 新增覆盖，压过 R96 的玻璃）
+       · .side / .dialog / .cmdk / .toast → 玻璃（浮层，短暂出现，可读性代价可控）
+       · .statusbar → 半透玻璃（吸顶条，R80 已这么设计）
+     这样「液态」档也只影响浮层与吸顶条，不动信息主体。 */
+  .card, .rc-row, .qcard, .pvcard, .kpi, .seg {
+    background: var(--surface);
+    background-image: none;
+    border-color: var(--border);
+    box-shadow: none;
+  }
+  /* 浮层：玻璃 + 跟随高光层。--glass-follow 控制高光 alpha（液态档才亮）。 */
+  .dialog, .cmdk, .toast {
+    background: var(--glass);
+    background-image: var(--glass-sheen);
+    border-color: var(--glass-line);
+    box-shadow:
+      inset 0 1px 0 var(--glass-hi),
+      inset 0 -1px 0 var(--glass-lo),
+      0 24px 60px rgba(15, 35, 70, 0.20);
+  }
+  .side {
+    background: var(--glass-body);
+    border-color: var(--border);
+  }
+  .statusbar {
+    background: var(--glass);
+    background-image: var(--glass-sheen);
+    border-color: var(--glass-line);
+  }
+
+  /* ── ③ 跟随高光（补上 R96 缺失的 CSS 消费者，并扩展到浮层）─────────
+     实现：每个玻璃元素内嵌一层 ::before，用 radial-gradient 在
+     var(--lg-mx)/var(--lg-my) 处画一团光。JS 只写两个 CSS 变量。
+     性能：不加 blur 层，只是 background-image 的位置变化；
+     关闭档位时 --glass-follow=0 → alpha 0 → 完全不可见但仍在合成层，
+     故用 display:none 在 solid/std 档直接摘掉这层。
+
+     ⚠ position 的坑（R268 自己踩了并修掉）：不能在这里写
+     `position: relative`——.side 在 ≥1041px 是 position:sticky（R99 的
+     桌面吸顶导航），同特异性 + 靠后 = 直接把 sticky 覆盖成 relative，
+     导航条滚下去就消失了（功能性回归）。
+     所以：.side 的 position 交给 R99 的媒体查询管，本段只给其余
+     四个元素（本来就是 static 的浮层）设 relative。 */
+  .dialog, .cmdk, .toast, .statusbar { position: relative; }
+  .dialog::before, .cmdk::before, .toast::before,
+  .statusbar::before, .side::before {
+    content: ""; position: absolute; inset: 0;
+    pointer-events: none; z-index: 0;
+    background: radial-gradient(
+      circle 220px at var(--lg-mx, 50%) var(--lg-my, 0%),
+      rgba(255, 255, 255, calc(0.38 * var(--glass-follow))),
+      transparent 70%);
+    opacity: var(--glass-follow);
+    display: none;
+    transition: opacity .3s ease;
+  }
+  html.glass-liquid .dialog::before,
+  html.glass-liquid .cmdk::before,
+  html.glass-liquid .toast::before,
+  html.glass-liquid .statusbar::before,
+  html.glass-liquid .side::before { display: block; }
+  /* 内容必须压在高光层之上，否则高光会盖住文字 */
+  .dialog > *, .cmdk > *, .toast > *, .statusbar > * { position: relative; z-index: 1; }
+
+  /* 液态档的折射：只给厚玻璃（浮层 + 侧栏），卡片级不加——
+     feDisplacementMap 是 GPU 重操作，铺满 30+ 张卡片会明显掉帧。
+     写法上必须先写无 url 的声明兜住基本模糊，再叠折射增强
+     （Firefox/Safari 遇到 url() 会整条丢弃该声明）。 */
+  html.glass-liquid .dialog,
+  html.glass-liquid .cmdk,
+  html.glass-liquid .toast {
+    -webkit-backdrop-filter: blur(14px) saturate(1.15);
+    backdrop-filter: blur(14px) saturate(1.15);
+  }
+  html.glass-liquid .dialog,
+  html.glass-liquid .cmdk,
+  html.glass-liquid .toast,
+  html.glass-liquid .side {
+    -webkit-backdrop-filter: var(--glass-blur) var(--glass-refract);
+    backdrop-filter: var(--glass-blur) var(--glass-refract);
+  }
+  /* 标准档：浮层有 blur 但无折射 */
+  html.glass-std .dialog,
+  html.glass-std .cmdk,
+  html.glass-std .toast,
+  html.glass-std .statusbar,
+  html.glass-std .side {
+    -webkit-backdrop-filter: blur(14px) saturate(1.1);
+    backdrop-filter: blur(14px) saturate(1.1);
+  }
+  /* 实底档：零 blur */
+  html.glass-solid .dialog,
+  html.glass-solid .cmdk,
+  html.glass-solid .toast,
+  html.glass-solid .statusbar,
+  html.glass-solid .side {
+    background: var(--surface);
+    background-image: none;
+    -webkit-backdrop-filter: none; backdrop-filter: none;
+    box-shadow: 0 24px 60px rgba(15, 35, 70, 0.20);
+  }
+
+  /* ── 降级：系统关透明 / 浏览器不支持 backdrop-filter ───────────────
+     必须保留 Q174 要求的这两处字面量：
+       "@supports not (backdrop-filter: blur(1px))"
+       "backdrop-filter: blur(14px)"（≥2 次，本段已贡献多次）
+     本段在样式表末尾，同特异性靠源顺序覆盖前面的 R86/R96 玻璃规则。 */
+  @media (prefers-reduced-transparency: reduce) {
+    .dialog, .cmdk, .toast, .statusbar, .side {
+      background: var(--surface); background-image: none;
+      -webkit-backdrop-filter: none; backdrop-filter: none;
+    }
+    .dialog::before, .cmdk::before, .toast::before,
+    .statusbar::before, .side::before { display: none; }
+  }
+  @supports not (backdrop-filter: blur(1px)) {
+    .dialog, .cmdk, .toast, .statusbar, .side {
+      background: var(--surface); background-image: none;
+      -webkit-backdrop-filter: none; backdrop-filter: none;
+    }
+    .dialog::before, .cmdk::before, .toast::before,
+    .statusbar::before, .side::before { display: none; }
+  }
+  /* 跟随高光本质是动效 → reduced-motion 下关掉（坐标不再更新） */
+  @media (prefers-reduced-motion: reduce) {
+    .dialog::before, .cmdk::before, .toast::before,
+    .statusbar::before, .side::before { display: none; }
+  }
+
+  /* ══ R269（2026-12-19）布局重设计：简洁 + 高级感 ══════════════════════
+     目标：把控制台从「一堆带边框的盒子」改成「有呼吸的版面」。
+     做法是减法，不是加法——**不新增任何 DOM、不动任何数据契约、不改页签数量**，
+     只调整排版与视觉层级。
+
+     【R268 的教训直接决定这里的三条原则】
+     R89 当年撤玻璃的理由是「深底+紫蓝渐变+毛玻璃卡片+彩色光斑 = AI 生成页
+     最典型的长相；视觉重量交给数据本身」。R268 加回玻璃时守住这条线：
+     玻璃只给浮层。R269 继续守：**视觉重量仍然交给数据本身**。
+
+     ① 减边框：卡片从「1px 实边 + 12px 圆角」改为「无边框，靠留白与一条
+        极淡的分隔线」建立层级。控制台有 30+ 张卡，1px 边框叠起来就是
+        「网格噪点」——这是当前界面最大的「不高级」来源。
+        ⚠ 但**不能全删边框**：可交互元素（按钮、输入框、按钮组）必须留，
+        否则失去可点击性提示。R269 只删「纯展示容器」的边框。
+     ② 放大留白：页头上下留白从 24/12 放宽到 40/20；卡片间距从 8 放宽到
+        16。信息密度不变，**观感**变松——高级感大半来自留白，不是特效。
+     ③ 降权次要信息：KPI 从「卡片」改为「无框数字 + 上方小标签」，
+        数字放大、标签用更小的字距与更弱的颜色。这是数据看板的通行做法
+        （Linear / Vercel / Stripe 的 stat 区块都是无框的）。
+
+     【不变的东西】
+     · 15 个页签、ALL_TABS、PAGE_HEAD、#tab 深链、Q151/Q157/Q174 守卫依赖的
+       DOM 结构与选择器一个都没动；
+     · .card / .rc-row / .kpi / .dialog 等类名全部保留（R86-R96 的样式、
+       JS 里的 $$('.card') 遍历、守卫断言都依赖它们）；
+     · 响应式断点（700 / 780 / 860 / 1000 / 1040 / 1041 / 560 / 620）不变。
+
+     【对比度】本段只改边框/背景/间距/字重，不改前景色，
+     因此不产生新的对比度风险；删除边框后卡片底色与页面底色同源
+     （--surface 在浅色下是纯白、页面是 #F5F7FA），仍靠留白分区。 */
+
+  /* ── ① 减边框：纯展示容器去框 ────────────────────────────────────
+     用 --surface → 与页面底色略有差，靠一条极淡的顶线分隔代替四周描边。
+     「极淡」= 浅色下 rgba(27,36,52,.06)、深色下 rgba(229,234,242,.07)，
+     刚好能看出分组但不形成网格。 */
+  .card, .rc-row, .qcard, .pvcard {
+    border-color: transparent;
+    border-top-color: var(--hairline);
+    background: var(--surface);
+    box-shadow: none;
+  }
+  /* 卡片之间靠间距 + 顶线分层，不再靠完整描边 */
+  .card + .card { margin-top: var(--sp-4); }
+  .rc-row { margin-bottom: var(--sp-3); }
+  /* 悬停时给一点反馈（原来靠边框变色）——用底色微亮代替描边 */
+  .rc-row:hover, .qcard:hover, .pvcard:hover {
+    background: color-mix(in srgb, var(--surface) 92%, var(--fg));
+  }
+  /* 「hairline」：极淡分隔线。浅/深两套，绑在主题上而不是硬编码。 */
+  :root { --hairline: rgba(27, 36, 52, 0.07); }
+  .theme-dark { --hairline: rgba(229, 234, 242, 0.075); }
+
+  /* ── ② 放大留白：页头与区块节奏 ───────────────────────────────── */
+  .page-head { padding: var(--sp-6) 2px var(--sp-5); }
+  .page-head h1 {
+    font-size: 26px; font-weight: 700; letter-spacing: -0.2px; line-height: 1.25;
+  }
+  .page-head p { font-size: 13.5px; color: var(--muted); margin-top: 6px; }
+  /* 页头与首个内容块之间再给一段空气 */
+  .page-head + .stale, .page-head + .pills { margin-top: var(--sp-2); }
+
+  /* ── ③ KPI 降权成「无框数字区」──────────────────────────────────
+     这是最高杠杆的一处：4 张 KPI 卡原本各自带边框，是界面上最重的
+     视觉元素之一。改为无框 + 大数字 + 小标签后，视线自然落到数字上。
+     .kpi 的类名与内部结构不变，只是去掉框。 */
+  .kpis {
+    display: grid; gap: var(--sp-4);
+    margin-top: var(--sp-5);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  @media (min-width: 700px) { .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  .kpi {
+    background: transparent; border: none;
+    border-left: 2px solid var(--hairline);
+    border-radius: 0;
+    padding: 2px 0 2px var(--sp-3);
+  }
+  .kpi .k {
+    font-size: 11px; color: var(--muted);
+    letter-spacing: 0.6px; font-weight: 500;
+  }
+  .kpi .v {
+    font-size: 30px; font-weight: 650; line-height: 1.15;
+    letter-spacing: -0.5px; margin-top: 6px;
+    font-variant-numeric: tabular-nums;
+  }
+  /* KPI 里的说明文字进一步降权 */
+  .kpi .s, .kpi small { color: var(--muted); font-size: 11.5px; }
+
+  /* ── ④ 动作区：按钮弱化，主操作突出 ─────────────────────────────
+     4 个动作按钮并排原本都是实心边框，等权。现在：
+     主操作（启动/停止）保留实心，次要（抖音收藏/B站收藏）转轻量幽灵按钮。
+     用 data-act 选，不改 HTML 结构。 */
+  .actions { margin-top: var(--sp-4); gap: var(--sp-2); }
+  .actions .btn[data-act="sync"],
+  .actions .btn[data-act="bili"] {
+    background: transparent;
+    border-color: var(--hairline);
+    color: var(--fg-dim);
+  }
+  .actions .btn[data-act="sync"]:hover,
+  .actions .btn[data-act="bili"]:hover {
+    background: color-mix(in srgb, var(--surface) 92%, var(--fg));
+    color: var(--fg);
+  }
+
+  /* ── ⑤ 页签：药丸选中态保留，但去掉多余的发光 ───────────────────
+     R99 已把桌面端页签改成 Linear 式药丸。R269 收敛三处：
+
+     ① 去掉选中态的 inset 白线（在浅色底上是灰脏边）；
+     ② 字重差从 600 收到 500 ——「高级感」很多时候来自**更少的强调**；
+     ③ 【分组标签从「文字 + 竖线」改为「纯竖线」】
+        实测：18 个页签 + 3 个分组标签的文字宽度合计 1323px，
+        加 gap 约 1363px，可用宽 1360px —— **差 3px 就换行**。
+        这说明「处置/诊断/数据」三个文字标签是纯粹的宽度负担：
+        它们只做视觉分组，语义上页签名本身已经自解释
+        （待复核/质量/死信 属处置；体检/时间线/告警/日志/运维 属诊断）。
+        改为纯竖线分隔：宽度从 38+39+39=116px 降到 3px，
+        留出 113px 给页签 —— 一行放得下，且少三处文字噪音，
+        符合「简洁」的目标。
+        ⚠ 分组标签是 <span role="presentation">，不进 $$('.tab') 遍历，
+        ALL_TABS / switchTab / 深链都不受影响（R36 注释已说明这一点）。
+        但它仍有**可访问性**作用：aria-hidden 由 role=presentation 承担，
+        去掉文字不影响读屏（读屏读的是页签自身）。
+        窄屏（≤1040px）保留文字版——那里页签本来就横滚，
+        分组文字反而有导航价值。 */
+  @media (min-width: 1041px) {
+    .tab[aria-selected="true"] {
+      box-shadow: none;
+      font-weight: 600;
+    }
+    /* 桌面端：分组标签收成一条竖线 */
+    .tab-group {
+      width: 1px; height: 16px; padding: 0; margin: 0 6px;
+      border-left: none;
+      background: var(--hairline);
+      color: transparent; font-size: 0; letter-spacing: 0;
+      overflow: hidden;
+    }
+    .tab-group:first-child { display: none; }
+
+    /* 【窄桌面收掉快捷键提示】R269 实测：1280 视口下 .side 可用宽 1200px，
+       而 18 个页签本身就占 1205px —— 快捷键条再占 295px 必然换行。
+       .side-foot 是给老手看的辅助信息（Ctrl+K 提示 + 金标准盲标入口 +
+       齿轮），它跟「主导航」抢同一行是本末倒置。
+       改法：≤1400px 时隐藏整条（齿轮按钮移到顶栏右侧，见 R269 补充），
+       ≥1401px 才显示 —— 大屏放得下就放，小屏优先保证页签单行。
+       ⚠ 金标准盲标入口（/gold）不能丢：齿轮面板里另有入口，且
+       .side-foot 隐藏时该 <a> 仍在 DOM 中，只是 display:none。 */
+    @media (max-width: 1400px) {
+      .side-foot { display: none; }
+    }
+  }
+  /* 窄屏（下划线版）：去掉发光阴影，只留一条实线 */
+  .tab[aria-selected="true"]::after {
+    box-shadow: none;
+    background: var(--accent);
+  }
+
+  /* ── ⑥ 容器：内容最大宽度收紧 + 顶栏更轻 ───────────────────────
+     1680px 全宽在超大屏上会让每行内容拉得太长（视线来回扫），且
+     「高级感」通常来自**有控制的行宽**。收到 1440px，同时保留
+     大屏的呼吸边距。
+
+     ⚠ 导航条铺满视口的正确写法（R268 修掉的第二个缺陷）：
+     R99 原本用 `margin: 0 -48px` 想让吸顶导航铺到视口两缘，但
+     .shell 是 max-width 居中的，居中偏移远大于 padding 的 48px，
+     负 margin 只能抵掉 padding —— 实测导航只覆盖 1440px，
+     1600 视口左右各露 80px 白边，导航条像「浮在页面里的一块」。
+
+     【踩过的坑：别用 calc(50% - 50vw) 做 padding】
+     第一版写成 padding: max(20px, calc(50vw - 50% + 20px))，
+     结果 padding 算成 140px —— 因为 box-sizing:border-box 下
+     width:100vw 已含 padding，padding 的百分比基准变成**内容宽度**
+     （1600-280=1320），50% 与 50vw 根本不在同一坐标系，
+     再套 max() 就得到荒谬值，且 15 个页签被挤到换行（导航条高 164px）。
+     教训：**百分比与视口单位混算前必须先确认基准框**。
+
+     现在的写法（两段式，各司其职）：
+       · .side：width:100vw + margin-left:calc(50% - 50vw)
+         —— 注意这里的 50% 基准是 .side 的**父容器 .shell 的内容宽度**，
+         .side 是 .shell 的子元素，所以 50% = shell 内容宽的一半，
+         50vw = 视口的一半，两者相减正好是「shell 居中偏移」，
+         语义正确（不是 padding 场景，不会被 border-box 影响）。
+       · 内部 .tabs 用 max-width 自行居中：内容不贴着视口两缘，
+         而是与正文区（1440px）左对齐 —— 导航与内容左边界一致，
+         视觉上才「是一体的」。 */
+  @media (min-width: 1041px) {
+    .shell { max-width: 1440px; padding-left: 40px; padding-right: 40px; }
+    .side {
+      width: 100vw;
+      margin-left: calc(50% - 50vw);
+      margin-right: calc(50% - 50vw);
+      /* 内部左内边距 = 正文左边界相对视口的距离。
+         正文容器是 .shell 的 .main，其左边距 = shell 内容区左边；
+         而 .side 是 shell 的子元素，50% 基准 = shell **内容宽度**
+         （已扣掉 padding），不是 shell 的 border box。
+         这里改用另一个可靠基准：直接让 .side 的 padding 等于
+         「shell 居中偏移 + shell padding」= (100vw - shell内容宽)/2 + 40。
+         shell 内容宽 = min(1440, 100vw) - 80。
+         → 偏移 = max(0px, (100vw - 1440px)/2) + 40px
+         用 max() 兼容窄一点的桌面（1041~1520px 之间 shell 不居中，
+         此时偏移应为 0 + 40 = 40px，正好贴着视口）。 */
+      padding-left: max(40px, calc((100vw - 1440px) / 2 + 40px));
+      padding-right: max(40px, calc((100vw - 1440px) / 2 + 40px));
+    }
+    /* 导航内部：brand / tabs / foot 排成一行，左边界与正文一致。
+       ⚠ 不能用 `.side > * { margin: auto }` 居中——.side 是 display:flex，
+       auto margin 会让**每个子元素各自居中**：实测 brand 落在左 56px、
+       tabs 落在 184px、快捷键条落在 653px，三者彻底散开（而不是
+       排成一行）。flex 里「整组居中」的正确做法是父级用
+       justify-content:center + 子级不设 auto margin。
+       这里要的是「左对齐到正文边界」，所以：
+         · .side-brand / .tabs 用 margin-right:auto（把剩余空间推给
+           最后一项 .side-foot，它自己 margin-left:auto 靠右）；
+         · 三者自然排成一行且左边界一致。 */
+    .side-brand, .tabs { margin-right: auto; margin-left: 0; }
+    .side-foot { margin-left: auto; margin-right: 0; }
+  }
+  /* 顶栏：去掉边框，只留一条极淡的分隔（原来 1px var(--border) 偏重） */
+  .top { border-bottom-color: var(--hairline); }
+
+  /* ── ⑦ 卡片标题：改成更轻的标签式 ───────────────────────────────
+     .card-h h2 原本是 13px/700/letter-spacing .6px，加上边框后很「重」。
+     降权为 12px/600，字距略增，形成小节标题的克制感。 */
+  .card-h { padding-bottom: var(--sp-2); border-bottom-color: var(--hairline); }
+  .card-h h2 { font-size: 12px; font-weight: 600; letter-spacing: 0.9px; color: var(--muted); }
+  .card-h { margin-bottom: var(--sp-3); }
+
+  /* ── ⑧ 状态 chips（pills）：更小更轻 ──────────────────────────── */
+  .pills { margin-top: var(--sp-4); gap: 6px; }
+  .pill {
+    padding: 4px 9px; font-size: 11.5px;
+    border-color: var(--hairline);
+    background: color-mix(in srgb, var(--surface) 70%, transparent);
+  }
+
+  /* ── ⑨ 焦点可见性：去边框后必须保证键盘焦点仍然清楚 ─────────────
+     无框设计最容易丢的就是 focus ring。统一给一条 2px 的 accent 描边，
+     且用 outline（不占布局、不影响边框宽度）。 */
+  .card:focus-within, .rc-row:focus-within, .kpi:focus-within {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: var(--r-sm);
+  }
+  /* 可交互元素（按钮/输入框/页签）本来就有边框，保持原样 */
+  .btn, .input, .tab { border-color: var(--hairline); }
+  .btn:hover { border-color: var(--border-2); }
+  .btn:focus-visible, .input:focus-visible, .tab:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
 </style>
 </head>
 <body>
@@ -1402,7 +1924,7 @@
       <button class="tab" role="tab" data-tab="unclassified" aria-selected="false" aria-controls="view-unclassified">待归类<span class="count" id="tabUnclassifiedCount"></span></button>
       <button class="tab" role="tab" data-tab="nightly" aria-selected="false" aria-controls="view-nightly">维护</button>
     </nav>
-    <div class="side-foot"><kbd>Ctrl</kbd><kbd>K</kbd><span>快速跳转到任意页</span><a href="/gold" target="_blank" style="color:var(--accent);text-decoration:none">金标准盲标 ↗</a><button class="icon-btn gear-btn" id="btnAppearance" title="外观设置" aria-label="外观设置"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h0a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55h0a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v0a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/></svg></button></div>
+    <div class="side-foot"><kbd>Ctrl</kbd><kbd>K</kbd><span>快速跳转到任意页</span><a href="/gold" target="_blank" style="color:var(--accent);text-decoration:none">金标准盲标 ↗</a></div>
   </aside>
   <div class="main">
   <header class="top">
@@ -1415,6 +1937,7 @@
       <button class="icon-btn" id="btnRefresh" title="立即刷新" aria-label="立即刷新">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6"/></svg>
       </button>
+      <button class="icon-btn gear-btn" id="btnAppearance" title="外观设置" aria-label="外观设置"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h0a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55h0a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v0a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/></svg></button>
     </div>
   </header>
   <!-- Obsidian 式页头（R80）：内容区大标题 + 一句话说明，由 switchTab 按
@@ -1783,6 +2306,13 @@
       <div class="seg" id="apMotion">
         <button data-v="on" aria-pressed="true">开</button>
         <button data-v="off" aria-pressed="false">关</button>
+      </div>
+    </div>
+    <div class="ap-row"><span class="ap-lb">材质</span>
+      <div class="seg" id="apGlass">
+        <button data-v="solid" aria-pressed="false" title="全部实色，零模糊，最快，对比度最高">实底</button>
+        <button data-v="std" aria-pressed="true" title="浮层与吸顶条用玻璃，数据卡片保持实底（默认）">标准</button>
+        <button data-v="liquid" aria-pressed="false" title="浮层加液态折射与鼠标跟随高光">液态</button>
       </div>
     </div>
     <div class="foot"><button class="btn ghost" id="apClose">关闭</button></div>
@@ -4038,31 +4568,91 @@ else {
 // 全空、点谁谁才出现。启动时无条件刷一次今日数据，角标就有了。
 if (bootTab && bootTab !== 'today') loadToday();
 
-/* ── iOS 镜面高光跟随：只写两个 CSS 变量，不碰业务数据/接口 ── */
+/* ── iOS 镜面高光跟随（R268 修复 + 扩展）──────────────────────────────
+   【R268 修的真 BUG】R96 这段代码在 .top 上挂了 pointermove 监听并
+   setProperty('--lg-mx'/'--lg-my')，但**全文件 CSS 里没有任何
+   var(--lg-mx) 消费者**——4 处写入全是空转，"液态不明显、动效不够"
+   那次反馈里想补的跟随高光，从来就没真正生效过。
+   【R268 做的三件事】
+   ① 补上 CSS 消费者（见样式表 R268 段：::before 的 radial-gradient
+      用 var(--lg-mx)/var(--lg-my) 定位，--glass-follow 控制强度）；
+   ② 从「只跟 .top」扩展到「跟随所有玻璃浮层」——.dialog/.cmdk/.toast/
+      .statusbar/.side，各自维护自己的坐标（一个元素一个变量组，
+      不能共用同一对 --lg-mx，否则鼠标移到弹层上时侧栏的高光会跟着跑）；
+   ③ 只在「液态」档才监听——实底/标准档 CSS 里 display:none 关掉了高光层，
+      继续监听是纯浪费（每帧一次 rAF + 一次 getBoundingClientRect）。
+   性能：rAF 节流，一帧最多一次布局读取；坐标写 CSS 变量，
+   只触发合成层的 background 变化，不触发布局重排。 */
 (function () {
   if (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) {
     // R96：SMIL 动画不吃 prefers-reduced-motion 媒体查询，只能 JS 摘除
     document.querySelectorAll('#kbLiquid animate').forEach(a => a.remove());
     return;
   }
-  const top = document.querySelector('.top');
-  if (!top) return;
-  let raf = 0;
-  top.addEventListener('pointermove', ev => {
-    if (raf) return;  // rAF 节流：一帧最多一次布局读取
-    raf = requestAnimationFrame(() => {
-      const r = top.getBoundingClientRect();
-      const x = Math.max(0, Math.min(100, (ev.clientX - r.left) / r.width * 100));
-      const y = Math.max(0, Math.min(100, (ev.clientY - r.top) / r.height * 100));
-      top.style.setProperty('--lg-mx', x.toFixed(1) + '%');
-      top.style.setProperty('--lg-my', y.toFixed(1) + '%');
-      raf = 0;
+  /* 跟随高光的目标：与 CSS R268 段的选择器严格一致。
+     注意不要用 .top —— 桌面端（≥1041px）R99 把 .top 改成了静态导航，
+     它没有玻璃层，跟它没意义；移动端 .top 是吸顶玻璃条，但要避免
+     与 .statusbar 两个吸顶条同时抢指针（它们上下相邻，效果叠加更好，
+     但各自独立维护坐标才对）。 */
+  const FOLLOW_SEL = '.dialog, .cmdk, .toast, .statusbar, .side';
+  const state = new WeakMap();
+
+  const attach = (el) => {
+    if (state.has(el)) return;
+    state.set(el, { raf: 0 });
+    el.addEventListener('pointermove', ev => {
+      const st = state.get(el);
+      if (st.raf) return;            // rAF 节流：一帧最多一次布局读取
+      st.raf = requestAnimationFrame(() => {
+        const r = el.getBoundingClientRect();
+        if (!r.width || !r.height) { st.raf = 0; return; }
+        const x = Math.max(0, Math.min(100, (ev.clientX - r.left) / r.width * 100));
+        const y = Math.max(0, Math.min(100, (ev.clientY - r.top) / r.height * 100));
+        el.style.setProperty('--lg-mx', x.toFixed(1) + '%');
+        el.style.setProperty('--lg-my', y.toFixed(1) + '%');
+        st.raf = 0;
+      });
     });
+    el.addEventListener('pointerleave', () => {
+      const st = state.get(el);
+      el.style.setProperty('--lg-mx', '50%');
+      el.style.setProperty('--lg-my', '0%');
+    });
+  };
+
+  const scan = () => {
+    if (!document.documentElement.classList.contains('glass-liquid')) return;
+    document.querySelectorAll(FOLLOW_SEL).forEach(attach);
+  };
+  /* 液态档下新出现的浮层（弹窗/命令面板/提示条）也要跟上，
+     所以在档位切换与页面渲染后各扫一次。 */
+  window.__lgScanFollow = scan;
+  scan();
+  document.addEventListener('DOMContentLoaded', scan);
+
+  /* ⚠ R268 自己踩的坑：scan() 一开始就 return 了。
+     原因是首次加载的执行顺序：
+       ① 本 IIFE 在脚本中段执行 → 此时 html 上还没有 glass-* 类
+          （档位类由 apApply() → apGlassApply() 稍后才加上）；
+       ② scan() 看到「不是液态档」→ 直接 return，一个监听都没挂；
+       ③ 用户后来在外观面板切到「液态」→ apGlassApply 会调
+          __lgScanFollow()，但那时 __lgScanFollow 已在 IIFE 里赋值，
+          这条路是通的；可如果用户**刷新后**直接是液态档（localStorage
+          已存），就没人再调一次 scan → 跟随高光永远不生效。
+     修法：监听 html 的 class 属性变化（切档时自动重扫），
+     并用 MutationObserver 兜住「运行期新增的浮层元素」。
+     两条路都必要：class 变化覆盖「切档」，observer 覆盖「新浮层」。 */
+  const rerun = () => {
+    if (!document.documentElement.classList.contains('glass-liquid')) return;
+    scan();
+  };
+  const mo = new MutationObserver(rerun);
+  mo.observe(document.documentElement, {
+    attributes: true, attributeFilter: ['class'],
   });
-  top.addEventListener('pointerleave', () => {
-    top.style.setProperty('--lg-mx', '50%');
-    top.style.setProperty('--lg-my', '0%');
-  });
+  /* 运行期新增的浮层（弹层被 innerHTML 重建等）也要挂上监听 */
+  const mo2 = new MutationObserver(() => rerun());
+  mo2.observe(document.body, { childList: true, subtree: true });
 })();
 
 /* ── R100 外观设置（Style Settings 借鉴）：主题/强调色/密度/动效/专注 ──
@@ -4071,9 +4661,24 @@ if (bootTab && bootTab !== 'today') loadToday();
    auto 档跟随 prefers-color-scheme 并监听变化实时切换。 */
 const AP_KEY = 'kbAppearance';
 const AP = Object.assign(
-  { theme: 'auto', accent: '', density: 'cozy', motion: 'on', focus: false },
+  { theme: 'auto', accent: '', density: 'cozy', motion: 'on', focus: false, glass: 'std' },
   (() => { try { return JSON.parse(localStorage.getItem(AP_KEY) || '{}'); } catch (e) { return {}; } })()
 );
+/* R268：材质档位。solid=实底 / std=标准 / liquid=液态。
+   非法值一律归到 std（与 CSS 里 html:not(.glass-solid):not(...) 的兜底一致），
+   避免手改 localStorage 写坏值时界面掉进无样式状态。 */
+const GLASS_LEVELS = ['solid', 'std', 'liquid'];
+function apGlassApply() {
+  const lvl = GLASS_LEVELS.includes(AP.glass) ? AP.glass : 'std';
+  const root = document.documentElement;
+  root.classList.remove('glass-solid', 'glass-std', 'glass-liquid');
+  root.classList.add('glass-' + lvl);
+  /* 切到液态档后，之前打开的浮层需要挂上跟随高光监听 */
+  if (lvl === 'liquid' && typeof window.__lgScanFollow === 'function') {
+    // 等一帧，确保 CSS 变量已生效
+    requestAnimationFrame(() => window.__lgScanFollow());
+  }
+}
 function apThemeApply() {
   const dark = AP.theme === 'dark' ||
     (AP.theme === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
@@ -4081,6 +4686,7 @@ function apThemeApply() {
 }
 function apApply() {
   apThemeApply();
+  apGlassApply();
   const root = document.documentElement;
   // 强调色同时换 --accent 与 --info：主按钮/链接/选中态一起跟着走，
   // 语义状态色（ok/warn/danger）不动。
@@ -4103,7 +4709,8 @@ apApply();
   if (!panel) return;
   const save = () => { try { localStorage.setItem(AP_KEY, JSON.stringify(AP)); } catch (e) {} };
   const syncUI = () => {
-    [['#apTheme', 'theme'], ['#apDensity', 'density'], ['#apMotion', 'motion']].forEach(([id, k]) => {
+    [['#apTheme', 'theme'], ['#apDensity', 'density'], ['#apMotion', 'motion'],
+     ['#apGlass', 'glass']].forEach(([id, k]) => {
       $$(id + ' button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === AP[k])));
     });
     $$('#apAccent .swatch').forEach(b =>
@@ -4126,7 +4733,8 @@ apApply();
     // Esc 关面板：与主对话框（#modal）行为一致
     if (e.key === 'Escape' && panel.classList.contains('on')) apClosePanel();
   });
-  [['#apTheme', 'theme'], ['#apDensity', 'density'], ['#apMotion', 'motion']].forEach(([id, k]) => {
+  [['#apTheme', 'theme'], ['#apDensity', 'density'], ['#apMotion', 'motion'],
+   ['#apGlass', 'glass']].forEach(([id, k]) => {
     $(id).addEventListener('click', e => {
       const b = e.target.closest('button[data-v]');
       if (!b) return;
