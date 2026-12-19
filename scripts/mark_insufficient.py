@@ -47,6 +47,7 @@ from core.evidence import build_pack, has_verifiable_body  # noqa: E402
 from core.store import (  # noqa: E402
     FAITH_STATUS_INSUFFICIENT,
     FAITH_STATUS_SUSPECT,
+    backup_database,
 )
 
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
@@ -54,20 +55,18 @@ BACKUP_DIR = ROOT / "config" / "state" / "backups"
 
 
 def backup_db() -> Path | None:
-    """备份生产库（含 WAL 一致性快照）。返回备份路径。"""
+    """备份生产库（含 WAL 一致性快照）。返回备份路径。
+
+    【R264 2026-12-19】本地备份实现已删除，改用 core.store.backup_database
+    —— 那是项目既有的单一真相源（7 个调用点都在用），且比本地副本更完善
+    （会把快照设成 journal_mode=delete，不留 -wal/-shm 侧车）。
+    此前本文件与 scripts/migrate_deadletter_dedup.py 各写一份同样的
+    backup API 样板，只差文件名标签——第三份重复实现。
+    """
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M")
     dst = BACKUP_DIR / f"catalog-{stamp}-pre-r262-insufficient.sqlite3"
-    # 用 sqlite 的 backup API 而不是 shutil.copy —— 后者在有 WAL 时会拷到
-    # 不一致的快照（主库与 -wal 不在同一时刻）。
-    src = sqlite3.connect(str(DB))
-    try:
-        out = sqlite3.connect(str(dst))
-        with out:
-            src.backup(out)
-        out.close()
-    finally:
-        src.close()
+    backup_database(DB, dst)
     return dst
 
 

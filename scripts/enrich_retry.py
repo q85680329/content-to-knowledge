@@ -38,12 +38,16 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.stdout.reconfigure(encoding="utf-8")
 
 from core import store  # noqa: E402
+from core.body_improve import (  # noqa: E402  判据与阈值单一来源（R264）
+    MIN_GAIN,
+    MIN_RATIO,
+)
+from core.body_improve import is_improvement as _is_improvement  # noqa: E402
 import enrich_wechat as ew  # noqa: E402
 
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 JINA_HOST = "r.jina.ai"
-MIN_GAIN = 100
-MIN_RATIO = 1.5
+# MIN_GAIN / MIN_RATIO 已从 core.body_improve 导入（见文件头），不再本地硬编码（R264）。
 DEFAULT_LIMIT = 30
 DEFAULT_MAX_ATTEMPTS = 8
 BACKOFF_CAP_HOURS = 72
@@ -75,9 +79,13 @@ def normalize_mp_url(url: str) -> str:
 
 
 def is_improvement(old: str, new: str) -> bool:
-    """与 R192 同阈值：新正文显著更长才覆盖。"""
-    a, b = len(old or ""), len(new or "")
-    return b >= a + MIN_GAIN and b >= a * MIN_RATIO
+    """与 R192 同阈值：新正文显著更长才覆盖。
+
+    【R264 2026-12-19】本地实现已删除，改用 core.body_improve.is_improvement
+    —— 与 scripts/refresh_wxfav_bodies.py 共用同一判据与同一组阈值
+    （此前两个文件各写一份，自检守卫 Q192/Q197 还把双写固化成标准）。
+    """
+    return _is_improvement(old, new)
 
 
 def fetch_jina(url: str, *, timeout: int = ew.DEFAULT_TIMEOUT) -> tuple[str, str]:

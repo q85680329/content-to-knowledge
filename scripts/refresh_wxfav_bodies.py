@@ -28,6 +28,11 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.stdout.reconfigure(encoding="utf-8")
 
 from core import store  # noqa: E402
+from core.body_improve import (  # noqa: E402  判据与阈值单一来源（R264）
+    MIN_GAIN,
+    MIN_RATIO,
+)
+from core.body_improve import is_improvement as _is_improvement  # noqa: E402
 import enrich_wechat as ew  # noqa: E402
 import ingest_generic as ig  # noqa: E402
 import source_adapters as sa  # noqa: E402
@@ -35,14 +40,17 @@ import source_adapters as sa  # noqa: E402
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 FAIL_MARK = "未取得文章正文"
 MIN_OLD_CHARS = 300
-MIN_GAIN = 100
-MIN_RATIO = 1.5
+# MIN_GAIN / MIN_RATIO 已从 core.body_improve 导入（见文件头），不再本地硬编码（R264）。
 
 
 def is_improvement(old: str, new: str) -> bool:
-    """新正文必须显著更长才覆盖；纯图片/验证页/摘要都过不了这关。"""
-    a, b = len(old or ""), len(new or "")
-    return b >= a + MIN_GAIN and b >= a * MIN_RATIO
+    """新正文必须显著更长才覆盖；纯图片/验证页/摘要都过不了这关。
+
+    【R264 2026-12-19】本地实现已删除，改用 core.body_improve.is_improvement
+    —— 与 scripts/enrich_retry.py 共用同一判据与同一组阈值
+    （此前两个文件各写一份 MIN_GAIN/MIN_RATIO，自检守卫还把双写固化成标准）。
+    """
+    return _is_improvement(old, new)
 
 
 def candidates(conn: sqlite3.Connection, only: set[str] | None = None) -> list[sqlite3.Row]:

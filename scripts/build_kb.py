@@ -82,7 +82,6 @@ def volume_section_label(row: dict) -> str:
     return INTENT_SECTION_CN.get(intent, intent)
 
 ROOT = Path(__file__).resolve().parents[1]
-ROWS = ROOT / "scripts" / "rows.json"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 OUT_DIR = ROOT / "ima-export"
 PLAN_FILE = OUT_DIR / "plan.json"
