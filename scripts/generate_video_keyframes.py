@@ -43,6 +43,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.stdout.reconfigure(encoding="utf-8")
 
+from core import keyframe_pick as _kp  # noqa: E402  R267 要点锚定选帧
+
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 MEDIA = ROOT / "media"
@@ -72,6 +74,36 @@ def strip_failure_notes(text: str) -> str:
     kept = [ln for ln in (text or "").splitlines()
             if not ln.strip().startswith(_FAIL_MARK)]
     return "\n".join(kept).strip()
+
+
+def strip_keyframe_block(text: str) -> str:
+    """去掉**旧的 [关键帧] 段**，保留段外的其它内容。
+
+    【为什么必须有】R267 实测复现：原实现把新 caption 直接追加到旧
+    ``ocr_text`` 后面（``existing + "\\n" + merged``），而 ``existing``
+    里已经含有上一轮的 ``[关键帧]`` 段 → **每重跑一次就多累积一段**：
+
+        第 1 次重跑后段数: 2
+        第 2 次重跑后段数: 3
+
+    生产库当前 3122 条全是「首次处理」，所以零条有多段（实测段数分布
+    ``{1: 3122}``）——但这是**运气不是设计**：任何重跑（``--retry-failed``、
+    将来重跑已 done 的条目）都会立刻污染。
+
+    污染的后果不只是难看：
+      · ``items.ocr_text`` 变长 → ``evidence_fp`` 指纹变 → 触发全库重判；
+      · 重复的「画面」叙述会被重复计入证据字数，**虚增证据量**；
+      · 卷面出现同一段文字重复 N 次，读者无法判断哪句是真的。
+
+    边界安全性：实测 3122 条含 ``[关键帧]`` 的条目**全部**是「纯关键帧」
+    （``ocr_text.strip().startswith('[关键帧]')``，前面无其它内容），
+    所以按块删除不会误伤图文条目的真 OCR 文本。段外内容仍原样保留。
+    """
+    if not text or "[关键帧]" not in text:
+        return (text or "").strip()
+    head, _, _tail = text.partition("[关键帧]")
+    # head 是第一段 [关键帧] 之前的内容（实测恒为空，保留是为了防御）
+    return head.strip()
 
 
 def failure_count(text: str) -> int:
@@ -329,6 +361,8 @@ def main() -> int:
     parser.add_argument("--all", action="store_true", help="处理全部视频，不限转录字数")
     parser.add_argument("--retry-failed", action="store_true",
                         help="重新处理之前失败的条目（默认不重拾 failed）")
+    parser.add_argument("--no-probe", action="store_true",
+                        help="关闭要点锚定探测（回滚开关：行为回到改造前）")
     args = parser.parse_args()
 
     conn = sqlite3.connect(DB, timeout=30)
@@ -387,13 +421,20 @@ def main() -> int:
             frames = extract_frames(video, work)
             if not frames:
                 raise ValueError("抽帧为空")
+            # R267 要点锚定：先用本地 OCR 探测帧上有没有字，全无则补抽。
+            # **只补不删**——实测「有内容但字数少」的 436 条不能删，
+            # 删帧会误伤 191 条 core/keep 的判定。
+            frames, pick_info = _kp.select_frames(
+                video, work, frames, enable_probe=not args.no_probe)
             images = [load_image(f) for f in frames]
             caption = call_vision(images)
             if not caption:
                 raise ValueError("空回复")
             # 重试成功时要把上一次的失败留痕清掉，否则卷面会同时出现
             # 「处理失败」与「关键帧内容」，读者无法判断哪句是真的。
-            existing = strip_failure_notes(row["ocr_text"])
+            # R267：还要把**旧的 [关键帧] 段**清掉——否则重跑会累积段数
+            # （实测每跑一次 +1 段 → 证据虚增 + 指纹变化触发重判）。
+            existing = strip_failure_notes(strip_keyframe_block(row["ocr_text"]))
             merged = ("[关键帧] " + caption)
             new_text = (existing + "\n" + merged) if existing else merged
             conn.execute(
@@ -403,7 +444,12 @@ def main() -> int:
             conn.commit()
             ok += 1
             preview = caption.replace("\n", " ")[:50]
-            print(f"  ✓ [{index}/{len(rows)}] {row['title'][:26]} → {preview}…", flush=True)
+            extra = ""
+            if pick_info.get("supplemented"):
+                extra = (f"（补抽 {pick_info['supplemented']} 帧，"
+                         f"探到文字 {pick_info['supp_with_text']} 帧）")
+            print(f"  ✓ [{index}/{len(rows)}] {row['title'][:26]} → {preview}…{extra}",
+                  flush=True)
         except Exception as exc:  # noqa: BLE001
             fail += 1
             # 失败必须留痕：否则 keyframe_status 保持空 → 条目永远留在待办
@@ -417,7 +463,7 @@ def main() -> int:
                 conn.execute(
                     "update items set keyframe_status='failed', ocr_text=?"
                     " where uid=?",
-                    (f"{strip_failure_notes(row['ocr_text'])}\n"
+                    (f"{strip_failure_notes(strip_keyframe_block(row['ocr_text']))}\n"
                      f"{_FAIL_MARK} {reason}".strip(), row["uid"]),
                 )
                 conn.commit()

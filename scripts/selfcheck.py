@@ -5616,6 +5616,62 @@ def check_r35_render(conn) -> None:
                     _audit_dup.append(f"{_sname}:{_w}")
         _audit_dup_ok = not _audit_dup
 
+        # ⑥ 要点锚定选帧必须「只补不删」（R267 新增）
+        #    core/keyframe_pick.py 的选帧结果直接决定送进 VLM 的图片 →
+        #    items.ocr_text → evidence_fp 指纹 → 全库判定。
+        #    实测：313 条仅靠画面文字过判定门槛（其中 191 条 core/keep），
+        #    若「删帧」策略误伤这批，会让好内容掉出判定。
+        #    守卫钉住三个不变量（不是钉住当前实现细节）：
+        #      ① OCR 不可用 → 完全退化为原行为（不补抽、不改帧）
+        #      ② 原帧有文字 → 不补抽
+        #      ③ 补抽也探不到文字 → 仍送原帧（探测失败不降级）
+        #
+        #    ⚠️ 判据必须用 **AST 结构**（§7.9 第 4 条：裸词匹配会误伤注释/字符串）。
+        #    第一版用 `ast.dump()` 后再裸词匹配 —— dump 返回的是语法树结构，
+        #    **不含源码文本**，"return base_frames, info" 一次都匹配不上 → 守卫恒红。
+        #    现改为：数函数体里「返回 base_frames 这个名字」的 Return 节点有几个。
+        _kp_ok = False
+        _kp_detail = "core/keyframe_pick.py 不存在"
+        _kp_path = ROOT / "core" / "keyframe_pick.py"
+        if _kp_path.is_file():
+            _kp_tree = ast.parse(_kp_path.read_text(encoding="utf-8"))
+            _sel = None
+            for _n in _kp_tree.body:
+                if isinstance(_n, ast.FunctionDef) and _n.name == "select_frames":
+                    _sel = _n
+                    break
+            if _sel is None:
+                _kp_detail = "找不到 select_frames 函数"
+            else:
+                # 数「return <base_frames>」的 Return 节点个数：
+                # ≥2 说明既有「退化路径」也有「不降级路径」都返回原帧。
+                _ret_base = 0
+                _calls_supp = 0
+                for _n in ast.walk(_sel):
+                    if isinstance(_n, ast.Return) and _n.value is not None:
+                        _v = _n.value
+                        if isinstance(_v, ast.Name) and _v.id == "base_frames":
+                            _ret_base += 1
+                        elif isinstance(_v, ast.Tuple):
+                            if any(isinstance(_e, ast.Name) and _e.id == "base_frames"
+                                   for _e in _v.elts):
+                                _ret_base += 1
+                    if isinstance(_n, ast.Call):
+                        _f = _n.func
+                        _fn = getattr(_f, "id", None) or getattr(_f, "attr", None)
+                        if _fn == "supplement_frames":
+                            _calls_supp += 1
+                # enable_probe 是**函数参数**（kwonlyargs），不是调用处 keyword
+                # ——第一版查 ast.keyword 恒为 0，改查参数表。
+                _arg_names = ([a.arg for a in _sel.args.args]
+                              + [a.arg for a in _sel.args.kwonlyargs])
+                _has_enable = "enable_probe" in _arg_names
+                # ①②③：退化返回 ≥2 处 + 有补抽调用 + 有 enable_probe 开关
+                _kp_ok = bool(_ret_base >= 2 and _calls_supp >= 1 and _has_enable)
+                _kp_detail = (f"返回原帧的分支={_ret_base} 处｜"
+                              f"补抽调用={_calls_supp} 处｜"
+                              f"enable_probe 参数={_has_enable}")
+
         _q267_ok = (
             _has_truth
             and _raw_needs_rewrite == 0
@@ -5626,6 +5682,7 @@ def check_r35_render(conn) -> None:
             and _milestone_exists
             and _ro_connect_ok
             and _audit_dup_ok
+            and _kp_ok
         )
         _q267_detail = (
             f"真相源存在={_has_truth}｜残留裸 SQL={_raw_needs_rewrite}"
@@ -5635,7 +5692,8 @@ def check_r35_render(conn) -> None:
             f"KEEP_MARKERS 已删={_keep_markers_gone}｜"
             f"备份路径只读连接={_ro_connect_ok}"
             f"{('（' + ', '.join(_ro_connect_bad[:3]) + '）') if _ro_connect_bad else ''}｜"
-            f"审计词表本地副本={_audit_dup or '无'}"
+            f"审计词表本地副本={_audit_dup or '无'}｜"
+            f"要点锚定只补不删={_kp_ok}（{_kp_detail}）"
         )
     except Exception as exc:  # noqa: BLE001
         _q267_detail = f"{type(exc).__name__}: {exc}"
