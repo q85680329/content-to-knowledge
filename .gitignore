@@ -48,6 +48,16 @@ docs/*
 # 的 USER-GUIDE.md 里的同一处路径同级。
 !docs/RUNBOOK.md
 !docs/审查禁错清单.md
+# 【R274】手机端投递的两份文档也纳入：
+#   · docs/multi-source-ingest.md —— **R200 定版方案所在处**（台账 C7 指向它），
+#     §十 = iOS 快捷指令 6 步、§十.1 = R274 公众号抓取实测。
+#     它是「手机 → 本地库」这条链路的**唯一操作手册**，不在版本控制里
+#     等于换机就丢（与 R272 修 RUNBOOK 同一类问题）。
+#   · docs/手机端入库指引.md —— 面向用户的操作卡片（公众号/截图/链接三条路）。
+# 敏感度：两份均无密钥/无个人信息，绝对路径只涉及 F:\Obsidian仓库（与
+# 已在公开仓库的 USER-GUIDE.md 同级）。
+!docs/multi-source-ingest.md
+!docs/手机端入库指引.md
 
 # ---- 一次性实验脚本（历史遗留，已无调用方）----
 _proto_fab*.py

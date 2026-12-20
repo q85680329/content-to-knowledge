@@ -43,6 +43,7 @@ import argparse
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -123,19 +124,36 @@ def extract_title(html: str) -> str:
     return ""
 
 
-def fetch_with_title(url: str, timeout: int = 60) -> tuple[str, str, str]:
-    """下载并提取，返回 (正文, 标题, 失败原因)。"""
+def fetch_with_title(url: str, timeout: int = 60, retries: int = 2) -> tuple[str, str, str]:
+    """下载并提取，返回 (正文, 标题, 失败原因)。
+
+    【为什么要重试】实测公众号页常 4~5MB（base64 内联图），
+    偶发 `IncompleteRead: 4093086 bytes read, 20110 more expected`
+    ——**连接在传输中断**，同一链接重试即完整读到（实测 4,211,893 字节）。
+    → 判为网络抖动而非链接失效，重试即可。
+    """
     if not url.lower().startswith(("http://", "https://")):
         return "", "", "只支持 http/https 链接"
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(MAX_DOWNLOAD + 1)
-            ctype = resp.headers.get("Content-Type", "")
-    except urllib.error.HTTPError as exc:
-        return "", "", f"HTTP {exc.code}"
-    except Exception as exc:  # noqa: BLE001
-        return "", "", f"{type(exc).__name__}: {exc}"
+
+    last_err = ""
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(MAX_DOWNLOAD + 1)
+                ctype = resp.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as exc:
+            return "", "", f"HTTP {exc.code}"
+        except Exception as exc:  # noqa: BLE001
+            last_err = f"{type(exc).__name__}: {exc}"
+            if attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            return "", "", last_err
+        break
+    else:  # pragma: no cover - 循环内已 return
+        return "", "", last_err
+
     if len(raw) > MAX_DOWNLOAD:
         return "", "", f"页面超过 {MAX_DOWNLOAD // 1000000}MB"
     charset = "utf-8"
