@@ -14,7 +14,18 @@
 
 【产出】
 output/audit-run-20261220.md —— 每个脚本的 rc、耗时、输出尾部、报错摘要。
+【加上 --skip 的原因】
+`ab_asr_params.py` 是跑 Whisper 模型做 A/B 参数对比的**重任务**
+（37 条样本 × 3 组参数 = 111 次推理，实测 40 分钟量级），
+每次全量重跑都会再等一轮。而 `probe_mismatch.py` 的真 BUG 已修，
+这两项需要单独验证。`--skip` 让报告能**只重跑其余脚本**并保持准确。
+
+【用法】
+    python scripts/run_all_audits.py                    # 全跑
+    python scripts/run_all_audits.py --skip ab_asr_params.py
+    python scripts/run_all_audits.py --only probe_mismatch.py
 """
+import argparse
 import subprocess
 import sys
 import time
@@ -54,11 +65,23 @@ SCRIPTS = [
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--skip", default="", help="跳过这些脚本（逗号分隔）")
+    ap.add_argument("--only", default="", help="只跑这些脚本（逗号分隔）")
+    ap.add_argument("--report", default=str(REPORT), help="报告输出路径")
+    args = ap.parse_args()
+    skip = {s.strip() for s in args.skip.split(",") if s.strip()}
+    only = {s.strip() for s in args.only.split(",") if s.strip()}
+    run_list = [s for s in SCRIPTS
+                if s not in skip and (not only or s in only)]
+
     lines = [
         "# 审计脚本端到端实跑报告（R272 · P4）",
         "",
         f"> 时间：{datetime.now().isoformat(timespec='seconds')}",
-        f"> 范围：`scripts/audit/` 下 {len(SCRIPTS)} 个脚本",
+        f"> 范围：`scripts/audit/` 下 {len(run_list)} 个脚本"
+        + (f"（--skip 跳过 {sorted(skip)}）" if skip else "")
+        + (f"（--only 指定 {sorted(only)}）" if only else ""),
         "> 方式：逐个执行，**一律不加 `--apply`**（带写逻辑的两个脚本默认 dry-run）；"
         "`ab_asr_params.py` 用子项目 venv（它要 import faster_whisper）",
         "> 安全证明：跑前跑后库指纹对账（5 张表行数 + 内容 sha256 + integrity）",
@@ -68,7 +91,7 @@ def main() -> int:
     ]
     detail = []
     n_ok = n_fail = 0
-    for i, name in enumerate(SCRIPTS, 1):
+    for i, name in enumerate(run_list, 1):
         path = AUDIT / name
         py = str(VENV_PY) if (name in NEEDS_VENV and VENV_PY.is_file()) \
             else sys.executable
@@ -96,15 +119,15 @@ def main() -> int:
 
     lines += [
         "",
-        f"**合计：{n_ok} 通过 / {n_fail} 失败 / 共 {len(SCRIPTS)} 个**",
+        f"**合计：{n_ok} 通过 / {n_fail} 失败 / 共 {len(run_list)} 个**",
         "",
         "## 各脚本输出尾部",
         "",
     ]
     lines.extend(detail)
-    REPORT.write_text("\n".join(lines), encoding="utf-8")
-    print("\n".join(lines[:6 + len(SCRIPTS) + 2]))
-    print(f"\n报告已写: {REPORT}")
+    Path(args.report).write_text("\n".join(lines), encoding="utf-8")
+    print("\n".join(lines[:6 + len(run_list) + 2]))
+    print(f"\n报告已写: {args.report}")
     return 0 if n_fail == 0 else 1
 
 
