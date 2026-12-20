@@ -153,16 +153,23 @@ def build_shortcut() -> dict:
             },
             U_NAME,
         ),
-        # 6) 存成文件：写到「快捷指令」文件夹（iCloud Drive/快捷指令/）
+        # 6) 存成文件：运行时弹文件选择器，让用户现场选一个真实存在的位置。
+        #    【2026-12-20 修复「位置不存在」】
+        #    原来 WFAskWhereToSave=False + 写死路径 "/{文件名}"（前导斜杠）：
+        #    iOS 的 Subpath 是相对「所选服务根目录」的，且当 iCloud Drive 未开启
+        #    （国内 iPhone 常见）或该路径不存在时，运行时直接报「位置不存在」。
+        #    改成 Ask=True 后由用户现场选位置（百度网盘同步目录 / 我的 iPhone），
+        #    选的位置必然存在，彻底绕开该错误；此时 destinationPath 被 iOS 忽略，
+        #    仅作为建议文件名保留（去掉前导斜杠，符合 Subpath 规范）。
         _action(
             "is.workflow.actions.documentpicker.save",
             {
                 "UUID": U_SAVE,
                 "WFInput": _attachment(_output(U_TEXT, "Text")),
-                "WFAskWhereToSave": False,
+                "WFAskWhereToSave": True,
                 "WFSaveFileOverwrite": True,
                 "WFFileDestinationPath": _token_string(
-                    f"/{PLACEHOLDER}", [(1, _output(U_NAME, "Text"))]
+                    PLACEHOLDER, [(0, _output(U_NAME, "Text"))]
                 ),
             },
             U_SAVE,
@@ -317,8 +324,14 @@ ol {{ padding-left: 20px; }} li {{ margin: 5px 0; }}
 <main>
 <h1>快捷指令「存知识库」· 微信互传导入</h1>
 <p>作用：把 iPhone 剪贴板里的<b>公众号链接</b>或<b>文字</b>写成一个 <code>.txt</code>，
-再分享到<b>百度网盘</b>的 <code>网页链接/</code> 或 <code>00-收件箱/</code> 目录；
-电脑开机后收网自动抓正文入库。</p>
+运行时会弹出<b>文件选择器</b>，你选<b>百度网盘</b>里的 <code>网页链接/</code> 或
+<code>00-收件箱/</code> 目录存进去；电脑开机后收网自动抓正文入库。</p>
+
+<div class="warn">
+<b>运行时会弹「存储」选择器</b>——这是正常的，不是出错：选<b>百度网盘</b>（第一次用要在
+「文件」App →「浏览」→ 右上「…」→「编辑」里把百度网盘开关打开），再进到
+<code>网页链接/</code> 或 <code>00-收件箱/</code> 目录，点右上角<b>「存储」</b>。
+新版修复了旧版「位置不存在」的错误：旧版写死了一个 iCloud 路径，没开 iCloud 或路径不存在就报错。</div>
 
 <div class="ok">
 <b>这个版本已经签名好了</b>——不需要 sign.shortcuty.app，也不需要 Mac。
@@ -353,7 +366,9 @@ ol {{ padding-left: 20px; }} li {{ margin: 5px 0; }}
 <ol>
 <li>「快捷指令」App → 找到「存知识库」→ 长按 → <b>添加到主屏幕</b></li>
 <li>微信文章 →「···」→<b>复制链接</b> → 回桌面点「存知识库」图标</li>
-<li>弹出分享面板 → 选<b>百度网盘</b> → 选目录：<b>链接存「网页链接」，文字存「00-收件箱」</b></li>
+<li>弹出「存储」选择器 → 选<b>百度网盘</b> → 进目录：
+<b>链接存「网页链接」，文字存「00-收件箱」</b> → 右上角「存储」</li>
+<li>随后若再弹分享面板，直接取消即可（文件已经存进网盘了）</li>
 <li>截图：直接用百度网盘 App 上传到「知识库图片」目录</li>
 </ol>
 </div>
