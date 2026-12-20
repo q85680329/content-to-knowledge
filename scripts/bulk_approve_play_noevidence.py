@@ -7,7 +7,7 @@
 `faithfulness_check.check_pack()` 要求 has_verifiable_body()（口播有效字 ≥40
 或画面文字 ≥20 或画面标签 ≥3）才判得了忠实度；乐器弹奏短视频天然没口播、
 没画面文字，于是整类被判「摘要只能由标题推测，不可核验」→ suspect →
-挤进待复核队列。实测 144 条队列里 103 条属此类，其中 80 条是吉他/弹奏类。
+挤进复核队列。实测 144 条队列里 103 条属此类，其中 80 条是吉他/弹奏类。
 用户 12-11 已拍板「弹奏类直接判进主卷，不人工核实」（form-7），本脚本把
 同一拍板补到**存量质检结论**这一层（增量由 check_pack 的免检分支负责）。
 
@@ -92,7 +92,7 @@ def main() -> int:
     rows = pick(conn)
     conn.close()
 
-    print(f"待复核队列 {before} 条；命中「证据不足 × 弹奏词面」{len(rows)} 条")
+    print(f"复核队列 {before} 条；命中「证据不足 × 弹奏词面」{len(rows)} 条")
     for r in rows[:8]:
         print(f"  {r['uid']} [{r['play_word']}] {(r['title'] or '')[:55]}")
     if len(rows) > 8:

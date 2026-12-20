@@ -474,7 +474,7 @@ def check_pack(pack: EvidencePack, summary: str) -> tuple[str, str]:
         # 【2026-12-18 用户拍板】把 12-11「弹奏类直接判进主卷，不人工核实」
         # 补到忠实度这一层。乐器弹奏短视频天然没口播、没画面文字，
         # has_verifiable_body 的 40/20/3 阈值对它必然不达标 → 整类被判
-        # suspect → 挤进待复核队列（实测 103 条「证据不足」里 80 条是这类）。
+        # suspect → 挤进复核队列（实测 103 条「证据不足」里 80 条是这类）。
         # 词面判定复用 core.performance_demo.PLAY_WORDS 单源，不另写词表；
         # 与 decision_policy ⓪ 出口同词面，但忠实度层不需要游戏门/推销门
         # （那两道门决定的是**归卷层级**，这里只决定**要不要核摘要**）。

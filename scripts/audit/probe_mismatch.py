@@ -32,5 +32,5 @@ for nid in IDS:
     ons = onscreen_only(r["ocr_text"] or "")
     print(f"  证据: 口播{sp} 画面{oc} 净画面{len(ons)} | 摘要 {r['status']}/{r['faith_status']}")
     print("  摘要:", (r["summary"] or "")[:110])
-    print("  口播前120:", (r["polished"] or r["tt"] or "-")[:120].replace("\n", " "))
+    print("  口播前120:", (r["tp"] or r["tt"] or "-")[:120].replace("\n", " "))
     print("  净画面前120:", ons[:120].replace("\n", " "))

@@ -75,7 +75,7 @@ def test_expected_checks_present(results):
     names = " ".join(r[0] for r in results)
     for key in (
         "uid 唯一", "四态零未分流", "进卷口径单一来源",
-        "待复核/转录质量双队列独立", "vault 真身路径正确",
+        "复核队列/转录质量双队列独立", "vault 真身路径正确",
         "vault 笔记 uid 全对齐", "概念页双链零悬空",
         "附件 wiki 引用全命中", "标题截断",
     ):

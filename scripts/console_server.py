@@ -21,7 +21,7 @@
   GET  /api/progress     实时进度快照（复用 publish_progress.build_snapshot）
   GET  /api/events       同步记录（ledger.promotions 按天汇总）
   GET  /api/alerts       告警（从 logs 里捞 ERROR / Traceback / 守护退出）
-  GET  /api/review       待复核队列（复用 upload_review_queue.fetch_suspects）
+  GET  /api/review       复核队列（复用 upload_review_queue.fetch_suspects）
   POST /api/review/decide  {uid, decision}  本机落库（复用 apply_review_decisions）
   GET  /api/log?name=&lines=   日志尾部
   POST /api/action       {action: start|stop|sync}

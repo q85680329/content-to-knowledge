@@ -11,147 +11,27 @@
   "items": [
     {
       "id": "P1",
-      "title": "15 笔宿主提交 + 3 笔子项目提交待推送",
+      "title": "子项目 3 笔提交待推送（Gitee 认证失败，宿主已推完）",
       "severity": "normal",
-      "background": "本地 main 领先 origin/main 15 个提交（宿主 GitHub content-to-knowledge），子项目领先 3 个（Gitee douyin-favorites-to-knowledge）。全部已过 selfcheck 303/0/0 与 pytest 689 passed，不推送则成果只在本机，换机/协作即丢。",
-      "evidence": "git status -sb → ahead 15；子项目 ahead 3（7118bbe / cb25e65 / 68db9b4）",
+      "background": "宿主仓库（GitHub content-to-knowledge）**20 笔已全部推送成功**（`9d2e2be..50a969a`）。子项目（Gitee douyin-favorites-to-knowledge）**3 笔推送失败**：报错 `remote: [session-xxx] Username for 'https: Incorrect username or password (access token)`。已核实：本机**无 SSH key**（~/.ssh 下只有空 config 与 known_hosts）、credential manager 里**没有 Gitee 条目**、GitHub 的凭据是缓存好的（所以宿主能推）。→ 需要你提供 Gitee 凭据或先配好 SSH key。",
+      "evidence": "git push origin main（子项目）→ exit 128 / Authentication failed；git ls-remote origin main → 远端 HEAD 788b49e（本地 7118bbe，差 3 笔）；ls ~/.ssh → 无私钥；cmdkey /list → 无 gitee 条目",
       "ledger_anchor": "C11 / 6.32",
       "options": [
         {
-          "key": "push_all",
-          "label": "两个仓库都推送",
+          "key": "provide_credential",
+          "label": "我提供 Gitee 凭据（或先配 SSH key）后再推",
           "recommended": true,
-          "detail": "宿主 15 笔 + 子项目 3 笔一起推。成果落远端可追溯，git 保留历史可回退，属零风险操作（push 不改本地历史）。"
+          "detail": "两种方式任选：① 在终端执行一次 `git push` 并交互式输入 Gitee 用户名 + 私人令牌（GitHub 的做法不适用于 Gitee）；② 配 SSH key 后把 remote 改成 git@gitee.com:… 形式。凭据到位后我立即重推这 3 笔。"
         },
         {
-          "key": "push_host_only",
-          "label": "只推宿主，子项目留后",
+          "key": "keep_local",
+          "label": "暂不推，子项目 3 笔留本地",
           "recommended": false,
-          "detail": "宿主 GitHub 有备份，子项目（Gitee）暂不推。子项目 3 笔含 create_time 采集改造，会随本机易失。"
-        },
-        {
-          "key": "hold",
-          "label": "暂不推送",
-          "recommended": false,
-          "detail": "保持现状。风险：18 笔成果仅存在于本机磁盘，无冗余。"
+          "detail": "这 3 笔含 create_time 采集改造（7118bbe），只在本机 → 换机即丢；但子项目是**采集侧**，宿主已推且宿主可独立运行，短期内不影响产出。"
         }
       ],
-      "why_recommended": "18 笔提交全部已过自检与全量测试，推送是纯增量操作、git 历史可回退，不推送的真实风险（成果仅存本机）大于推送风险。",
-      "on_decide": "宿主 git push origin main；子项目 cd douyin-favorites-to-knowledge && git push origin main，然后回写台账 §6.32 F 的推送状态。"
-    },
-    {
-      "id": "P2",
-      "title": "33 个 .bak 文件占 4.17GB，其中单个 4.37GB 库备份",
-      "severity": "normal",
-      "background": "台账 C5 记的是「.bak 87 个 513M」，实测已漂移为 33 个 / 4172MB。最大单项 config/state/catalog.sqlite3.bak-pre-wps-stamp-20261215-221722 占 4.37GB，是 12-15 WPS 洗库前的整库快照，而库已在 R238 整批清空 WPS 并 VACUUM 到 0.05GB——这份 4.37GB 快照对应的是已废弃的数据形态。",
-      "evidence": "find . -name '*.bak*' -not -path './.git/*' → 33 个 4172.0MB；TOP1 = catalog.sqlite3.bak-pre-wps-stamp-20261215-221722 (4373237760 字节)",
-      "ledger_anchor": "C5",
-      "options": [
-        {
-          "key": "drop_stale_db_snapshot",
-          "label": "只删 4.37GB 那份过期整库快照，保留其余 .bak",
-          "recommended": true,
-          "detail": "该快照对应 WPS 清库前的旧数据形态，恢复它会带回已废弃的 1056 条 WPS 正文。删它不影响现存 8 份有效回滚点（台账 §〇·1 实测齐全）。"
-        },
-        {
-          "key": "drop_all_bak",
-          "label": "清空全部 33 个 .bak",
-          "recommended": false,
-          "detail": "回收约 4.17GB，但会一并清掉各轮改动的代码级备份（archive/ 下仍有同名 .bak，属另一目录不受影响）。回收最彻底，代价是失去代码级回退粒度。"
-        },
-        {
-          "key": "keep_all",
-          "label": "全部保留",
-          "recommended": false,
-          "detail": "不回收任何磁盘。代价：持续占 4.17GB，其中 4.37GB 那份永远不会被用上（对应已废弃数据形态）。"
-        }
-      ],
-      "why_recommended": "只删那份「对应已废弃数据形态」的整库快照——它既占 99% 体积、又不具备回滚价值（恢复=带回已废弃的 WPS 正文），而代码级小备份保留。精准回收 4.17GB 且不丢任何有效回滚点。",
-      "on_decide": "删除该 .bak 文件前先确认它不在 §〇·1 现存回滚点表内（实测不在）；删后跑 ls -1 config/state/backups/*.sqlite3 backups/*.sqlite3 复核 8 份齐全，并回写台账 C5 的真实数字（33 个 / 4172MB）。"
-    },
-    {
-      "id": "P3",
-      "title": "术语「待复核队列」→「复核队列」32 处未统一",
-      "severity": "low",
-      "background": "两个词指同一概念。实测全项目「待复核队列」32 处、「复核队列」185 处。台账 §6.29 F 已记此项未做，理由是批量替换会改写历史语境（部分出现在历史快照与用户提问原话里）。",
-      "evidence": "grep -ro '待复核队列' --include=*.md --include=*.py --include=*.html → 32；'复核队列' → 185",
-      "ledger_anchor": "6.29",
-      "options": [
-        {
-          "key": "code_and_live_docs",
-          "label": "只统一代码与活文档，历史快照保留原样",
-          "recommended": true,
-          "detail": "改 core/store.py、scripts/audit_guardrails.py 等活跃代码 + 当前常驻文档；archive/、output/ 快照、CHANGELOG 历史条目不动。保住历史语境，同时当前口径唯一。"
-        },
-        {
-          "key": "replace_all",
-          "label": "全项目 32 处一并替换",
-          "recommended": false,
-          "detail": "口径彻底唯一，但会把历史快照里「待复核队列剩 65 条」这类当时提问原话改写成事后叙述，破坏留档的真实性。"
-        },
-        {
-          "key": "keep_both",
-          "label": "保持现状，不动",
-          "recommended": false,
-          "detail": "零改动。代价：同一概念两种叫法并存，跨文档检索时容易漏（185:32 的比例意味着多数语境已是「复核队列」，少数「待复核队列」反而更显眼）。"
-        }
-      ],
-      "why_recommended": "口径统一的价值在「当前表述唯一」，历史快照的真实记录价值更高——只改活跃代码与常驻文档即可拿到前者，不牺牲后者。",
-      "on_decide": "先跑 grep -rn '待复核队列' --include=*.py --include=*.md 逐条确认是否属历史语境，再替换；改完加一条自检守卫防止回退。"
-    },
-    {
-      "id": "P4",
-      "title": "审计脚本 15 个从未端到端实跑",
-      "severity": "normal",
-      "background": "R270 已给 scripts/audit/ 下带判据的 11 个脚本补了 26 例单测（判据层已守住），但这 15 个脚本从未在生产库上真跑过一次——「单测通过」只证明判据函数行为符合预期，不证明脚本整体能跑通、SQL 不错、输出可读。",
-      "evidence": "ls scripts/audit/ → 15 个 .py；tests/test_audit_scripts.py 26 例；台账 §6.29 F 记 '无单测'，该状态已被 R270 更新但'端到端实跑'仍未做",
-      "ledger_anchor": "6.29",
-      "options": [
-        {
-          "key": "dry_run_all",
-          "label": "全部以只读/dry-run 方式实跑一遍",
-          "recommended": true,
-          "detail": "逐个执行并检查退出码与报告可读性。这些脚本顶层直接跑 SQL，务必先确认是只读的（不得触发写库），必要时先在库副本上跑。"
-        },
-        {
-          "key": "sample",
-          "label": "只抽跑最常用的几个",
-          "recommended": false,
-          "detail": "省时间，但剩下几个脚本的问题仍不可知，且下次仍需补全。"
-        },
-        {
-          "key": "skip",
-          "label": "暂不跑",
-          "recommended": false,
-          "detail": "零成本，但「从未实跑过」这一状态继续挂着——真要用时才发现跑不通，正是最不该发生的时机。"
-        }
-      ],
-      "why_recommended": "单测覆盖的是判据，脚本整体正确性（导入、SQL、输出）只有实跑能验；这些是只读审计工具，实跑风险低而发现问题的价值高。",
-      "on_decide": "先逐个确认脚本是否只读（查有无 INSERT/UPDATE/DELETE/commit），在库副本上实跑，产出报告并回写台账。"
-    },
-    {
-      "id": "P5",
-      "title": "vault-backups 压缩归档与 8 份回滚点：留着还是再清",
-      "severity": "low",
-      "background": "R270 已把 vault 历史快照从 1.9GB 目录压成 config/state/vault-backups-20261219.tar.gz（30.7MB），并留下 manifest（SHA256 + 还原命令）。同时现存 8 份有效回滚点（config/state/backups/ 6 份 + backups/ 2 份，每份 48.3MB）。这两类东西职责不同：归档是历史快照、回滚点是安全网。",
-      "evidence": "台账 §〇·1 实测现存 8 份回滚点；R270 报告 output/R270-vault-backups处置记录-2026-12-19.md 记 5159 文件集合/总字节/抽样 SHA256 一致",
-      "ledger_anchor": "〇·1 / 6.32",
-      "options": [
-        {
-          "key": "verify_archive_keep_backups",
-          "label": "校验归档完整性，回滚点全部保留",
-          "recommended": true,
-          "detail": "验 tar.gz 的 manifest 与 SHA256 与原目录一致，确认后不动 8 份回滚点。每份仅 48.3MB，占用可忽略，是低成本的回滚纵深。"
-        },
-        {
-          "key": "prune_old_snapshots",
-          "label": "再删几份较老的整库快照",
-          "recommended": false,
-          "detail": "每份 48.3MB，收益有限且削弱回滚纵深，不划算。"
-        }
-      ],
-      "why_recommended": "回滚点与历史归档是两类东西：前者是安全网（每份仅 48.3MB，成本可忽略），后者已压缩归档完毕。真正该清的大头是 P2 那份 4.37GB 异常快照，不在这里。",
-      "on_decide": "跑 tar -tzf 校验归档清单与 SHA256，确认覆盖完整即收口，不动回滚点。"
+      "why_recommended": "宿主的成果已落远端，子项目这 3 笔是同一批工作的另一半；凭据是**唯一**的阻塞点，配置一次就永久可用。",
+      "on_decide": "凭据到位后：cd douyin-favorites-to-knowledge && git push origin main，然后回写台账 §八 本行状态。"
     },
     {
       "id": "P6",
@@ -182,84 +62,6 @@
       ],
       "why_recommended": "这 5 条含多份高复用提示词素材，且是唯一你本人动手才能推进的项；其余选项一旦判 drop 就永久丢弃。",
       "on_decide": "按 R197b 指引你把正文放入收件箱；我这边负责盯收件箱入库并重判四态，然后回写台账 B2 与 §6.4 对应行。"
-    },
-    {
-      "id": "P7",
-      "title": "docs/审查禁错清单.md 未纳入 git 跟踪",
-      "severity": "low",
-      "background": "实测 .gitignore 的 docs/* 只白名单了 USER-GUIDE.md 与未闭环与计划总表.md，禁错清单不在版本控制内——git clean、换机、重新克隆都会丢。内容本身已制度化并被 scripts/audit_guardrails.py 消费，但载体没有备份。",
-      "evidence": "git check-ignore -v docs/审查禁错清单.md → .gitignore:37 docs/* 命中",
-      "ledger_anchor": "C12",
-      "options": [
-        {
-          "key": "whitelist",
-          "label": "在 .gitignore 白名单加一行，纳入版本控制",
-          "recommended": true,
-          "detail": "一行改动、可逆（删掉那行即退回）。把「踩过的坑」从个人机器迁到项目资产，避免下一台机器重踩。"
-        },
-        {
-          "key": "keep_local",
-          "label": "保持本地，不纳入版本控制",
-          "recommended": false,
-          "detail": "内容仍被 audit_guardrails.py 消费，功能不受影响；但换机即丢，且与「内容已制度化」的定位不自洽。"
-        }
-      ],
-      "why_recommended": "一行可逆的白名单改动，把制度化内容的载体纳入备份，收益明确、风险近零。",
-      "on_decide": "在 .gitignore 的 docs/* 白名单区加 !docs/审查禁错清单.md，然后 git add 该文件并提交。"
-    },
-    {
-      "id": "P8",
-      "title": "人工复核队列 10 条 + 转录质量栏 24 条，等你逐条过",
-      "severity": "normal",
-      "background": "实测当前 faith_status='suspect' 10 条（人工复核队列）、halluc_status='suspect' 24 条（转录质量栏）。两栏已在 R240 拆分独立计数。忠实度那 10 条属证据不足型，真违规只有少数；转录质量 24 条多为 ASR 卡带等真实检测信号。这些必须你过目判定，机器不能替你决定「保留还是排除」。",
-      "evidence": "sqlite: faith_status='suspect' → 10；halluc_status='suspect' → 24（2026-12-19 22:50 实测）",
-      "ledger_anchor": "6.7",
-      "options": [
-        {
-          "key": "batch_review_console",
-          "label": "我在控制台批量过一遍",
-          "recommended": true,
-          "detail": "控制台复核页支持批量四态处置，逐条看完给结论。人工终审带 HUMAN_APPROVE 标记，机器复扫不会冲销你的裁定。"
-        },
-        {
-          "key": "auto_keep",
-          "label": "全部默认 keep，先收进来",
-          "recommended": false,
-          "detail": "不丢内容，但把真违规条目也留下——R240 实测过宽规则会让 192 条 core/keep 掉出主卷，反向同理，放太宽会让卷面掺入低质内容。"
-        }
-      ],
-      "why_recommended": "两栏合计 34 条，数量可控且都有明确证据指向；人工终审受标记保护不被机器冲销，是这批条目唯一可靠的收敛方式。",
-      "on_decide": "控制台复核页逐条过；我负责在过完后重判四态、重建卷并回写台账计数。"
-    },
-    {
-      "id": "P9",
-      "title": "docs/RUNBOOK.md 未纳入 git 跟踪，两个活跃守卫依赖它",
-      "severity": "normal",
-      "background": "实测 `git check-ignore -v docs/RUNBOOK.md` 命中 .gitignore 的 `docs/*`（只白名单了 USER-GUIDE.md 与未闭环与计划总表.md）。而 Q268（常驻文档核对戳守卫）与本轮新增的 Q273（弹窗基线数字守卫）**都以 RUNBOOK 的 Q268-FACTS 块为事实源** —— 换机 / 新克隆 / git clean 之后该文件不在，守卫会直接报红「文件不存在」或「缺事实块」。这不是文档洁癖问题，是**守卫依赖了一个不在版本控制里的文件**。同类的还有台账 C12 记的 `docs/审查禁错清单.md` 未跟踪（被 scripts/audit_guardrails.py 消费）。实测 RUNBOOK 内容安全：绝对路径 0 处、无真实敏感值（仅提到 token 文件路径而非 token 本身），与已跟踪的 USER-GUIDE 同级。",
-      "evidence": "git check-ignore -v docs/RUNBOOK.md → .gitignore:37 docs/* 命中；grep 绝对路径计数 → 0；git ls-files docs/ → 仅 USER-GUIDE.md 与未闭环与计划总表.md",
-      "ledger_anchor": "三 C12 / 〇",
-      "options": [
-        {
-          "key": "whitelist_both",
-          "label": "把 RUNBOOK 与禁错清单都纳入版本控制",
-          "recommended": true,
-          "detail": ".gitignore 的 docs/* 白名单区加两行（!docs/RUNBOOK.md、!docs/审查禁错清单.md），一行可逆（删掉即退回）。让两个依赖它们的守卫与制度化内容有载体，成果随仓库走。"
-        },
-        {
-          "key": "whitelist_runbook_only",
-          "label": "只纳入 RUNBOOK",
-          "recommended": false,
-          "detail": "解决守卫依赖问题，但禁错清单仍会随 git clean / 换机丢失（它的内容已制度化并被 audit_guardrails.py 消费，载体却没有备份）。"
-        },
-        {
-          "key": "keep_local",
-          "label": "都保持本地不跟踪",
-          "recommended": false,
-          "detail": "内容在本机完好，守卫本机也正常。代价：换机/新克隆后 Q268 与 Q273 直接报红（事实源缺失），且禁错清单这个「制度化内容」留不进仓库。"
-        }
-      ],
-      "why_recommended": "两个守卫把 RUNBOOK 当事实源，事实源却不在版本控制里 —— 这是「守卫依赖了随时会消失的输入」。实测 RUNBOOK 无绝对路径、无敏感值，与已跟踪的 USER-GUIDE 同级，纳入风险近零而收益明确（守卫不再依赖本机文件）。",
-      "on_decide": "在 .gitignore 的 docs/* 白名单区加 !docs/RUNBOOK.md 与 !docs/审查禁错清单.md，然后 git add 这两个文件并提交；之后 RUNBOOK 的 Q268-FACTS 块随仓库走，换机不会丢。"
     }
   ]
 }

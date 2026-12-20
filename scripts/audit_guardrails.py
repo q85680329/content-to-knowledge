@@ -115,7 +115,7 @@ def main() -> int:
         f"禁止用旧的 keep_status 非 drop 判据复算（与本口径不等价）",
     )
 
-    # ---------- G4 待复核队列口径唯一 ----------
+    # ---------- G4 复核队列口径唯一 ----------
     rq = conn.execute(
         f"select count(*) from items i join summaries s on s.uid=i.uid "
         f"where {store.REVIEW_PENDING_JOINED_WHERE}"
@@ -125,7 +125,7 @@ def main() -> int:
         f"where {store.TRANSCRIPT_QUALITY_JOINED_WHERE}"
     ).fetchone()[0]
     record(
-        "G4 待复核/转录质量双队列独立",
+        "G4 复核队列/转录质量双队列独立",
         "PASS",
         f"人工复核={rq}；转录质量栏={tq}；两者共用 REVIEW_PENDING_JOINED_WHERE 会串口径",
     )

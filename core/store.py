@@ -1576,7 +1576,7 @@ FAITH_STATUSES = (
     FAITH_STATUS_INSUFFICIENT,
 )
 
-# 待复核队列的**唯一** JOIN 口径（控制台 / 首页快照 / 云端上报共用）。
+# 复核队列的**唯一** JOIN 口径（控制台 / 首页快照 / 云端上报共用）。
 #
 # 2026-12-12 统一：此前控制台按 `keep_status != 'drop'` 取数，首页快照按
 # `in_volume_where()` 取数。A17 之后 keep_status 只是采集期残留（实测全库
