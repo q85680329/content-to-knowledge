@@ -47,16 +47,22 @@ def write_config(token: str, user_id: str) -> dict:
     return before, data
 
 
-def restart_obsidian() -> bool:
-    """优雅关闭再启动 Obsidian。返回是否成功发起重启。"""
-    try:
-        subprocess.run(
-            ["taskkill", "/IM", "Obsidian.exe"],
-            capture_output=True, timeout=30,
-        )
-    except Exception as e:
-        print(f"[warn] taskkill: {e}", file=sys.stderr)
-    time.sleep(3)
+def kill_obsidian() -> bool:
+    """强制结束所有 Obsidian 进程，并确认归零。"""
+    subprocess.run(["taskkill", "/F", "/IM", "Obsidian.exe"], capture_output=True, timeout=30)
+    for _ in range(10):
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq Obsidian.exe"],
+            capture_output=True, text=True, timeout=30,
+        ).stdout
+        if "Obsidian.exe" not in out:
+            return True
+        time.sleep(1)
+    print("[warn] Obsidian 进程未完全退出", file=sys.stderr)
+    return False
+
+
+def start_obsidian() -> bool:
     try:
         subprocess.Popen([str(OBSIDIAN_EXE)])
         return True
@@ -97,21 +103,33 @@ def main() -> int:
     user_id = status.get("userId", "")
     print(f"绑定成功，token 长度={len(token)}，userId={user_id}", flush=True)
 
+    # 顺序关键：先彻底结束 Obsidian（否则旧进程内存里的空 token 会在退出时覆盖文件），
+    # 再写配置，最后启动。写完后等进程稳定再核验一次，确认没被回写。
+    print("先强制结束 Obsidian...", flush=True)
+    killed = kill_obsidian()
+    print(f"  进程已归零: {'OK' if killed else '失败'}", flush=True)
+
     before, after = write_config(token, user_id)
     print(f"  配置已写：syncFolder={after['syncFolder']}, token={'已填' if after['token'] else '空'}", flush=True)
 
-    print("重启 Obsidian 让配置生效...", flush=True)
-    ok = restart_obsidian()
-    print(f"  重启发起: {'OK' if ok else '失败'}", flush=True)
+    print("启动 Obsidian 让配置生效...", flush=True)
+    ok = start_obsidian()
+    print(f"  启动发起: {'OK' if ok else '失败'}", flush=True)
     if ok:
-        time.sleep(8)
-        # 核验配置落盘
+        time.sleep(10)
+        # 核验：插件加载后不应再把 token 清空；等几秒再读一次，确认稳定
         final = json.loads(DATA_FILE.read_text(encoding="utf-8"))
         print(
             f"核验：syncFolder={final['syncFolder']}, token={'已填' if final['token'] else '空'}",
             flush=True,
         )
-    return 0 if ok else 1
+        time.sleep(5)
+        final2 = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+        print(
+            f"5秒后再核验：token={'已填' if final2['token'] else '空'}（稳定={final2['token'] == final['token']}）",
+            flush=True,
+        )
+    return 0 if (killed and ok) else 1
 
 
 if __name__ == "__main__":
