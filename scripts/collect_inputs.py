@@ -24,6 +24,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+# 【R272 修】Windows 控制台默认 GBK 编码，打印非 GBK 字符（实测：某个输入源
+# 目录名含 U+20D3 上标字母）会抛 UnicodeEncodeError **让整个收集步骤崩掉**。
+# 症状：nightly 维护「一键收网」步 rc=1，报告里是
+#   UnicodeEncodeError: 'gbk' codec can't encode character '\u20d3'
+# 而崩溃点只是 print(f"  [{e['kind']:>10}] {e['target']}") —— 打印目录名。
+# 修法与项目内其他脚本一致（apply_review_decisions.py 等）：stdout 走 UTF-8。
+# **注意**：这是纯输出编码问题，不影响收集逻辑；之前 6 次 nightly 都成功，
+# 只在扫到那个特殊目录名时才触发（所以此前一直绿灯）。
+sys.stdout.reconfigure(encoding="utf-8")
+
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config" / "config.json"
 
@@ -179,6 +189,15 @@ def main() -> int:
     ap.add_argument("--note-dir", default=str(ROOT / "generic-kb"))
     ap.add_argument("--apply", action="store_true", help="真正入库（默认只 dry-run 预览）")
     ap.add_argument("--no-enrich", action="store_true", help="跳过公众号正文自动补抓")
+    # 【R272 加】清单输出路径可指定。
+    # 【为什么】原来 manifest 路径**硬编码**为生产目录，测试用 --repo-root
+    # 隔离了输入根却没隔离清单输出 → 测试把 pytest 临时目录的路径
+    # 写进了生产的 config/state/collect-manifest-latest.json。
+    # 实测后果：那份 manifest 里留着 `...\pytest-of-Colorful\pytest-734\...`
+    # 这样的假输入源，后来被别的流程读到 → 误判「有输入源待收网」。
+    # 修法：给测试一个隔离路径，生产默认行为不变。
+    ap.add_argument("--manifest", default=None,
+                    help="清单输出路径（默认 config/state/collect-manifest-latest.json）")
     args = ap.parse_args()
 
     cfg = load_input_config(Path(args.config))
@@ -213,7 +232,9 @@ def main() -> int:
     for e in entries:
         print(f"  [{e['kind']:>10}] {e['target']}")
 
-    manifest_path = ROOT / "config" / "state" / "collect-manifest-latest.json"
+    manifest_path = (Path(args.manifest) if args.manifest
+                     else ROOT / "config" / "state" / "collect-manifest-latest.json")
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(
         json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8"
     )

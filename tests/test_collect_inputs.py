@@ -73,18 +73,29 @@ def test_main_dry_run_writes_manifest_only(tmp_path, monkeypatch, capsys):
     """默认 dry-run：只写清单，不调用入库写入（subprocess 以 dry-run 执行）。"""
     repo = tmp_path / "repo"
     _mk_export(repo, name="A-账号_收藏_x")
+    # 【R272 修】清单输出必须隔离到 tmp_path。
+    # 原来 manifest 路径硬编码在生产目录 → 测试把 pytest 临时目录的路径
+    # 写进了生产的 config/state/collect-manifest-latest.json
+    # （实测残留 `...\pytest-of-Colorful\pytest-734\...` 假输入源）。
+    manifest = tmp_path / "collect-manifest.json"
     monkeypatch.setattr(sys, "argv", [
         "collect_inputs.py", "--repo-root", str(repo),
         "--db", str(tmp_path / "cat.sqlite3"),
         "--note-dir", str(tmp_path / "notes"),
+        "--manifest", str(manifest),
     ])
     rc = ci.main()
     # rc 可能是 ingest 对空导出的报错码（3）；本测试只验证：清单已写、走了 dry-run、未动库。
     assert rc != 2
-    manifest = ROOT / "config" / "state" / "collect-manifest-latest.json"
     data = json.loads(manifest.read_text(encoding="utf-8"))
     assert data[0]["kind"] == "wechat_fav"
     assert data[0]["target"].endswith("A-账号_收藏_x")
+    # 回归守卫：测试不得写生产 manifest
+    prod = ROOT / "config" / "state" / "collect-manifest-latest.json"
+    if prod.is_file():
+        txt = prod.read_text(encoding="utf-8")
+        assert "pytest-of-" not in txt and "pytest-" not in txt, (
+            "生产 manifest 里出现 pytest 临时目录 —— 测试污染了生产状态")
 
 
 def test_discover_web_links_txt(tmp_path):

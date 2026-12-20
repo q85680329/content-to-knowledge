@@ -5831,19 +5831,32 @@ def check_q269_css_var_consumers() -> None:
     )
 
 
-_cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
-check(
-    "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",        'def _alert_level(line: str, source: str = "")' in _cs177
-    and 'source == "selfcheck.log" and line.lstrip().startswith("✓")' in _cs177
-    and '_alert_level(ln, name)' in _cs177          # 调用处必须传 source
-    and '_task_lock = threading.Lock()' in _cs177
-    and '_task_cache["epoch"] += 1' in _cs177       # invalidate 递增 epoch
-    and 'epoch = _task_cache["epoch"]' in _cs177    # 查询前快照 epoch
-    and 'if epoch == _task_cache["epoch"]:' in _cs177,  # 写回前比对
-    "selfcheck 检查项描述里带 Traceback/ERROR/告警字样（如 Q152），"
-    "旧正则把 ✓ 通过行判成 fail，每轮刷假告警淹掉真错误；"
-    "ThreadingHTTPServer 下任务缓存无锁，写操作作废后并发查询可能把旧状态写回。",
-)
+def check_q177_alert_and_task_cache() -> None:
+    """Q177：告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据。
+
+    【R272 修正：从模块级改成函数】
+    原来这条 `check(...)` 写在**模块顶层**——import selfcheck 时就执行，
+    并 `results.append(...)`。
+    于是：全量跑时它在 results 里（且是最先执行的一条），
+    但**签名缓存命中**时它会**再执行一次** → 同一项被计数两次
+    → 总项数比真跑多 1（实测 303 vs 304）→ Q268 拿它跟文档戳对账，
+    报出「文档=303 现值=304」的**假红灯**。
+    根因是「模块级副作用」——只有它一个写成模块级，其余守卫都在函数里。
+    改成函数后，缓存命中路径与真跑路径的项数完全一致。
+    """
+    _cs177 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
+    check(
+        "Q177 告警页不把自检通过行当告警 + 任务缓存作废不回写旧数据",        'def _alert_level(line: str, source: str = "")' in _cs177
+        and 'source == "selfcheck.log" and line.lstrip().startswith("✓")' in _cs177
+        and '_alert_level(ln, name)' in _cs177          # 调用处必须传 source
+        and '_task_lock = threading.Lock()' in _cs177
+        and '_task_cache["epoch"] += 1' in _cs177       # invalidate 递增 epoch
+        and 'epoch = _task_cache["epoch"]' in _cs177    # 查询前快照 epoch
+        and 'if epoch == _task_cache["epoch"]:' in _cs177,  # 写回前比对
+        "selfcheck 检查项描述里带 Traceback/ERROR/告警字样（如 Q152），"
+        "旧正则把 ✓ 通过行判成 fail，每轮刷假告警淹掉真错误；"
+        "ThreadingHTTPServer 下任务缓存无锁，写操作作废后并发查询可能把旧状态写回。",
+    )
 
 
 def check_q271_audit_scripts_covered(conn) -> None:
@@ -6514,9 +6527,29 @@ def check_nested_suite() -> None:
 CACHE_FILE = ROOT / "config" / "state" / ".selfcheck_last.json"
 _CACHE_SOURCE_DIRS = ("scripts", "core", "tests")
 
+# 【R272 修正】**文档也要进缓存签名**。
+# 起因：Q268（常驻文档核对戳）与 Q273（弹窗基线数字 ↔ 文档戳）都以
+# docs/ 下的常驻文档为事实源，但缓存签名只覆盖 scripts/core/tests 的
+# .py —— 文档改了、缓存仍命中 → 这两个守卫被跳过 → **文档戳过期不会被发现**。
+# 实测踩到的连锁：nightly 跑全量（命中缓存，0.5s）时，
+# 无条件段（Q269~Q274+Q268）又跑了一遍 → 项数被重复计数成 311 →
+# Q268 报「文档=303 现值=311」假红灯。而真正的过期戳（文档=303 vs
+# 现值=303 之外的任何变化）反而被缓存掩盖。
+# 「缓存键宁可多跑不可少跑」：文档属于事实源，事实源变了就该重跑。
+_CACHE_DOC_FILES = (
+    "docs/RUNBOOK.md",
+    "docs/USER-GUIDE.md",
+    "docs/未闭环与计划总表.md",
+    "config/pending.json",
+)
+
 
 def _code_signature() -> str:
-    """守卫依赖的源码目录内容 hash（保守：整目录进键，改任一文件即失效）。"""
+    """守卫依赖的源码目录内容 hash（保守：整目录进键，改任一文件即失效）。
+
+    【R272】额外把**常驻文档**算进签名——见 _CACHE_DOC_FILES 的说明：
+    Q268/Q273 拿文档戳对账，文档变了却复用旧缓存 = 漏检。
+    """
     h = hashlib.sha256()
     for d in _CACHE_SOURCE_DIRS:
         base = ROOT / d
@@ -6527,6 +6560,15 @@ def _code_signature() -> str:
                 continue
             h.update(str(p.relative_to(ROOT)).encode("utf-8"))
             h.update(p.read_bytes())
+    # 【R272】常驻文档进签名（见 _CACHE_DOC_FILES 注释）
+    for _rel in _CACHE_DOC_FILES:
+        _p = ROOT / _rel
+        if not _p.is_file():
+            h.update(_rel.encode("utf-8"))
+            h.update(b"<missing>")
+            continue
+        h.update(_rel.encode("utf-8"))
+        h.update(_p.read_bytes())
     return h.hexdigest()
 
 
@@ -6819,6 +6861,10 @@ def main() -> int:
             # R224 阶段 2：每组用 want() 守卫；未指定 --only 时全部 True（行为不变）。
             if want("A"):
                 print("\n[A] 口径一致性")
+                # Q177（R272 从模块级移入）：告警页与任务缓存的守卫。
+                # 放 A 组是因为它原先是模块级 check —— 也就是**所有模式都跑**
+                # （含守护每轮的 --fast），移入函数后必须保证覆盖面不变。
+                check_q177_alert_and_task_cache()
                 check_pending_alignment(conn)
             if want("B"):
                 print("\n[B] 状态机不变量")
@@ -6910,29 +6956,42 @@ def main() -> int:
         # 放在守卫组里会被 --only / 分组开关跳过，项数就不准了。
         # Q269 必须先于 Q268：Q268 用 len(results) 算本轮项数与文档基线对账，
         # 若 Q269 还没注册，戳里的 selfcheck 数就永远差 1、永远报红。
-        print("\n[Q269] 控制台 CSS 变量消费点")
-        check_q269_css_var_consumers()
-        # Q270 必须先于 Q268（同理：Q268 用 len(results) 算本轮项数对账，
-        # 若 Q270 还没注册，戳里的 selfcheck 数会少 1 → 假红灯）
-        print("\n[Q270] 内容时间字段 create_time 语义与链路")
-        check_q270_create_time_semantics(conn)
-        # Q271 同样必须先于 Q268
-        print("\n[Q271] 审计脚本判据的单测覆盖")
-        check_q271_audit_scripts_covered(conn)
-        # Q272 同样必须先于 Q268（同理：项数对账）
-        print("\n[Q272] 待拍板清单与台账双向对账")
-        check_q272_pending_sync(conn)
-        # Q273 依赖 Q268 的事实戳（RUNBOOK），但自身不参与项数计算，
-        # 同样必须先于 Q268 注册（否则戳里的 selfcheck 数会少 1）
-        print("\n[Q273] 弹窗当前基线数字与文档戳一致")
-        check_q273_pending_facts(conn)
-        # Q274 同样必须先于 Q268（同理：项数对账）
-        print("\n[Q274] 弹窗只提交用户明确动过的事项")
-        check_q274_pending_touched_semantics()
-        print("\n[Q268] 常驻文档核对戳")
-        # full_run：--fast（守护每轮跑）与 --only 分组执行时项数不同，
-        # 不能拿它们与文档里的**全量**基线对账（否则每轮假红灯）。
-        check_q268_doc_facts(conn, full_run=(not args.fast) and not only_set)
+        #
+        # 【R272 修正】缓存命中时**整段跳过**：
+        # 这一段（Q269~Q274 + Q268）的结论已经包含在缓存的 results 里
+        # （缓存是全量跑的结果，无条件守卫本来就在其中）。
+        # 原来它们在 `if cached_rows is None:` 的 if/else **之外**，
+        # 于是缓存命中时又跑了一遍 → 项数被**重复计数**：
+        #   缓存 303 条 + 无条件段 6 项 + Q268 的 +1 = 311
+        # → Q268 拿 311 与文档戳 303 对账 → **假红灯**
+        #   （实测：nightly 维护 09:21 那轮 rc=1、耗时 0.5s，
+        #    报「文档=303 现值=311」，而真跑是 303/0/0 全绿）。
+        # 「--only 不读写缓存」这条已有（部分组结论不能冒充全绿），
+        # 这里补的是同一原则的另一面：**全绿缓存里的结论不能重复计算**。
+        if cached_rows is None:
+            print("\n[Q269] 控制台 CSS 变量消费点")
+            check_q269_css_var_consumers()
+            # Q270 必须先于 Q268（同理：Q268 用 len(results) 算本轮项数对账，
+            # 若 Q270 还没注册，戳里的 selfcheck 数会少 1 → 假红灯）
+            print("\n[Q270] 内容时间字段 create_time 语义与链路")
+            check_q270_create_time_semantics(conn)
+            # Q271 同样必须先于 Q268
+            print("\n[Q271] 审计脚本判据的单测覆盖")
+            check_q271_audit_scripts_covered(conn)
+            # Q272 同样必须先于 Q268（同理：项数对账）
+            print("\n[Q272] 待拍板清单与台账双向对账")
+            check_q272_pending_sync(conn)
+            # Q273 依赖 Q268 的事实戳（RUNBOOK），但自身不参与项数计算，
+            # 同样必须先于 Q268 注册（否则戳里的 selfcheck 数会少 1）
+            print("\n[Q273] 弹窗当前基线数字与文档戳一致")
+            check_q273_pending_facts(conn)
+            # Q274 同样必须先于 Q268（同理：项数对账）
+            print("\n[Q274] 弹窗只提交用户明确动过的事项")
+            check_q274_pending_touched_semantics()
+            print("\n[Q268] 常驻文档核对戳")
+            # full_run：--fast（守护每轮跑）与 --only 分组执行时项数不同，
+            # 不能拿它们与文档里的**全量**基线对账（否则每轮假红灯）。
+            check_q268_doc_facts(conn, full_run=(not args.fast) and not only_set)
     finally:
         conn.close()
 
