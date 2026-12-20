@@ -58,6 +58,7 @@ docs/*
 # 已在公开仓库的 USER-GUIDE.md 同级）。
 !docs/multi-source-ingest.md
 !docs/手机端入库指引.md
+!docs/手机投Obsidian开源调研-20261220.md
 
 # ---- 一次性实验脚本（历史遗留，已无调用方）----
 _proto_fab*.py
