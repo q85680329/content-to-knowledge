@@ -84,6 +84,52 @@ def test_strip_boilerplate_keeps_real_content():
     assert "请不吝点赞" not in out
 
 
+def test_strip_boilerplate_handles_book_title_marks():
+    """【R273 实测】ASR 把「明镜与点点栏目」转成「《明镜》与《点点》栏目」。
+
+    书名号不在标点集里 → compact 后整句不匹配 → strip_boilerplate
+    **完全失效**（实测 hits=0、剥离后一字未动），幻觉句就这么进了卷
+    （实测 3 条 core/keep 的 polished 正文命中）。
+
+    这是同一类缺陷的**第二例**：2026-12-07 已经为中文引号补过一次，
+    这次换成书名号又漏。字符集必须能容纳各种包裹符。
+    """
+    from core.hallucination import strip_boilerplate
+
+    for variant in (
+        "请不吝点赞、订阅、转发、打赏支持《明镜》与《点点》栏目。",
+        "请不吝点赞、订阅、转发、打赏支持《明镜》与《点点》栏目",
+        "签请不吝点赞、订阅、转发、打赏支持《明镜》与《点点》栏目 MVP。",
+    ):
+        out, hits = strip_boilerplate(variant)
+        assert hits == 1, variant
+        assert "请不吝点赞" not in out, variant
+        assert "《明镜》" not in out, variant
+
+
+def test_strip_boilerplate_book_title_variant_keeps_surrounding_text():
+    """书名号变体被剥掉时，前后文一字不能动。"""
+    from core.hallucination import strip_boilerplate
+
+    text = ("今天要抱的仇，我就不可能拖明天。快意恩仇是我的个性。"
+            "签请不吝点赞、订阅、转发、打赏支持《明镜》与《点点》栏目 MVP。"
+            "这些都不在小的。")
+    out, hits = strip_boilerplate(text)
+    assert hits == 1
+    assert "今天要抱的仇，我就不可能拖明天。" in out
+    assert "这些都不在小的。" in out
+    assert "请不吝点赞" not in out
+    assert "《明镜》" not in out
+
+
+def test_compact_strips_book_title_marks():
+    """compact 必须去掉书名号，否则整句比对必然失败。"""
+    from core.hallucination import compact
+
+    assert "《" not in compact("《明镜》与《点点》")
+    assert "》" not in compact("《明镜》与《点点》")
+
+
 def test_strip_boilerplate_noop_on_normal_text():
     from core.hallucination import strip_boilerplate
 
