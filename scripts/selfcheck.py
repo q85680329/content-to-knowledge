@@ -6169,6 +6169,136 @@ def check_q274_pending_touched_semantics() -> None:
           _ok, _detail)
 
 
+def check_q275_ima_inbox_safety() -> None:
+    """Q275（R273，2026-12-20）：云端收件箱（ima 笔记本 → 本地）必须守边界。
+
+    【为什么需要这条守卫】
+    R273 为「电脑白天关机、用户想手机随时随地存进知识库」新增了
+    `scripts/pull_ima_inbox.py`：从 ima 笔记本（**云端**）拉回正文，
+    落到本地收件箱，再由**既有入库链**落库。
+    这条链路第一次让**外部云端内容**能自动进入生产库——边界必须钉死。
+
+    【三道必须守住的边界】
+    ① **不直写生产库**：拉取器只写收件箱 .md，落库交给
+       `ingest_sources.py`（它才有资格做四态判定/摘要/忠实度检查）。
+       若拉取器自己 `connect(DB)` 插条目，就绕过了整条质量流水线。
+    ② **默认 dry-run**：不加 `--apply` 不写任何文件。
+    ③ **只读远端**：ima **没有删除接口**（台账已记载）——一旦误调
+       rename/delete 就会破坏用户云端数据。故只允许 list_note + export_note。
+
+    【判据】查四件事（都是**配对关系**，不查字面量数字）：
+      ① 拉取器不直连生产库（无 store.connect / 无 sqlite3.connect 到 DB）；
+      ② 默认 dry-run（有 --apply 且 run() 里按 args.apply 分支）；
+      ③ 只读远端（出现的接口只有 list_note / export_note）；
+      ④ 守护接入点在「每轮计数之前」——否则新拉内容会因计数看不到
+         而被误判「全部加工完成」提前收工。
+    """
+    _errs: list[str] = []
+    try:
+        _pull = (ROOT / "scripts" / "pull_ima_inbox.py").read_text(
+            encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        check("Q275 云端收件箱链路的安全边界", False,
+              f"读 pull_ima_inbox.py 失败：{type(exc).__name__}: {exc}")
+        return
+
+    # ① 不直写生产库
+    if "store.connect" in _pull or "sqlite3.connect" in _pull:
+        _errs.append("拉取器直连生产库（应只写收件箱，由入库链落库）")
+    # ② 默认 dry-run
+    if '"--apply", action="store_true"' not in _pull:
+        _errs.append("缺 --apply 开关（默认必须 dry-run）")
+    if "args.apply" not in _pull:
+        _errs.append("未按 args.apply 分支（dry-run 语义失效）")
+    # ③ 只读远端：只允许两个读接口。
+    #    用 **AST 判定真实调用**，而不是字面量匹配——文档串里写
+    #    「实测 import_doc 可写」是**证据记录**，不是调用；
+    #    字面量匹配会把这类说明误判成「用了写接口」（假红灯）。
+    try:
+        import ast as _ast275
+        _tree275 = _ast275.parse(_pull)
+        # 先收集模块级常量（LIST_NOTE = "/openapi/note/v1/list_note"），
+        # 这样「通过常量传路径」也能被识别为真实调用。
+        _consts: dict[str, str] = {}
+        for _n275 in _ast275.walk(_tree275):
+            if isinstance(_n275, _ast275.Assign):
+                for _t275 in _n275.targets:
+                    if isinstance(_t275, _ast275.Name) and \
+                            isinstance(_n275.value, _ast275.Constant) and \
+                            isinstance(_n275.value.value, str):
+                        _consts[_t275.id] = _n275.value.value
+        _called275: set[str] = set()
+        for _n275 in _ast275.walk(_tree275):
+            if isinstance(_n275, _ast275.Call):
+                _f275 = _n275.func
+                _nm275 = getattr(_f275, "attr", None) or getattr(_f275, "id", None)
+                if _nm275:
+                    _called275.add(_nm275)
+                # 路径参数：字面量或模块常量
+                for _a275 in (_n275.args[:1] if _n275.args else []):
+                    _val275 = None
+                    if isinstance(_a275, _ast275.Constant) and isinstance(
+                            _a275.value, str):
+                        _val275 = _a275.value
+                    elif isinstance(_a275, _ast275.Name):
+                        _val275 = _consts.get(_a275.id)
+                    if _val275 and "/openapi/" in _val275:
+                        _called275.add(_val275.rsplit("/", 1)[-1])
+        for _bad275 in ("rename_note", "delete_note", "import_doc",
+                        "create_notebook"):
+            if _bad275 in _called275:
+                _errs.append(f"拉取器真调用了写云端接口 {_bad275}（必须只读远端）")
+        for _need275 in ("list_note", "export_note"):
+            if _need275 not in _called275:
+                _errs.append(f"未调用读接口 {_need275}")
+    except SyntaxError as exc:
+        _errs.append(f"pull_ima_inbox.py 语法错误：{exc}")
+
+    # ④ 守护接入点在计数之前
+    try:
+        import ast as _ast275d
+        _daemon = (ROOT / "scripts" / "pipeline_daemon.py").read_text(
+            encoding="utf-8")
+        # ⚠ 必须用 **AST 定位 run() 内的调用点**，不能用 find()：
+        #   `pull_ima_inbox_if_any()` 在文件里出现两次（函数定义 + 调用），
+        #   find() 命中定义处 → 无论调用点挪到哪都判「通过」（守卫失效）。
+        #   实测：把调用块真的搬到 count_pending() 之后，字面量版守卫仍报绿。
+        _tree275d = _ast275d.parse(_daemon)
+        _run275d = next((n for n in _ast275d.walk(_tree275d)
+                         if isinstance(n, _ast275d.FunctionDef)
+                         and n.name == "run"), None)
+        if _run275d is None:
+            _errs.append("守护里找不到 run()（结构变了？）")
+        else:
+            _call_line = -1
+            _count_line = -1
+            for _n275d in _ast275d.walk(_run275d):
+                if isinstance(_n275d, _ast275d.Call):
+                    _fn275d = _n275d.func
+                    _nm275d = getattr(_fn275d, "id", None) or \
+                        getattr(_fn275d, "attr", None)
+                    if _nm275d == "pull_ima_inbox_if_any":
+                        _call_line = min(_call_line if _call_line >= 0
+                                         else _n275d.lineno, _n275d.lineno)
+                    elif _nm275d == "count_pending":
+                        _count_line = min(_count_line if _count_line >= 0
+                                          else _n275d.lineno, _n275d.lineno)
+            if _call_line < 0:
+                _errs.append("守护未接入云端收件箱拉取")
+            elif _count_line < 0:
+                _errs.append("run() 里找不到 count_pending 调用（结构变了？）")
+            elif _call_line > _count_line:
+                _errs.append("拉取点在计数之后（新内容会被漏判为已收工）")
+    except Exception as exc:  # noqa: BLE001
+        _errs.append(f"读 pipeline_daemon.py 失败：{type(exc).__name__}")
+
+    _ok = not _errs
+    _detail = (f"问题={_errs or '无'}｜"
+                f"（只读远端 + 不直写库 + 默认 dry-run + 计数前接入）")
+    check("Q275 云端收件箱链路的安全边界（不直写库/只读远端/默认dry-run）",
+          _ok, _detail)
+
+
 def check_q270_create_time_semantics(conn) -> None:
     """Q270（R270，2026-12-19）：内容时间字段的语义与落库链路必须守住。
 
@@ -6997,6 +7127,9 @@ def main() -> int:
             # Q274 同样必须先于 Q268（同理：项数对账）
             print("\n[Q274] 弹窗只提交用户明确动过的事项")
             check_q274_pending_touched_semantics()
+            # Q275 同样必须先于 Q268（同理：项数对账）
+            print("\n[Q275] 云端收件箱链路的安全边界")
+            check_q275_ima_inbox_safety()
             print("\n[Q268] 常驻文档核对戳")
             # full_run：--fast（守护每轮跑）与 --only 分组执行时项数不同，
             # 不能拿它们与文档里的**全量**基线对账（否则每轮假红灯）。

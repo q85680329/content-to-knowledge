@@ -976,6 +976,41 @@ def maybe_bili_refresh() -> None:
     log(f"B站采集完成 rc={rc}（详情 logs/child-bilibili_import.log）")
 
 
+# ── 云端收件箱（ima 笔记本 → 本地，2026-12-20）──────────────────────────
+# 用户的现实约束：**电脑白天关机**，但想「手机随时随地把内容存进知识库」。
+# 手机端把内容存进 ima 笔记本（ima App / 微信小程序「ima知识库」都能存），
+# 电脑开机后这里把笔记本里的笔记拉回收件箱，再由既有入库链落库。
+#
+# 为什么用 OpenAPI 而不是 MCP：MCP 需要 WorkBuddy 注入的加密 token，
+# 守护进程读不到；OpenAPI 用 ~/.config/ima/ 下的本地凭据即可，
+# **不依赖 WorkBuddy 在跑**（实测回环：写入 → export_note → 下载命中）。
+# 为什么是「笔记本」而不是「知识库」：知识库侧在本项目里是**输出端**
+# （55 个卷投过去），且 OpenAPI 读不到它的条目正文（实测 export 全 404）。
+def pull_ima_inbox_if_any() -> int:
+    """拉取 ima 笔记本里有、而本地还没有的内容。
+
+    返回**新增条数**（0 = 没有新内容，不触发后续入库，避免每轮白跑）。
+    任何异常都抛给调用方兜住——云端不可用不该拖垮抖音主流程。
+    """
+    import pull_ima_inbox as pii  # 延迟导入：模块缺失时不影响守护启动
+
+    before = _count_inbox_files(pii.INBOX_DIR)
+    rc = call("pull_ima_inbox.py", "--apply")
+    if rc != 0:
+        log(f"  ! 云端收件箱拉取 rc={rc}（详情 logs/child-pull_ima_inbox.log）")
+        return 0
+    after = _count_inbox_files(pii.INBOX_DIR)
+    return max(0, after - before)
+
+
+def _count_inbox_files(inbox: Path) -> int:
+    """收件箱里 ima-*.md 的数量（用于判断本轮是否真有新增）。"""
+    try:
+        return sum(1 for _ in inbox.glob("ima-*.md"))
+    except OSError:
+        return 0
+
+
 def run(args: argparse.Namespace) -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -1066,6 +1101,27 @@ def run(args: argparse.Namespace) -> int:
                     log(f"待重写标记收尾 {_pruned} 条（条目已不进卷，重写无意义）")
         except Exception as _exc:  # noqa: BLE001
             log(f"⚠ 待重写标记收尾失败（不影响主流程）：{_exc}")
+
+        # R273：云端收件箱 → 本地。用户的现实约束是**电脑白天关机**，
+        # 但想「手机随时随地存进知识库」——手机把内容存进 ima 笔记本，
+        # 电脑开机后这里把它拉回收件箱，再由既有入库链接管。
+        # 为什么放在「每轮计数之前」：新拉下来的条目必须先落库，
+        # 否则本轮的待办计数看不到它们，会误判「全部加工完成」而收工。
+        # 只在**有新增**时才继续跑入库（否则每轮都白跑一次 manifest）。
+        try:
+            _pulled = pull_ima_inbox_if_any()
+            if _pulled:
+                log(f"云端收件箱：ima 笔记本新增 {_pulled} 条，已落收件箱")
+                _rc = call("collect_inputs.py")
+                if _rc == 0:
+                    _rc2 = call("ingest_sources.py",
+                                "config/state/collect-manifest-latest.json")
+                    if _rc2 != 0:
+                        log(f"⚠ 云端收件箱入库失败（rc={_rc2}），下轮再试")
+                else:
+                    log(f"⚠ 生成入库清单失败（rc={_rc}），下轮再试")
+        except Exception as _exc:  # noqa: BLE001
+            log(f"⚠ 云端收件箱拉取失败（不影响主流程）：{_exc}")
 
         to_transcribe, to_polish, to_summarize = count_pending()
         to_rewrite = count_pending_rewrite()

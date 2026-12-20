@@ -1,0 +1,69 @@
+feat: R273 手机随时随地传 → 云端收件箱（ima 笔记本通道）
+
+【用户需求】
+「我想手机随时随地传到知识库，怎么操作？我的电脑白天还要关机。」
+
+【为什么需要新链路】
+R272 的粘贴盒（scripts/paste_inbox.py）要求**电脑开着**才生效，
+撑不起「白天关机、随时随地传」这个场景。需要一条
+「手机 → 云端暂存 → 电脑开机自动入库」的链路。
+
+【四条候选通道全部实测，各有明确限制】
+| 通道 | 实测结论 | 采用 |
+|---|---|---|
+| ima 笔记本(note) | 本地凭据可读写：import_doc 写 / list_note 读列表 /
+export_note → 下载 URL → 取回正文。**回环实测通过** | ✅ |
+| ima 知识库(wiki) | 本项目里是**输出端**（55 卷投过去）；OpenAPI
+读不到其条目正文（export_note 对 wechatarticle_* 返回 404），
+只有 MCP 的 fetch_media_content 能读 | ❌ |
+| Agent Mail | 邮箱收发正常但**只有 MCP 通路**；本机无直连凭据
+（WorkBuddy 账号 token 是加密 envelope，守护进程读不到） | ❌ |
+| kdocs / 腾讯文档 | 插件已装但 kdocs_credentials.json **缺失**，
+需 developer.kdocs.cn 注册应用、审核约 2 个工作日 | ❌ |
+
+**关键取舍**：必须用 **OpenAPI 而非 MCP** —— MCP 需要 WorkBuddy 注入的
+加密 token，守护进程读不到；OpenAPI 用 ~/.config/ima/ 下的本地凭据，
+**不依赖 WorkBuddy 在跑**（电脑开机、守护起来就能拉）。
+
+【落地形态】
+- scripts/pull_ima_inbox.py（新）：读 ima 笔记本 → 落
+  F:\Obsidian仓库\00-收件箱\ima-*.md。默认 dry-run，--apply 才写。
+- scripts/verify_ima_inbox.py（新）：端到端 12 项断言（写→拉→落→
+  入库→清理），可复跑确认链路还通着。
+- scripts/pipeline_daemon.py：每轮**计数之前**接入
+  pull_ima_inbox_if_any()。
+- **落地走既有入库链**：拉取器只写收件箱 .md，入库交给
+  ingest_sources 的 obsidian 分支 —— 不自己插 SQLite，
+  避开绕开四态判定/摘要/忠实度检查。
+- 幂等：文件名含正文 sha256；config/state/ima-inbox-pulled.json
+  记 note_id + modify_time，云端改了才重拉。
+
+【三个服务端行为（实测才知道，都不是本项目的 bug）】
+1. **导出压平换行** —— export_note 与 MCP 的 fetch_note_content
+   返回的都是扁平文本。list_note 的 summary 保留换行但**被截断到
+   390 字**（1970 字长文只回 390 字）→ 不能当正文源；正文以
+   export_note 为准（实测 1911 字长文完整无截断）。
+   对入库无实质影响：摘要按语义生成，不依赖原始换行。
+2. **ima 没有删除接口**（台账早已记载）：云端笔记删不掉只能改名
+   → 拉取器**只读远端**，绝不调 rename/delete。
+3. list_note 不带 notebook_id 即列全部笔记（带上反而只返回那一个）。
+
+【新守卫 Q275 + 它自己踩过的两个坑】
+钉四道边界：① 不直写生产库 ② 默认 dry-run ③ 只读远端
+④ 守护接入点在计数之前。
+- **字面量匹配误判**：文档串里「实测 import_doc 可写」是证据记录，
+  不是调用 → 字面量版守卫报假红灯。改用 **AST 判定真实调用**
+  （并解析模块级常量，让 LIST_NOTE = "/openapi/..." 也能被认出）。
+- **find() 命中函数定义**：判据④用 find("pull_ima_inbox_if_any()")
+  会命中定义处 → 无论调用点挪到哪都报绿。实测：把调用块真的搬到
+  count_pending() 之后，守卫**仍报绿**。改用 **AST 定位 run()
+  内的调用行号**再比较，修正后同样搬移 → 准确报红。
+负向验证三项：注入直连生产库 → 报红；注入真调 import_doc → 报红；
+真实搬移接入点 → 报红。
+
+【验证】
+- verify_ima_inbox.py --apply **12 项全通过**（含真落库与清理）
+- 库**完全还原**：items 4190、四态不变、integrity ok、零残留
+- 全量 selfcheck --force **304 通过 / 0 警告 / 0 失败**
+- 全量 pytest **721 passed**（新增 tests/test_pull_ima_inbox.py 32 例）
+- 台账补 §6.37（含 F 段「手机端怎么用」操作指引）
