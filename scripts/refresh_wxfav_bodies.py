@@ -39,7 +39,12 @@ import source_adapters as sa  # noqa: E402
 
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
 FAIL_MARK = "未取得文章正文"
-MIN_OLD_CHARS = 300
+# 【R272 修正】候选阈值必须与实际补抓判据一致。
+# 原值 300 与 enrich_wechat.MIN_ENRICH_CHARS（200）不一致 → 200~300 字之间的
+# 条目会被本脚本**选中**，但 enrich_doc 内部 needs_enrich() 判为「不需要补抓」
+# → 报出误导性的「未启用」（看着像脚本没开，实际是判据不匹配）。
+# 统一成 200：候选 = 真会被补抓的那些。
+MIN_OLD_CHARS = ew.MIN_ENRICH_CHARS
 # MIN_GAIN / MIN_RATIO 已从 core.body_improve 导入（见文件头），不再本地硬编码（R264）。
 
 
@@ -76,7 +81,19 @@ def refresh_one(conn: sqlite3.Connection, row: sqlite3.Row, *, apply: bool,
     )
     new_doc, info = ew.enrich_doc(doc, pause=pause, timeout=timeout)
     if not info["ok"]:
-        return False, f"补抓失败（{info['reason'][:80]}），保留原正文"
+        # 【R272 修正】区分两种「没抓到」，别混成一句话：
+        #   · 「未启用」= enrich_doc 的**初始 reason**，实际是
+        #     needs_enrich() 判定为「不需要补抓」时的**未覆盖默认值**
+        #     （reason 没被改写，看着像"功能没开"，实际是判据不匹配）。
+        #     R272 实测：本脚本候选用 <300 字，而 needs_enrich 用 <200 字，
+        #     于是 200~300 字之间的条目被本脚本选中、又被 needs_enrich 判掉 →
+        #     报「未启用」，**误导**（看着像脚本坏了）。
+        #   · 真正的失败是抓到了页面但没正文（验证页/已删除/图片页）。
+        _reason = info.get("reason") or ""
+        if _reason == "未启用":
+            return False, ("不需补抓（正文已达 enrich 的阈值 "
+                           f"{info.get('before')} 字），保留原正文")
+        return False, f"补抓失败（{_reason[:80]}），保留原正文"
     if not is_improvement(doc.text, new_doc.text):
         return False, f"提升不足（{info['before']}→{info['after']} 字），保留原正文"
     if not apply:

@@ -3876,7 +3876,16 @@ def check_r35_render(conn) -> None:
     check(
         "Q192 存量正文刷新：默认 dry-run + 备份 + 显著提升才覆盖 + 不碰四态/ima",
         "def is_improvement" in _rf192
-        and "MIN_OLD_CHARS = 300" in _rf192
+        # 【R272 2026-12-20】候选阈值改为**跟随** enrich_wechat 的补抓阈值。
+        # 原守卫断言 `"MIN_OLD_CHARS = 300" in _rf192` —— 钉的是**当前值**，
+        # 于是「候选阈值与实际补抓判据不一致」这种缺陷反而被守卫保护着：
+        #   候选用 300 字，enrich_doc 内部 needs_enrich 用 200 字
+        #   → 200~300 字之间的条目被选中又被判掉 → 报出误导性的「未启用」。
+        # 现改为从单一来源取值，守卫断言「跟随关系」：
+        #   ① 用了 enrich_wechat 的阈值；② 本地不再写死数字。
+        # （与 R264 对 MIN_GAIN/MIN_RATIO 的改造同型：铁律 0.4 的反面案例。）
+        and "MIN_OLD_CHARS = ew.MIN_ENRICH_CHARS" in _rf192
+        and "MIN_OLD_CHARS = 300" not in _rf192
         # 【R264 2026-12-19】阈值与判据改为单一来源 core/body_improve.py，
         # 原守卫断言 `"MIN_GAIN = 100" in _rf192` 等于把「两个文件各写一份」
         # 固化成标准（铁律 0.4 的反面案例）。现在断言「从单一来源导入 +
