@@ -39,6 +39,14 @@ CONFIG_PATH = ROOT / "config" / "config.json"
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 REPORT_EXTS = {".xlsx", ".xls", ".csv"}
+# 【R274】收件箱文本的扩展名集合——**单一真相源**是 source_adapters.MD_EXTS
+# （入库侧用它过滤）。这里必须用同一份，否则会出现「入库支持 .txt 但
+# 发现阶段只认 .md」的判据不一致 → 手机端投递的纯文本静默丢失。
+try:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from source_adapters import MD_EXTS as _MD_EXTS
+except Exception:  # noqa: BLE001 兜底：与 source_adapters 当前值保持一致
+    _MD_EXTS = {".md", ".markdown", ".txt"}
 WPS_DIR_EXTS = {
     ".doc", ".docx", ".dot", ".wps", ".wpt", ".xls", ".xlsx", ".xlt", ".et", ".ett",
     ".ppt", ".pptx", ".pps", ".pot", ".dps", ".dpt", ".pdf", ".ofd", ".csv", ".tsv",
@@ -164,7 +172,15 @@ def discover_inputs(repo_root: Path, cfg: dict | None = None,
         if d is None:
             continue
         if kind == "obsidian":
-            if any(p.is_file() and p.suffix == ".md" for p in d.rglob("*.md")):
+            # 【R274 修正】判据与入库侧对齐。
+            # 原来写死 `p.suffix == ".md"`（且只扫 *.md），而入库侧
+            # `source_adapters.MD_EXTS` 接受 {".md", ".markdown", ".txt"}。
+            # → 手机端（尤其百度网盘同步空间）投递纯文本用 **.txt** 最方便
+            #   （记事本默认），但**目录永远不会被发现** → 内容静默丢失。
+            # 实测：写一个 .txt 到 00-收件箱，discover_inputs 返回空。
+            # 修法：用 MD_EXTS 同一份扩展名集合，且扫全部文件。
+            if any(p.is_file() and p.suffix.lower() in _MD_EXTS
+                   for p in d.rglob("*")):
                 entries.append({"kind": "obsidian", "target": str(d)})
         elif kind == "report":
             if _has_relevant_file(d, REPORT_EXTS):

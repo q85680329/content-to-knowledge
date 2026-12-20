@@ -407,14 +407,14 @@ frontmatter 属性（domain/no/seq/status/faith/evidence）供 Bases 筛选、�
 - **核对日期**：2026-12-19
 - **核对方式**：`python scripts/selfcheck.py --force`（全量）+ 生产库 SQL 只读对账
 - **本轮基线**：`items 4190` 条｜`selfcheck 304 通过 / 0 警告 / 0 失败`｜
-  `pytest 728 passed`｜`audit 18 PASS / 2 WARN / 0 FAIL`
+  `pytest 755 passed`｜`audit 18 PASS / 2 WARN / 0 FAIL`
 - **控制台地址**：`http://127.0.0.1:18888/`（只监听本机）
 - **Obsidian 真身**：`F:\Obsidian仓库`｜收件箱目录名 `00-收件箱`
 
 <!-- Q268-FACTS
 items=4189
 selfcheck=304
-pytest=728
+pytest=755
 daemon_port=18735
 console_port=18888
 -->

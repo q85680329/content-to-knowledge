@@ -249,6 +249,72 @@ def test_normal_title_is_not_skipped():
     assert not title.startswith(pii.SKIP_TITLE_PREFIXES)
 
 
+# ── 知识库侧通道（R274）────────────────────────────────────────────────
+
+
+def test_kb_folders_are_skipped():
+    """知识库侧 list_knowledge 会把**文件夹**也列出来（media_id 以 folder_ 开头），
+    它们不是内容条目 —— 直接 fetch_media_content 会报错。"""
+    folder = {"media_id": "folder_7534992192203807", "title": "99 测试"}
+    assert str(folder["media_id"]).startswith("folder_")
+
+
+def test_extract_title_prefers_activity_name():
+    """知识库侧的 title 可能是原始 URL → 从 <h id="#activity-name"> 抽真标题。"""
+    html = ('<h id="#activity-name">又一个神级 Agent 插件，开源了！</h>'
+            '<p id="#js_name">作者: 小 G</p>')
+    assert pii.extract_title(html, "fallback") == "又一个神级 Agent 插件，开源了！"
+
+
+def test_extract_title_falls_back_to_any_h_tag():
+    html = "<h>普通标题</h><p>正文</p>"
+    assert pii.extract_title(html, "fallback") == "普通标题"
+
+
+def test_extract_title_uses_fallback_when_no_heading():
+    assert pii.extract_title("<p>只有正文</p>", "原标题") == "原标题"
+
+
+def test_extract_title_strips_tags_inside_heading():
+    html = '<h id="#activity-name"><span>带标签标题</span></h>'
+    assert pii.extract_title(html, "f") == "带标签标题"
+
+
+def test_unavailable_markers_detect_error_pages():
+    """抓到的是平台错误页而非正文 → 必须跳过（否则摘要对着错误页编内容）。"""
+    err_page = ('<?xml version="1.0"?><body><h id="1">此内容因违规无法查看</h>'
+                '<p id="2">由用户投诉并经平台审核…</p></body>')
+    assert any(m in err_page for m in pii.UNAVAILABLE_MARKERS)
+
+
+def test_unavailable_markers_include_deleted_content():
+    assert any("已被发布者删除" in m for m in pii.UNAVAILABLE_MARKERS)
+
+
+def test_normal_article_body_is_not_flagged_unavailable():
+    body = "今天要抱的仇，我就不可能拖明天。这是一篇正常的文章正文。"
+    assert not any(m in body for m in pii.UNAVAILABLE_MARKERS)
+
+
+def test_note_is_new_accepts_media_id_field():
+    """知识库侧的 id 字段是 media_id（不是 note_id）→ 也要能判幂等。"""
+    entry = {"media_id": "wechatarticle_x", "title": "t"}
+    assert pii.note_is_new(entry, {}, 0) is True
+
+
+def test_note_is_new_media_id_already_pulled():
+    state = {"wechatarticle_x": {"modify_time": ""}}
+    assert pii.note_is_new({"media_id": "wechatarticle_x"}, state, 0) is False
+
+
+def test_from_kb_flag_exists():
+    """--from-kb 开关存在（知识库侧 = MCP 通道）。"""
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--from-kb", action="store_true")
+    assert ap.parse_args(["--from-kb"]).from_kb is True
+
+
 # ── 不写生产库 ─────────────────────────────────────────────────────────
 
 

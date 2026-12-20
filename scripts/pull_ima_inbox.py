@@ -77,6 +77,39 @@ MIN_CHARS = 30
 # 前缀是唯一可靠的识别标记（正文会被服务端压平，标题不会）。
 SKIP_TITLE_PREFIXES = ("_R273测试笔记_可删", "_测试", "_test")
 
+# 「源内容不可用」的提示语：命中说明抓到的不是正文，而是平台的错误页。
+# 实测（2026-12-20）：导入一个已违规的公众号链接 → 抓到 52 字的
+# 「此内容因违规无法查看 / 由用户投诉并经平台审核…」。
+# 这类内容入库毫无价值（还会让摘要模型对着错误页编内容），必须跳过。
+UNAVAILABLE_MARKERS = (
+    "此内容因违规无法查看",
+    "该内容已被发布者删除",
+    "此内容因违规无法查看，无法查看",
+    "该账号已屏蔽",
+    "参数错误",
+    "环境异常",
+    "内容无法查看",
+)
+
+# ima 导出的 HTML 里，真正的标题在 <h id="#activity-name">。
+# 知识库侧 list_knowledge 的 title 可能是**原始 URL**（实测：导入链接时
+# title 就是 URL 本身），入库后标题会很怪 → 从正文抽真实标题。
+_TITLE_TAG_RE = re.compile(
+    r'<h[^>]*id=["\']#activity-name["\'][^>]*>(.*?)</h>', re.S)
+_TITLE_ANY_RE = re.compile(r"<h[^>]*>(.*?)</h>", re.S)
+
+
+def extract_title(text: str, fallback: str = "") -> str:
+    """从导出正文里抽真实标题（优先 #activity-name，其次任意 <h>）。"""
+    for pat in (_TITLE_TAG_RE, _TITLE_ANY_RE):
+        m = pat.search(text or "")
+        if m:
+            t = re.sub(r"<[^>]+>", "", m.group(1)).strip()
+            t = re.sub(r"\s+", " ", t)
+            if t:
+                return t
+    return fallback
+
 # ima 接口路径（实测存在的那些；写死在这里避免每次都猜）
 LIST_NOTE = "/openapi/note/v1/list_note"
 EXPORT_NOTE = "/openapi/note/v1/export_note"
@@ -201,11 +234,16 @@ def note_is_new(note: dict, state: dict, since_ms: int) -> bool:
     """判定某条笔记是否需要拉取。
 
     条件（任一成立即算「新」）：
-      - note_id 不在本地台账里（从未拉过）；
+      - id 不在本地台账里（从未拉过）；
       - 已拉过但 modify_time 变了（云端被改过 → 重拉）；
       - 且不早于 since_ms（--since 过滤，0 = 不过滤）。
+
+    ⚠️ **两种来源的 id 字段名不同**：
+      - 笔记本侧（note）：`note_id`
+      - 知识库侧（wiki）：`media_id`
+    故这里先按 note_id 取，取不到再取 media_id。
     """
-    nid = str(note.get("note_id") or "")
+    nid = str(note.get("note_id") or note.get("media_id") or "")
     if not nid:
         return False
     try:
@@ -218,6 +256,12 @@ def note_is_new(note: dict, state: dict, since_ms: int) -> bool:
     if not prev:
         return True
     return str(prev.get("modify_time") or "") != str(note.get("modify_time") or "")
+
+
+def src_label_hint(args) -> str:
+    """来源标签（错误信息用）。"""
+    return "知识库（MCP 通道）" if getattr(args, "from_kb", False) \
+        else "笔记本（OpenAPI 通道）"
 
 
 # ---------------------------------------------------------------- 云端读取
@@ -282,6 +326,31 @@ def strip_leading_title(text: str, title: str) -> str:
     return text
 
 
+# ---------------------------------------------------------------- 知识库侧（MCP 通道）
+
+
+def fetch_kb_entries(limit: int = 50) -> list[dict]:
+    """列知识库侧条目（MCP 通道，**需要 WorkBuddy 在跑**）。
+
+    为什么要有这条通道：手机端最顺手的分享路径（微信「用其他应用打开」
+    → ima、转发给「ima知识库」联系人）落的是**知识库侧**，而 OpenAPI
+    读不到它的正文（`export_note` 对 knowledge media_id 返回
+    210005 `GetNoteContent not author`）→ 守护的笔记本通道收不到。
+
+    实测：知识库侧 `list_knowledge` 只给**元数据**（media_id / title /
+    media_type），正文必须另调 `fetch_media_content` 取。
+    """
+    import ima_mcp_client as mcp
+    from core.ima_target import kb_id
+    return mcp.list_knowledge(kb_id(), limit=limit)
+
+
+def fetch_kb_text(media_id: str) -> str:
+    """取知识库条目的正文（MCP `fetch_media_content` → HTML 片段）。"""
+    import ima_mcp_client as mcp
+    return normalize_body(mcp.fetch_media(media_id))
+
+
 # ---------------------------------------------------------------- 主流程
 
 
@@ -296,12 +365,27 @@ def run(args) -> int:
         since_ms = int((time.time() - args.since * 3600) * 1000)
 
     try:
-        notes = list_notes(limit=args.limit)
+        if args.from_kb:
+            # 知识库侧（MCP 通道）——需要 WorkBuddy 在跑
+            entries = fetch_kb_entries(limit=args.limit)
+            src_label = "知识库（MCP 通道）"
+        else:
+            # 笔记本侧（OpenAPI 通道）——守护进程可用
+            entries = list_notes(limit=args.limit)
+            src_label = "笔记本（OpenAPI 通道）"
     except Exception as exc:  # noqa: BLE001
-        print(f"✗ 读取 ima 笔记本失败：{type(exc).__name__}: {exc}")
+        print(f"✗ 读取 ima {src_label_hint(args)} 失败：{type(exc).__name__}: {exc}")
         return 2
 
-    candidates = [n for n in notes if note_is_new(n, state, since_ms)]
+    candidates = [n for n in entries if note_is_new(n, state, since_ms)]
+    # 知识库侧会列出**文件夹**（media_id 以 folder_ 开头），它们不是内容条目
+    folders = [n for n in candidates
+               if str(n.get("media_id") or n.get("note_id") or "").startswith("folder_")]
+    if folders:
+        candidates = [n for n in candidates
+                      if not str(n.get("media_id") or n.get("note_id") or "")
+                      .startswith("folder_")]
+        print(f"跳过 {len(folders)} 个知识库文件夹（非内容条目）")
     # 跳过标记过的测试笔记（ima 无删除接口，只能靠标题前缀识别）
     skipped_titles = [
         n for n in candidates
@@ -312,7 +396,7 @@ def run(args) -> int:
                       if not str(n.get("title") or "").strip().startswith(
                           SKIP_TITLE_PREFIXES)]
         print(f"跳过 {len(skipped_titles)} 条标记过的测试笔记")
-    print(f"笔记本共 {len(notes)} 条，待处理 {len(candidates)} 条")
+    print(f"{src_label}共 {len(entries)} 条，待处理 {len(candidates)} 条")
     if not candidates:
         print("无需拉取。")
         return 0
@@ -320,21 +404,38 @@ def run(args) -> int:
     n_ok = n_skip = n_fail = 0
     new_state = dict(state)
     for note in candidates:
-        nid = str(note.get("note_id") or "")
-        title = (note.get("title") or "").strip() or f"ima笔记-{nid}"
+        if args.from_kb:
+            nid = str(note.get("media_id") or "")
+            title = (note.get("title") or "").strip() or f"ima知识库-{nid[:12]}"
+        else:
+            nid = str(note.get("note_id") or "")
+            title = (note.get("title") or "").strip() or f"ima笔记-{nid}"
         try:
-            text = fetch_note_text(nid)
+            if args.from_kb:
+                text = fetch_kb_text(nid)
+            else:
+                text = fetch_note_text(nid)
         except Exception as exc:  # noqa: BLE001
             n_fail += 1
-            print(f"  ✗ 取正文失败 {nid}：{type(exc).__name__}: {str(exc)[:80]}")
+            print(f"  ✗ 取正文失败 {nid[:40]}：{type(exc).__name__}: {str(exc)[:80]}")
             continue
+        # 「源内容不可用」的提示页 → 不是正文，跳过（实测：违规链接抓到的
+        # 是「此内容因违规无法查看」错误页，52 字）
+        bad = next((m for m in UNAVAILABLE_MARKERS if m in text), None)
+        if bad:
+            n_skip += 1
+            print(f"  - 跳过（源内容不可用：{bad[:14]}）：{title[:36]}")
+            continue
+        # 知识库侧的 title 可能是原始 URL → 从正文抽真实标题
+        if args.from_kb:
+            title = extract_title(text, title)
         text = strip_leading_title(text, title)
         if len(text) < MIN_CHARS:
             n_skip += 1
             print(f"  - 跳过（正文 {len(text)} 字 < {MIN_CHARS}）：{title[:40]}")
             continue
         h = content_hash(text)
-        fname = f"ima-{nid}-{h[:8]}.md"
+        fname = f"ima-{nid[:40]}-{h[:8]}.md"
         target = inbox / fname
         md = build_note_body(title, text, nid)
         if target.exists():
@@ -375,6 +476,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="只看近 N 小时新增/修改的笔记（0=不过滤）")
     ap.add_argument("--inbox", help="落地目录（默认 F:\\Obsidian仓库\\00-收件箱）")
     ap.add_argument("--state-dir", help="本地台账目录（默认 config/state）")
+    ap.add_argument("--from-kb", action="store_true",
+                    help="改读**知识库侧**条目（MCP 通道，需 WorkBuddy 在跑）"
+                         "；默认读笔记本侧（OpenAPI 通道，守护进程可用）")
     args = ap.parse_args(argv)
     return run(args)
 

@@ -6254,6 +6254,43 @@ def check_q275_ima_inbox_safety() -> None:
     except SyntaxError as exc:
         _errs.append(f"pull_ima_inbox.py 语法错误：{exc}")
 
+    # ⑤ R274：MCP 客户端（知识库侧通道）必须**只调只读工具**。
+    #    MCP 通道能读知识库侧条目正文（OpenAPI 读不到，210005 not author），
+    #    但 MCP 的工具集里**同时有写接口**（import_urls / create_note /
+    #    rename_knowledge / move_knowledge / delete…）。一旦误用，用户云端
+    #    内容会被改动且**无法撤销**（ima 没有删除接口）。
+    try:
+        _mcp_path = ROOT / "scripts" / "ima_mcp_client.py"
+        _mcp_src = _mcp_path.read_text(encoding="utf-8")
+        _mcp_ok = True
+        # 只读工具白名单：只能调这两个
+        if 'TOOL_FETCH = "fetch_media_content"' not in _mcp_src:
+            _errs.append("MCP 客户端未声明只读工具 fetch_media_content")
+            _mcp_ok = False
+        if 'TOOL_LIST = "get_knowledge_list"' not in _mcp_src:
+            _errs.append("MCP 客户端未声明只读工具 get_knowledge_list")
+            _mcp_ok = False
+        # 不许出现写工具名（AST 判定：真调用才算）
+        if _mcp_ok:
+            import ast as _ast275m
+            _tm275 = _ast275m.parse(_mcp_src)
+            _names275m: set[str] = set()
+            for _n275m in _ast275m.walk(_tm275):
+                if isinstance(_n275m, _ast275m.Constant) and \
+                        isinstance(_n275m.value, str):
+                    _names275m.add(_n275m.value)
+            for _write275m in ("import_urls", "create_note", "rename_knowledge",
+                               "move_knowledge", "delete_knowledge",
+                               "append_note", "add_knowledge",
+                               "create_knowledge_base_folder", "move_note"):
+                if _write275m in _names275m:
+                    _errs.append(
+                        f"MCP 客户端引用了写工具 {_write275m}（必须只读远端）")
+    except FileNotFoundError:
+        _errs.append("缺 scripts/ima_mcp_client.py（MCP 知识库侧通道）")
+    except SyntaxError as exc:
+        _errs.append(f"ima_mcp_client.py 语法错误：{exc}")
+
     # ④ 守护接入点在计数之前
     try:
         import ast as _ast275d

@@ -201,7 +201,26 @@ def doc_from_text_file(path: Path, kind: str, *, url: str = "") -> SourceDoc:
 # 网页 URL
 # ---------------------------------------------------------------------------
 def doc_from_url(url: str) -> SourceDoc:
-    """复用 ingest_generic 的抓取 + 正文提取，产出 web SourceDoc。"""
+    """抓网页正文 → web SourceDoc。
+
+    【R274】公众号文章走**专用通道**：通用 `fetch_url` 有两个硬伤（实测）——
+      ① 公众号页把图片以 base64 内联，单页常 4~5MB → 撞 MAX_BYTES 上限
+         （`ValueError: 网页超过 1MB/2MB`）；
+      ② 通用提取器不认 `#js_content`，公众号正文固定在那个容器里。
+    → 故对 mp.weixin.qq.com 走 `fetch_wechat_article`（剥 base64 + 专用提取器），
+    实测 4.17MB 的页面能稳定取出 3,511 字干净正文。
+    非公众号链接仍走原通用通道（行为不变）。
+    """
+    if "mp.weixin.qq.com" in (url or ""):
+        from fetch_wechat_article import fetch_with_title as _wx_fetch
+        text, wx_title, err = _wx_fetch(url)
+        if text:
+            title = wx_title or urlparse(url).netloc or url[:80]
+            return SourceDoc(text=clean_body(text), title=title,
+                             author="", url=url,
+                             platform=PLATFORM_BY_KIND["web"], seed=url)
+        raise ValueError(f"公众号文章抓取失败：{err}")
+
     from ingest_generic import fetch_url
     text, title, author, _ctype = fetch_url(url)
     text = clean_body(text)
