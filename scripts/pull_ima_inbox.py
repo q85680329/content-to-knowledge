@@ -71,6 +71,12 @@ STATE_FILE = STATE_DIR / "ima-inbox-pulled.json"
 # 正文过短 = 抓取失败或占位，不入库（与 paste_inbox 的 min-chars 同口径）
 MIN_CHARS = 30
 
+# 跳过规则：标题以这些前缀开头的笔记**不拉取**。
+# 起因（R273 实测踩到）：ima **没有删除接口**，测试笔记删不掉只能改名，
+# 而守护每轮自动拉取 → 改名后的测试笔记照样会被拉进生产库。
+# 前缀是唯一可靠的识别标记（正文会被服务端压平，标题不会）。
+SKIP_TITLE_PREFIXES = ("_R273测试笔记_可删", "_测试", "_test")
+
 # ima 接口路径（实测存在的那些；写死在这里避免每次都猜）
 LIST_NOTE = "/openapi/note/v1/list_note"
 EXPORT_NOTE = "/openapi/note/v1/export_note"
@@ -296,6 +302,16 @@ def run(args) -> int:
         return 2
 
     candidates = [n for n in notes if note_is_new(n, state, since_ms)]
+    # 跳过标记过的测试笔记（ima 无删除接口，只能靠标题前缀识别）
+    skipped_titles = [
+        n for n in candidates
+        if str(n.get("title") or "").strip().startswith(SKIP_TITLE_PREFIXES)
+    ]
+    if skipped_titles:
+        candidates = [n for n in candidates
+                      if not str(n.get("title") or "").strip().startswith(
+                          SKIP_TITLE_PREFIXES)]
+        print(f"跳过 {len(skipped_titles)} 条标记过的测试笔记")
     print(f"笔记本共 {len(notes)} 条，待处理 {len(candidates)} 条")
     if not candidates:
         print("无需拉取。")

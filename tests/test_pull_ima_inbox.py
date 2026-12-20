@@ -226,6 +226,29 @@ def test_inbox_dir_points_at_obsidian_inbox():
     assert pii.INBOX_DIR.name == "00-收件箱"
 
 
+# ── 跳过标记过的测试笔记 ───────────────────────────────────────────────
+
+
+def test_skip_prefixes_include_r273_test_marker():
+    """ima 无删除接口 → 测试笔记只能改名 → 拉取器必须按前缀跳过。"""
+    assert "_R273测试笔记_可删" in pii.SKIP_TITLE_PREFIXES
+
+
+def test_skip_prefixes_non_empty():
+    assert pii.SKIP_TITLE_PREFIXES
+
+
+def test_note_title_with_skip_prefix_is_recognized():
+    """标题以跳过前缀开头 → 不应进入待拉取集合。"""
+    title = "_R273测试笔记_可删-1527"
+    assert title.startswith(pii.SKIP_TITLE_PREFIXES)
+
+
+def test_normal_title_is_not_skipped():
+    title = "一篇正常的文章标题"
+    assert not title.startswith(pii.SKIP_TITLE_PREFIXES)
+
+
 # ── 不写生产库 ─────────────────────────────────────────────────────────
 
 

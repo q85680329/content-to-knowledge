@@ -363,14 +363,14 @@ R18 实测发现，`core/store.py` 的 `backfill_media_kind()` 与
 - **核对日期**：2026-12-19
 - **核对方式**：`python scripts/selfcheck.py --force`（全量）+ 生产库 SQL 只读对账
 - **本轮基线**：`items 4190` 条｜`selfcheck 304 通过 / 0 警告 / 0 失败`｜
-  `pytest 721 passed`｜`audit 18 PASS / 2 WARN / 0 FAIL`
+  `pytest 725 passed`｜`audit 18 PASS / 2 WARN / 0 FAIL`
 - **守护端口**：`18735`（单实例锁）｜`18736`（supervisor 锁）｜控制台 `18888`
 - **卷实物**：`douyin-kb` 3452 md｜`ima-export` 90 卷（条目去重 3801）｜vault 真身 `F:\Obsidian仓库`
 
 <!-- Q268-FACTS
 items=4189
 selfcheck=304
-pytest=721
+pytest=725
 daemon_port=18735
 console_port=18888
 -->
