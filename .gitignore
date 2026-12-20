@@ -37,6 +37,17 @@ docs/plan-v3-*.md
 docs/*
 !docs/USER-GUIDE.md
 !docs/未闭环与计划总表.md
+# 【R272 用户拍板 P7+P9】下面两份也纳入版本控制：
+#   · docs/RUNBOOK.md —— **Q268/Q273 两个活跃守卫的事实源**
+#     （拿它的 Q268-FACTS 块对账）。事实源却不在版本控制里 =
+#     换机/新克隆/git clean 之后守卫直接报红，且备份无处可寻。
+#   · docs/审查禁错清单.md —— 内容早已制度化并被
+#     scripts/audit_guardrails.py 消费，但载体一直是本机私藏。
+# 纳入前的敏感度实测（2026-12-20）：两份均**无密钥、无手机号、无邮箱、
+# 无身份证**；绝对路径各只有 `F:\Obsidian仓库` 一处，与**早已在公开仓库里**
+# 的 USER-GUIDE.md 里的同一处路径同级。
+!docs/RUNBOOK.md
+!docs/审查禁错清单.md
 
 # ---- 一次性实验脚本（历史遗留，已无调用方）----
 _proto_fab*.py
