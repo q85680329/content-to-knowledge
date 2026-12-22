@@ -2,11 +2,11 @@
 
 把散在各平台收藏里的内容抓下来，转成文字，整理成本地可搜索的 Markdown 知识库。
 
-当前只跑通了抖音收藏这一条链路，B 站、公众号、WPS 云盘共用同一套编目、质检、摘要与分卷逻辑，尚未接入。本机实测规模（2026-12-09 21:10，以 `docs/decision-policy.md §4.1.4` 为准）：3411 条收藏、2702 条已转录正文、66 个长卷（主题/弃权/素材）；有领域标题的素材已归到对应领域卷的「素材与图集」小节。
+当前只跑通了抖音收藏这一条链路，B 站、公众号、WPS 云盘共用同一套编目、质检、摘要与分卷逻辑，尚未接入。本机实测规模（2026-12-22，生产库 `catalog.sqlite3` 直查）：4210 条收藏、3539 条已转录正文、89 个分卷（`ima-export/`，主题/弃权/素材）；有领域标题的素材已归到对应领域卷的「素材与图集」小节。规模会随同步增长，实时数字用 `knowledge.cmd status` 查。
 
 ## 它解决什么问题
 
-抖音收藏夹是个黑洞。收藏的时候觉得"以后要看"，之后就再也没打开过——3411 条收藏，能看到的只有标题，想找"那个讲混音空气感的插件"得靠翻。
+抖音收藏夹是个黑洞。收藏的时候觉得"以后要看"，之后就再也没打开过——几千条收藏，能看到的只有标题，想找"那个讲混音空气感的插件"得靠翻。
 
 这套东西做的是把「视频」变成「能搜、能读的文本」：
 
@@ -14,6 +14,32 @@
 - 同一个主题的条目合成一个长卷，适合顺序通读
 - 全文留在本地 SQLite 和 Markdown 里，平台下架、账号异常都不影响已有内容
 - 产出可以直接导入 ima 或 Obsidian
+
+## 5 分钟试跑
+
+只想先确认「能不能跑起来」，按这 5 步走（Windows；每一步的停点与排错见下方 [快速开始](#快速开始)）：
+
+```bat
+:: 1. 拉代码（采集器必须放在主项目内部，目录名固定）
+git clone https://github.com/q85680329/content-to-knowledge.git
+cd content-to-knowledge
+git clone https://gitee.com/tars123/douyin-favorites-to-knowledge.git douyin-favorites-to-knowledge
+
+:: 2. 装环境（中途只问一次显卡）
+setup.cmd
+
+:: 3. 首次配置 + 扫码（转录选 3 = 本地 Whisper，才能离线免费）
+douyin.cmd setup --knowledge-dir "%CD%\douyin-kb"
+
+:: 4. 先拉 30 条试跑
+knowledge.cmd sync --max-items 30
+
+:: 5. 打开控制台看结果
+console.cmd
+```
+
+> 首次跑第 4 步会下载 Whisper 模型（约 3GB，仅一次），这段时间不计入「5 分钟」。
+> 跑通后再用 `knowledge.cmd sync --max-items 300` 正式同步。
 
 ## 完整流程
 
@@ -97,9 +123,11 @@ SQLite 是状态的唯一来源，`douyin-kb/*.md` 是渲染出来的可读版�
 
 `transcribe_batch.py` 里 CUDA 初始化失败会退回 CPU int8，不会整批失败。代价是速度从约 82 倍实时降到约 10 倍实时。
 
-**7. 全本地，断网可跑**
+**7. 编目侧全本地，转录方案可选**
 
-转录、摘要、向量索引都在本机，不依赖任何云 API。`config/state/` 里没有密钥，只有模型名和路径。
+摘要、质检、向量索引都在本机跑，不依赖云 API，`config/state/` 里没有密钥，只有模型名和路径。
+
+转录要分清两侧：**编目侧**的纠错、幻觉检测是本地的；**采集侧**的语音转文字（`douyin.cmd setup` 里选）默认推荐 SiliconFlow 云端（需 `SILICONFLOW_API_KEY`，按量计费），也有「本地 Whisper」（选项 3）和「暂不转录」（选项 4）。想开箱即离线、不花钱，setup 时选 3；路径见 [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md) §二第 3 步。
 
 ## 风控：怎么避免把账号搞挂
 
@@ -186,7 +214,7 @@ ima 只支持 API 写知识库，且限制不少，这部分是专门适配过�
 
 ## 优点
 
-- **不依赖云端**：转录、摘要、检索全在本机，断网可用，也没有按条计费
+- **编目不依赖云端**：摘要、质检、检索全在本机，断网可用；转录若选本地 Whisper 也不花钱（云端方案按需自选）
 - **可重建**：正文是 Markdown，编目是派生索引，库坏了能重建
 - **能增量**：靠内容指纹判断，日常同步几十秒，不重复消耗 GPU
 - **能回溯**：`drop` 只是标记，原文和摘要都留着，随时可以捞回来
@@ -201,6 +229,8 @@ ima 只支持 API 写知识库，且限制不少，这部分是专门适配过�
 - **编号会失效**。卷内序号在换卷后会变，ima 又删不掉旧条目，所以长期引用不稳定
 
 ## 快速开始
+
+> 只想快速试跑，走前面的 [5 分钟试跑](#5-分钟试跑)；本节展开每一步的停点、配置与排错。
 
 本工具由两个仓库组成，第二个（采集器）必须放在主项目内部，目录名固定。
 
@@ -267,7 +297,7 @@ console.cmd                            :: 打开本机控制台，看实时进�
 
 ## 本机控制台
 
-`console.cmd` 会在后台起一个只监听 `127.0.0.1:18888` 的小服务，打开 `admin-panel/console.html`（纯静态、无 CDN、断网可用）：
+`console.cmd` 会在后台起一个监听 `18888` 端口的小服务，打开 `admin-panel/console.html`（纯静态、无 CDN、断网可用）。默认只监听 `127.0.0.1`（仅本机）；本机 `config/state/console-host.txt` 设为 `0.0.0.0` 时会监听所有网卡，方便手机/局域网访问——**该服务无密码鉴权，开 LAN 前确认网络可信**：
 
 - **概览**：三个状态灯（守护 / 本地模型 / 磁盘）、四个累计指标、六个环节的待办数、当前正在跑哪个子脚本及其日志尾部、最近一小时速率
 - **待复核**：分页每页 20 条，按「摘要抽检 / 转录核查」筛选，点开才取全文（原文与纠错后正文左右对照），支持多选批量通过 / 丢弃，键盘 `j/k` 移动、`1` 通过、`2` 丢弃、`x` 多选、`Enter` 展开
@@ -295,11 +325,13 @@ ima-export/                     分好主题的长卷
 
 ## 换机器
 
-必须带走：`config/state/catalog.sqlite3`、`config/state/ledger.sqlite3`、`config/config.json`、`douyin-kb/`（合计约 50MB）。
+必须带走：`config/state/catalog.sqlite3`、`config/state/ledger.sqlite3`、`douyin-kb/`（合计约 50MB）。
 
-不用带（可重建）：`media/`、`models/`、`profile/`、`.venv/`。
+**不要带 `config/config.json`**：里面的 `knowledge_dir`、`ledger_path` 是旧机器的绝对路径，照搬过去会让新机器把笔记写回旧路径。新机器跑 `setup.cmd`，检测到没有 config.json 会自动生成指向新路径的配置。
 
-新机器重新 `setup.cmd` + `douyin.cmd login` 扫码即可。登录态用本机 DPAPI 加密，拷过去也解不开，必须重新扫码。
+不用带（可重建）：`media/`、`models/`、`profile/`、`.venv/`、`config/config.json`。
+
+新机器重新 `setup.cmd` + `douyin.cmd login` 扫码即可。登录态用本机 DPAPI 加密，拷过去也解不开，必须重新扫码。若已把 config.json 带过去，先删掉再跑 `setup.cmd`，或手工把 `knowledge_dir`、`ledger_path` 改成新机器实际路径（格式见 `config/settings.py`）。
 
 ## 详细文档
 
