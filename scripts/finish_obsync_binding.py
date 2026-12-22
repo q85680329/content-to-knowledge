@@ -47,14 +47,19 @@ def write_config(token: str, user_id: str) -> dict:
     return before, data
 
 
+def _run_cmd(args: list[str]) -> str:
+    """运行 Windows 命令并按容错方式解码输出（中文系统为 GBK/CP936）。"""
+    r = subprocess.run(args, capture_output=True, timeout=30)
+    return ((r.stdout or b"") + (r.stderr or b"")).decode(
+        "utf-8", errors="replace"
+    )
+
+
 def kill_obsidian() -> bool:
     """强制结束所有 Obsidian 进程，并确认归零。"""
-    subprocess.run(["taskkill", "/F", "/IM", "Obsidian.exe"], capture_output=True, timeout=30)
+    _run_cmd(["taskkill", "/F", "/IM", "Obsidian.exe"])
     for _ in range(10):
-        out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq Obsidian.exe"],
-            capture_output=True, text=True, timeout=30,
-        ).stdout
+        out = _run_cmd(["tasklist", "/FI", "IMAGENAME eq Obsidian.exe"])
         if "Obsidian.exe" not in out:
             return True
         time.sleep(1)

@@ -44,9 +44,10 @@ if sys.stderr is None:
 sys.stdout.reconfigure(encoding="utf-8")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from core.daemon_ports import (  # noqa: E402  端口与探测单一来源（R264）
+from core.daemon_ports import (  # noqa: E402  端口与探测单一来源（R264/R279）
     DAEMON_LOCK_PORT as DAEMON_PORT,
     SUPERVISOR_LOCK_PORT as SUP_PORT,
+    WATCHDOG_LOCK_PORT,
     port_in_use,
 )
 
@@ -87,7 +88,9 @@ def main() -> int:
         started.append(f"看护 supervisor pid={pid}")
         print(f"已拉起看护 supervisor（pid={pid}）")
 
-    if args.with_watchdog and not port_in_use(18800):
+    # 端口字面量必须来自 core.daemon_ports（R279）：此前这里写死 18800，
+    # 与 watchdog 自己持锁的端口常量分叉；--force 也漏掉了 watchdog。
+    if args.with_watchdog and (args.force or not port_in_use(WATCHDOG_LOCK_PORT)):
         pid = spawn("pipeline_watchdog.py", "watchdog_console.log")
         started.append(f"看门狗 watchdog pid={pid}")
         print(f"已拉起看门狗 watchdog（pid={pid}）")

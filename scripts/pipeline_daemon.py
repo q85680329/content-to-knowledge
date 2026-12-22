@@ -379,6 +379,115 @@ def refresh_preview() -> bool:
     return True
 
 
+def refresh_obsidian_mirror() -> bool:
+    """重建 Obsidian 10-知识库 镜像（R275，2026-12-20 用户拍板）。
+
+    此前守护只重建 ima-export 卷 + 预览页，从不生成 Obsidian 镜像 ——
+    导致用户在 Obsidian 里搜不到新投的公众号文章，体验与抖音条目不一致。
+    镜像是只读渲染（build_obsidian.py --incremental 只写变化条目，不碰
+    00-收件箱/90-模板/.obsidian），秒级；失败只告警，不阻断主流程。
+    开关：config.json inputs.auto_mirror=false 可关，默认开。
+    """
+    try:
+        import json as _json
+        _cfg = _json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+        if (_cfg.get("inputs", {}).get("auto_mirror", True)) is False:
+            return False
+    except Exception:
+        pass  # 读不到配置时按默认开处理
+    rc = call("build_obsidian.py", "--incremental")
+    if rc != 0:
+        log("⚠ Obsidian 镜像重建失败（详见 logs/child-build_obsidian.log），"
+            "手动补跑 build_obsidian.py --incremental")
+        return False
+    return True
+
+
+def _inbox_has_notes() -> bool:
+    """收件箱里有没有待处理的 .md/.txt（快速文件检查，零库操作）。"""
+    try:
+        import json as _json
+        cfg = _json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+        inp = cfg.get("inputs", {})
+        vault = Path(inp.get("vault") or r"F:\Obsidian仓库")
+        names = inp.get("dir_names", {}).get("obsidian", ["00-收件箱", "Obsidian收件箱"])
+        exts = {".md", ".txt", ".markdown"}
+        for name in names:
+            d = vault / name
+            if d.is_dir() and any(
+                p.is_file() and p.suffix.lower() in exts and not p.name.startswith(".")
+                for p in d.rglob("*")
+            ):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def process_local_inbox() -> bool:
+    """扫描 Obsidian 收件箱 → 入库 → 图片归位 → 清理（R275，2026-12-20 用户拍板）。
+
+    手机投的公众号文章由 WeChat Obsync 直接落进 `00-收件箱`。此前守护**不碰**
+    本地收件箱（只有 R273 云端 ima 路径会入库），导致文章停在收件箱、要人工
+    收网。本函数补上完整链路：
+
+      1. 检测到收件箱有 .md/.txt → 写临时配置只扫收件箱根（避开 7.92GB 全量慢扫）
+      2. collect_inputs.py --config 临时配置 --apply --no-enrich → manifest
+      3. ingest_sources.py manifest → 入库（uid 幂等，重复跑安全）
+      4. clean_ingested_inbox.py --apply：已入库文件的图片归位 + 送回收站
+
+    截图/文字走百度网盘同步空间，仍由夜间维护全量收网处理（不在本函数范围）。
+    开关：config.json inputs.auto_inbox=false 可关，默认开。
+    失败只告警，不阻断主流程（清理脚本自身有多重安全判据）。
+    """
+    try:
+        import json as _json
+        _cfg = _json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+        if (_cfg.get("inputs", {}).get("auto_inbox", True)) is False:
+            return False
+    except Exception:
+        pass
+
+    if not _inbox_has_notes():
+        return False  # 收件箱空，零开销返回
+
+    log("收件箱有新内容，执行入库 + 图片归位 + 清理")
+    vault = None
+    try:
+        import json as _json
+        cfg = _json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+        vault = (cfg.get("inputs", {}) or {}).get("vault") or r"F:\Obsidian仓库"
+    except Exception:
+        pass
+    tmp_cfg = ROOT / "config" / "state" / "_daemon_inbox_config.json"
+    tmp_manifest = ROOT / "config" / "state" / "_daemon_inbox_manifest.json"
+    try:
+        tmp_cfg.write_text(
+            _json.dumps({"inputs": {"input_dir": ".", "roots": [
+                {"path": vault, "input_dir": "."}]}}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as _exc:  # noqa: BLE001
+        log(f"⚠ 收件箱临时配置写入失败：{_exc}")
+        return False
+
+    # 入库（只扫收件箱根，快）
+    rc = call("collect_inputs.py", "--config", str(tmp_cfg), "--no-enrich",
+              "--apply", "--manifest", str(tmp_manifest))
+    if rc == 0 and tmp_manifest.is_file():
+        rc = call("ingest_sources.py", str(tmp_manifest))
+    if rc != 0:
+        log("⚠ 收件箱入库失败（详见 logs/child-collect_inputs.log / child-ingest_sources.log），下轮再试")
+        return False
+
+    # 清理（图片归位 + 已入库源文件送回收站）
+    rc = call("clean_ingested_inbox.py", "--apply")
+    if rc != 0:
+        log("⚠ 收件箱清理失败（详见 logs/child-clean_ingested_inbox.log），下轮再试")
+        return False
+    return True
+
+
 def deliver_to_ima() -> bool:
     """Q99：卷重建成功后把卷投到 ima。
 
@@ -919,6 +1028,17 @@ BIG_REFRESH_GRACE_MIN = 60
 BIG_REFRESH_MARKER = ROOT / "config" / "state" / ".last_big_refresh"
 
 
+def big_refresh_marker_matches(marker: str, key: str, today: str) -> bool:
+    """开机总入口成功后写 `YYYY-MM-DD-all`，抑制当天全部兜底窗口。
+
+    R276（2026-12-21）：开机采集已拉过抖音，若还按旧口径比较单个窗口
+    key，12:30 / 21:30 会再各拉一遍。哨兵值只由 startup_collect_all.py
+    在抖音采集成功后写，失败时不写，兜底窗口仍可补。
+    """
+    marker = (marker or "").strip()
+    return marker == key or marker == f"{today}-all"
+
+
 def maybe_big_refresh() -> None:
     now = datetime.now()
     for hh, mm in BIG_REFRESH_WINDOWS:
@@ -928,8 +1048,9 @@ def maybe_big_refresh() -> None:
             continue
         key = f"{now:%Y-%m-%d}-{hh:02d}{mm:02d}"
         try:
-            if BIG_REFRESH_MARKER.exists() and \
-                    BIG_REFRESH_MARKER.read_text(encoding="utf-8").strip() == key:
+            if BIG_REFRESH_MARKER.exists() and big_refresh_marker_matches(
+                    BIG_REFRESH_MARKER.read_text(encoding="utf-8"), key,
+                    f"{now:%Y-%m-%d}"):
                 return
         except OSError:
             pass
@@ -974,6 +1095,63 @@ def maybe_bili_refresh() -> None:
     log(f"B站采集窗口 {hh:02d}:{mm:02d}（每日一次），拉取收藏…")
     rc = call("bilibili_import.py", "--favorites", "600")
     log(f"B站采集完成 rc={rc}（详情 logs/child-bilibili_import.log）")
+
+
+# ── 夜间维护（2026-12-20：原 DouyinKB_NightlyMaintenance 任务并入守护）────
+# 三个定时任务合并为二：控制台保持独立；夜间维护的 5 步（全量收网 → 补正文
+# → 备份 → 轮转预览 → 全量自检）改为守护每日窗口触发一次。
+# 照抄 maybe_big_refresh 的「每日窗口 + 标记文件」范式：
+# - 21:00 起 180 分钟宽限，覆盖「电脑白天关机、晚上开机」的场景；
+# - 标记 config/state/.last_nightly_maintenance 保证每天只跑一次；
+# - 先写标记再执行：跑一半崩溃也不会在同一天反复重跑；
+# - 以独立进程派生，失败/超时不阻塞守护主循环（与原独立任务同等失败隔离）。
+#   注：nightly 与守护并发跑是合并前的既有状态（两个独立任务本就同时存在），
+#   catalog 为 WAL 模式，不引入新的并发写风险。
+# - 开关 config.json inputs.auto_nightly=false 可关，默认开。
+NIGHTLY_WINDOW = (21, 0)
+NIGHTLY_GRACE_MIN = 180
+NIGHTLY_MARKER = ROOT / "config" / "state" / ".last_nightly_maintenance"
+
+
+def maybe_nightly_maintenance() -> None:
+    try:
+        import json as _json
+        _cfg = _json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+        if (_cfg.get("inputs", {}).get("auto_nightly", True)) is False:
+            return
+    except Exception:
+        pass
+    hh, mm = NIGHTLY_WINDOW
+    now = datetime.now()
+    start = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    end = start + timedelta(minutes=NIGHTLY_GRACE_MIN)
+    if not (start <= now <= end):
+        return
+    key = f"{now:%Y-%m-%d}"
+    try:
+        if NIGHTLY_MARKER.exists() and \
+                NIGHTLY_MARKER.read_text(encoding="utf-8").strip() == key:
+            return
+    except OSError:
+        pass
+    tmp = NIGHTLY_MARKER.with_suffix(".tmp")
+    tmp.write_text(key, encoding="utf-8")
+    tmp.replace(NIGHTLY_MARKER)
+    log(f"夜间维护窗口 {hh:02d}:{mm:02d}（原 NightlyMaintenance 任务职责），派生独立进程…")
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        out = open(LOG_DIR / "child-nightly_maintenance.log", "a", encoding="utf-8")
+        try:
+            proc_flags.popen(
+                [str(PY), str(ROOT / "scripts" / "nightly_maintenance.py")],
+                cwd=str(ROOT), stdout=out, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, close_fds=True,
+            )
+        finally:
+            out.close()
+        log("夜间维护已派生（详情 logs/child-nightly_maintenance.log）")
+    except Exception as exc:  # noqa: BLE001 — 失败只告警，不中断守护
+        log(f"⚠ 夜间维护派生失败：{type(exc).__name__}: {exc}")
 
 
 # ── 云端收件箱（ima 笔记本 → 本地，2026-12-20）──────────────────────────
@@ -1053,6 +1231,10 @@ def run(args: argparse.Namespace) -> int:
         maybe_bili_refresh()
     except Exception as _exc:  # noqa: BLE001
         log(f"⚠ B站采集窗口检查失败：{_exc}")
+    try:
+        maybe_nightly_maintenance()
+    except Exception as _exc:  # noqa: BLE001
+        log(f"⚠ 夜间维护窗口检查失败：{_exc}")
     round_no = 0
 
     while True:
@@ -1071,6 +1253,10 @@ def run(args: argparse.Namespace) -> int:
             maybe_bili_refresh()
         except Exception as _exc:  # noqa: BLE001
             log(f"⚠ B站采集窗口检查失败（不影响本轮）：{_exc}")
+        try:
+            maybe_nightly_maintenance()
+        except Exception as _exc:  # noqa: BLE001
+            log(f"⚠ 夜间维护窗口检查失败（不影响本轮）：{_exc}")
 
         # 健康检查：磁盘是硬红线，登录失效继续跑只会空转，都直接停
         cleanup_trash(now)
@@ -1080,6 +1266,14 @@ def run(args: argparse.Namespace) -> int:
             log(f"⚠ 告警：{alert}")
             guard.close()
             return 1
+
+        # R275：本地收件箱（Obsync 投的公众号文章）入库 + 图片归位 + 清理。
+        # 放在计数之前：新投的内容必须先落库，否则本轮计数看不到它们、会误判
+        # 「全部加工完成」而收工。收件箱空时零开销返回。
+        try:
+            process_local_inbox()
+        except Exception as _exc:  # noqa: BLE001 不影响主流程
+            log(f"⚠ 本地收件箱处理失败（不影响主流程）：{_exc}")
 
         # R30：富化队列僵尸行收尾（零 LLM、单条 UPDATE）。enrich_queue 没有
         # 消费方，status 里的 enrich_pending 只能靠这里同步；失败不影响主流程。
@@ -1227,6 +1421,8 @@ def run(args: argparse.Namespace) -> int:
                 clear_rebuild_flag()  # Q79：重建已覆盖裁决结果，标记可清
                 # 预览页是投递前人工确认的唯一入口，卷变了它必须跟着变
                 refresh_preview()
+                # R275：Obsidian 10-知识库 镜像同步（用户在 Obsidian 里搜到新知识）
+                refresh_obsidian_mirror()
                 # Q101：卷变了就同步刷新图片链接体检缓存（控制台 pill 读它）
                 call("image_link_audit.py")
                 # Q99：auto_deliver 打开时才真投；默认关（ima 不可删）。
@@ -1420,6 +1616,8 @@ def run(args: argparse.Namespace) -> int:
                 log("卷重建完成（裁决结果已反映到交付卷）")
                 # 裁决会改卷内容，预览必须同步（人工确认入口不能停在旧版）
                 refresh_preview()
+                # R275：Obsidian 10-知识库 镜像同步（裁决改了 keep/drop 也要反映）
+                refresh_obsidian_mirror()
                 # Q101：卷变了就同步刷新图片链接体检缓存（控制台 pill 读它）
                 call("image_link_audit.py")
                 # Q99：auto_deliver 打开时，裁决结果直接进 ima。

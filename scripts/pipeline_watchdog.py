@@ -31,8 +31,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.daemon_ports import (  # noqa: E402  端口与存活判定单一来源（R264）
     DAEMON_LOCK_PORT as LOCK_PORT,
+    WATCHDOG_LOCK_PORT,
 )
 from core.daemon_ports import daemon_alive as _daemon_alive  # noqa: E402
+import socket  # noqa: E402  看门狗单实例锁（R279，2026-12-20）
 
 sys.stdout.reconfigure(encoding="utf-8")
 ROOT = Path(__file__).resolve().parents[1]
@@ -235,6 +237,25 @@ def check_once(dry_run: bool = False) -> None:
         start_supervisor()
 
 
+def acquire_watchdog_lock() -> "socket.socket | None":
+    """看门狗单实例锁（R279，2026-12-20）。
+
+    start_daemon.py 用端口 18800 判「看门狗已在运行」，但此前 watchdog 从不
+    bind 它 → 判断永远 False → 每次 start_daemon 都重复拉一个看门狗（实测
+    同时有 4 个进程 = 2 组）。这里补上真正的持锁，与守护/看护同一思路：
+    socket 由系统释放，进程崩溃不留死锁文件；不设 SO_REUSEADDR（Windows 上
+    它允许抢占已监听地址，互斥会失效）。
+    """
+    guard = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        guard.bind(("127.0.0.1", WATCHDOG_LOCK_PORT))
+        guard.listen(1)
+        return guard
+    except OSError:
+        guard.close()
+        return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true", help="只检查一次（供外部调度）")
@@ -242,6 +263,11 @@ def main() -> int:
     args = parser.parse_args()
     if args.once:
         check_once(args.dry_run)
+        return 0
+    # 常驻模式才抢锁：单次检查（--once）供外部调度，不应被锁挡住。
+    wd_lock = acquire_watchdog_lock()
+    if wd_lock is None:
+        log("已有看门狗在运行（端口 18800 被占用），本次退出")
         return 0
     log(f"看门狗启动（每 {CHECK_MIN} 分钟巡检一次，冷却阈值 {STALE_MIN} 分钟）")
     while True:

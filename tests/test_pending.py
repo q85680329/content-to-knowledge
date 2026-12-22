@@ -281,6 +281,21 @@ def test_ledger_section8_lists_exactly_pending_ids():
         f"仅台账有={ledger_ids - pending_ids}，仅清单有={pending_ids - ledger_ids}")
 
 
+def test_ledger_decision_key_mismatch_detected():
+    """台账写了 option key 时，弹窗侧车记录必须一致（R288 负向）。"""
+    item = {"id": "P6", "options": [{"key": "link_only"}, {"key": "resolve_no_source"}]}
+    sec8 = "| P6 | 22 条待补正文 | resolve_no_source | B2 / 6.4 |"
+    decisions = {"P6": {"key": "link_only"}}
+    bad = pending.ledger_decision_mismatches([item], decisions, sec8)
+    assert bad == [{"id": "P6", "chosen": "link_only", "ledger": ["resolve_no_source"]}]
+    # 正向：一致时不报
+    decisions["P6"]["key"] = "resolve_no_source"
+    assert pending.ledger_decision_mismatches([item], decisions, sec8) == []
+    # 台账只写中文标签（P1/P11 的情形）时不可误报
+    assert pending.ledger_decision_mismatches(
+        [item], {"P6": {"key": "link_only"}}, "| P6 | x | 提供凭据后推 |") == []
+
+
 def test_pending_does_not_write_production_db(tmp_path, monkeypatch):
     """弹窗只写侧车 JSON，**不碰生产库**。
 

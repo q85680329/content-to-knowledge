@@ -172,6 +172,47 @@ def recommended_key(item: dict[str, Any]) -> str:
     return ""
 
 
+def ledger_decision_mismatches(
+    items: list[dict[str, Any]],
+    decisions: dict[str, Any],
+    section8: str,
+) -> list[dict[str, Any]]:
+    """已记录的决策键与台账 §八 写明的选项键对账（R288）。
+
+    台账里 P1/P11 写的是中文标签，没有机器可读的 key，跳过；
+    P6/P10 写的是 `resolve_no_source` / `signal_prefilter_readonly`
+    这种真实 option key，就必须与侧车记录一致。2026-12-21 曾出现
+    「弹窗显示已选 link_only、台账写 resolve_no_source」的漂移，
+    Q272 只对账编号，发现不了，故补这一层。
+    """
+    import re
+
+    rows: dict[str, str] = {}
+    for line in section8.splitlines():
+        m = re.match(r"^\|\s*(P\d+)\s*\|", line)
+        if m:
+            rows[m.group(1)] = line
+    out: list[dict[str, Any]] = []
+    for it in items:
+        pid = str(it.get("id") or "")
+        rec = decisions.get(pid)
+        if not isinstance(rec, dict):
+            continue
+        key = str(rec.get("key") or "")
+        option_keys = {
+            str(o.get("key")) for o in it.get("options", [])
+            if isinstance(o, dict) and o.get("key")
+        }
+        row = rows.get(pid, "")
+        ledger_keys = {
+            k for k in option_keys
+            if re.search(r"(?<![A-Za-z0-9_])" + re.escape(k) + r"(?![A-Za-z0-9_])", row)
+        }
+        if ledger_keys and key not in ledger_keys:
+            out.append({"id": pid, "chosen": key, "ledger": sorted(ledger_keys)})
+    return out
+
+
 def save_decision(
     item_id: str,
     option_key: str,

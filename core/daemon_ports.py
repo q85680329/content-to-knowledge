@@ -53,6 +53,12 @@ DAEMON_LOCK_PORT = 18735
 # 实例同时抢同一个守护锁 → 互相 rc=5 → 10 次「崩溃」额度在 20 秒内烧光
 # → 看护放弃 → 流水线彻底停下。
 SUPERVISOR_LOCK_PORT = 18736
+# 看门狗（watchdog）自己的单实例锁端口。
+# 2026-12-20 教训：start_daemon.py 一直用 18800 判「看门狗是否已在运行」，
+# 但 watchdog.py 自己从不 bind 这个端口 → 判断永远 False → 每次调用
+# start_daemon 都重复拉一个看门狗（实测同时存在 4 个 watchdog 进程 = 2 组）。
+# 补齐常量并让 watchdog 真正持有它，与守护(18735)/看护(18736)同为单实例锁。
+WATCHDOG_LOCK_PORT = 18800
 # 本机控制台（HTTP）端口。
 # R266 补：原先只硬编码在 scripts/console_server.py 的 `PORT = int(os.environ.get(
 # "KB_CONSOLE_PORT", "18888"))` 里——与上面两个端口同类（改一处漏 N 处），

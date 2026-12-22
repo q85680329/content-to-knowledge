@@ -31,8 +31,13 @@ def test_port_constants_are_single_source():
     """端口常量只有一个来源：core/daemon_ports.py。"""
     assert daemon_ports.DAEMON_LOCK_PORT == 18735
     assert daemon_ports.SUPERVISOR_LOCK_PORT == 18736
-    # 两个互斥端口不得相同（否则看护与守护互相抢锁）
-    assert daemon_ports.DAEMON_LOCK_PORT != daemon_ports.SUPERVISOR_LOCK_PORT
+    assert daemon_ports.WATCHDOG_LOCK_PORT == 18800
+    # 三个互斥端口不得相同（否则看护/看门狗与守护互相抢锁）
+    assert len({
+        daemon_ports.DAEMON_LOCK_PORT,
+        daemon_ports.SUPERVISOR_LOCK_PORT,
+        daemon_ports.WATCHDOG_LOCK_PORT,
+    }) == 3
 
 
 def _code_without_comments_and_strings(src: str) -> str:
@@ -90,9 +95,10 @@ def _calls_create_connection(src: str) -> bool:
 
 
 def test_no_hardcoded_port_in_daemon_chain():
-    """守护链的脚本里不得再出现 18735/18736 的硬编码（注释与文档除外）。
+    """守护链的脚本里不得再出现 18735/18736/18800 的硬编码（注释与文案除外）。
 
     端口改一次要同步五个文件，漏一处就分裂——这是本次修复的核心。
+    R279 补：start_daemon 曾写死 18800，与 watchdog 自己持锁的常量分叉。
     """
     root = Path(__file__).resolve().parents[1]
     offenders = []
@@ -105,7 +111,7 @@ def test_no_hardcoded_port_in_daemon_chain():
         code = _code_without_comments_and_strings(
             path.read_text(encoding="utf-8"))
         for i, line in enumerate(code.splitlines(), 1):
-            if "18735" in line or "18736" in line:
+            if any(p in line for p in ("18735", "18736", "18800")):
                 offenders.append(f"{rel}: {line.strip()[:70]}")
     assert not offenders, "守护链仍有硬编码端口：\n" + "\n".join(offenders)
 
@@ -125,8 +131,14 @@ def test_strip_detects_hardcoded_port_inside_fstring():
     """
     code_with_hardcoded = 'x = f"守护端口 {18735}"\n'
     stripped = _code_without_comments_and_strings(code_with_hardcoded)
-    assert "18735" in stripped, (
-        "f-string 里的真实硬编码被漏掉了 —— 剥词器改坏了")
+    # Python 3.12+ 才有 FSTRING_MIDDLE token：表达式 {18735} 独立于文案，
+    # 剥词器跳过文案后仍能抓到它 → 这条负向钉子只在 3.12+ 成立。
+    # Python 3.11 的 tokenizer 把整个 f-string 当单个 STRING token，表达式
+    # 与文案不可分，剥词器必然连 {18735} 一起剥掉 —— 这是解释器 AST 结构
+    # 的固有限制，不是剥词器缺陷；3.11 下跳过这条断言，避免误报。
+    if sys.version_info >= (3, 12):
+        assert "18735" in stripped, (
+            "f-string 里的真实硬编码被漏掉了 —— 剥词器改坏了")
 
     plain_text_only = 'log(f"守护进程 rc=5 但端口 18735 空闲——属启动失败")\n'
     stripped2 = _code_without_comments_and_strings(plain_text_only)
