@@ -191,3 +191,66 @@ def test_hero_tier_bar_has_no_duplicate_numbers():
     js = js[:js.index("\n  renderCoverage();")]
     assert "t.v" in js and "width:" in js, "构成条应按比例渲染"
     assert "num(t.v)" not in js, "构成条不得再写一遍条数"
+
+
+# ── ④ H5：vault 索引缓存并发只扫一次（R297） ─────────────────────────
+
+def test_vault_index_cache_has_lock(monkeypatch):
+    """守卫：读—扫—写必须同锁。故意去掉锁时本测试应报红。"""
+    import inspect
+    src = inspect.getsource(cs._vault_index)
+    assert "_vault_index_lock" in src and "with _vault_index_lock" in src
+    # 双检不能少：等锁期间可能已被别的线程填好
+    assert src.count("if cached and now - cached[0] < _VAULT_INDEX_TTL") == 2
+
+
+def test_vault_index_concurrent_cold_start_scans_once(tmp_path, monkeypatch):
+    """并发首访：8 个线程同时冷启动，只应扫一次 vault。"""
+    import threading
+    import time
+
+    calls: list[int] = []
+    barrier = threading.Barrier(8)
+
+    def fake_root():
+        calls.append(1)
+        time.sleep(0.05)          # 放大扫描窗口，让竞态稳定暴露
+        d = tmp_path / "vault"
+        d.mkdir(exist_ok=True)
+        (d / "a.md").write_text('uid: "u1"\n', encoding="utf-8")
+        return d
+
+    monkeypatch.setattr(cs, "_vault_root", fake_root)
+    monkeypatch.setattr(cs, "_VAULT_INDEX_CACHE", None)
+    monkeypatch.setattr(cs, "_VAULT_INDEX_TTL", 600.0)
+
+    results: list[dict] = []
+
+    def worker():
+        barrier.wait()
+        results.append(cs._vault_index())
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert len(results) == 8
+    assert len(calls) == 1, f"并发冷启动扫了 {len(calls)} 次，应为 1"
+    assert all(r.get("u1") == "a.md" for r in results)
+
+
+def test_vault_index_failure_caches_empty(monkeypatch):
+    """vault 不可用要缓存空结果，避免每个请求都重试全量扫描。"""
+    calls: list[int] = []
+
+    def boom():
+        calls.append(1)
+        raise RuntimeError("vault missing")
+
+    monkeypatch.setattr(cs, "_vault_root", boom)
+    monkeypatch.setattr(cs, "_VAULT_INDEX_CACHE", None)
+    assert cs._vault_index() == {}
+    assert cs._vault_index() == {}
+    assert len(calls) == 1

@@ -123,8 +123,29 @@ class BadRequest(ValueError):
     """
 
 
+# S6（R297）：请求级 trace id。ThreadingHTTPServer 每请求一线程，
+# threading.local 不会跨请求串。rid 放在时间戳**之后**，不破坏 alerts() 的
+# 行首正则（它只读 pipeline/supervisor/watchdog/selfcheck，不含 console.log，
+# 但保持行首格式不变仍是最稳的做法）。
+_req_ctx = threading.local()
+
+
+def current_rid() -> str:
+    """当前请求的短 trace id；非请求线程（守护派生的后台任务）返回空串。"""
+    return getattr(_req_ctx, "rid", "")
+
+
+def rid_header() -> str:
+    """给派生子进程日志写头行用；无请求上下文时返回空串，不污染日志。"""
+    rid = current_rid()
+    return f"[rid={rid}] " if rid else ""
+
+
 def log(msg: str) -> None:
-    line = f"[{datetime.now():%m-%d %H:%M:%S}] {msg}"
+    rid = current_rid()
+    line = f"[{datetime.now():%m-%d %H:%M:%S}]"
+    line += f" [rid={rid}]" if rid else ""
+    line += f" {msg}"
     with _log_lock:
         try:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -291,7 +312,7 @@ ALERT_ACK_KEY = "console_alert_acked"
 def load_alert_acks() -> dict[str, str]:
     """读已忽略的告警 key → 忽略时间。读不到返回空 dict。"""
     from core import store
-    conn = sqlite3.connect(DB, timeout=10)
+    conn = _ro_conn()
     try:
         raw = store.get_app_state(conn, ALERT_ACK_KEY) or ""
     except sqlite3.Error:
@@ -308,12 +329,10 @@ def load_alert_acks() -> dict[str, str]:
 
 
 def save_alert_acks(acks: dict[str, str]) -> None:
+    # S5：写路径走 store.connect()（内部管迁移 + 统一 WAL/timeout/row_factory）。
     from core import store
-    conn = sqlite3.connect(DB, timeout=10)
-    try:
+    with store.connect(Path(DB)) as conn:
         store.set_app_state(conn, ALERT_ACK_KEY, json.dumps(acks, ensure_ascii=False))
-    finally:
-        conn.close()
 
 
 def alerts(limit: int = 10) -> list[dict]:
@@ -454,8 +473,7 @@ def review_state(uid: str) -> dict:
     前端不会因此报错。
     """
     try:
-        conn = sqlite3.connect(DB, timeout=10)
-        conn.row_factory = sqlite3.Row
+        conn = _ro_conn()
         try:
             r = conn.execute(
                 "select i.decision_layer, i.decision_status, i.keep_status,"
@@ -685,8 +703,7 @@ def bodyqueue_page() -> dict:
 
     done/closed 不列明细（只有计数），列表页只放还活着的两类：
     pending（等退避重试）与 dead（等你处置）。"""
-    conn = sqlite3.connect(DB, timeout=10)
-    conn.row_factory = sqlite3.Row
+    conn = _ro_conn()
     try:
         stats = {r["status"]: r["n"] for r in conn.execute(
             "select status, count(*) as n from body_retry_queue group by status")}
@@ -725,24 +742,24 @@ def bodyqueue_close(uid: str, note: str) -> dict:
     if not str(uid or "").strip():
         raise BadRequest("uid 不能为空")
     note = (note or "").strip()[:120]
-    conn = sqlite3.connect(DB, timeout=10)
-    try:
-        # R291：**不能混用**命名参数（:note）与位置参数（?）——
-        # Python sqlite3 遇到混用会按位置给「?」编号，于是命名参数那一位
-        # 变成没有名字的 Binding，报「Binding 2 has no name, but you
-        # supplied a dictionary (which has only names)」。实测用户点
-        # 「关闭」必失败。统一改成全命名参数。
+    # S5：写路径走 store.connect()（内部 commit + 统一 WAL/timeout）。
+    from core import store
+    # S5：Path() 包装兼容测试 monkeypatch 成 str 的 DB。
+    # R291：**不能混用**命名参数（:note）与位置参数（?）——
+    # Python sqlite3 遇到混用会按位置给「?」编号，于是命名参数那一位
+    # 变成没有名字的 Binding，报「Binding 2 has no name, but you
+    # supplied a dictionary (which has only names)」。实测用户点
+    # 「关闭」必失败。统一改成全命名参数。
+    with store.connect(Path(DB)) as conn:
         cur = conn.execute(
             """update body_retry_queue set status='closed',
                    last_error = '人工关闭' || (:note),
                    updated_at = datetime('now','localtime')
                where uid = :uid and status = 'dead'""",
             {"note": ("：" + note) if note else "", "uid": uid})
-        conn.commit()
-    finally:
-        conn.close()
-    return {"ok": cur.rowcount > 0,
-            "message": "已关闭" if cur.rowcount > 0
+        changed = cur.rowcount > 0
+    return {"ok": changed,
+            "message": "已关闭" if changed
             else "没有可关闭的 dead 记录（可能已被重试救回）"}
 
 
@@ -755,8 +772,7 @@ def compare_page(uid: str) -> dict:
     uid = str(uid or "").strip()
     if not uid:
         raise BadRequest("uid 不能为空")
-    conn = sqlite3.connect(DB, timeout=10)
-    conn.row_factory = sqlite3.Row
+    conn = _ro_conn()
     try:
         i = conn.execute(
             "select title, source_url from items where uid = ?", (uid,)).fetchone()
@@ -804,6 +820,8 @@ def ima_reconcile_page(refresh: bool = False) -> dict:
         import subprocess
         import proc_flags  # noqa: E402
         out = open(LOG_DIR / "console-spawn.log", "a", encoding="utf-8")
+        out.write(rid_header() + "action=ima_reconcile 派生日志开始\n")
+        out.flush()
         try:
             p = proc_flags.popen(
                 [sys.executable, str(SCRIPTS / "ima_reconcile.py"),
@@ -839,7 +857,8 @@ def ima_reconcile_page(refresh: bool = False) -> dict:
 
 
 def _ro_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{DB.as_posix()}?mode=ro", uri=True, timeout=30)
+    # S5：热路径只读统一入口。Path() 包装兼容测试里 monkeypatch 成 str 的 DB。
+    conn = sqlite3.connect(f"file:{Path(DB).as_posix()}?mode=ro", uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -857,7 +876,7 @@ def graph_page() -> dict:
     走 classify_item → DOMAIN_GROUP）。边 = 主题条目落在各卷的数量。
     纯聚合查询、毫秒级，无分页必要（15 主题 × ~18 卷上限）。
     """
-    conn = sqlite3.connect(DB, timeout=10)
+    conn = _ro_conn()
     try:
         rows = conn.execute("""
             select t.name, coalesce(nullif(i.bucket, ''), '未归类'), count(*)
@@ -1484,6 +1503,10 @@ def unclassified_decide(uids: list[str], action: str, domain: str = "") -> dict:
 
 _VAULT_INDEX_TTL = 600.0
 _VAULT_INDEX_CACHE: tuple[float, dict[str, str]] | None = None
+# H5（R297）：读—扫—写三步同锁。多线程 HTTPServer 下两个线程同时发现
+# 缓存过期会各扫一遍全 vault（约 1 秒 / 4000 文件），白耗 CPU 且后写覆盖先写。
+# 锁内扫描 10 分钟才发生一次，代价可接受；结果字典在锁内构建后一次性发布。
+_vault_index_lock = threading.Lock()
 
 
 def _vault_index() -> dict[str, str]:
@@ -1500,30 +1523,38 @@ def _vault_index() -> dict[str, str]:
     vault 不在就返回空索引（调用方据此降级为"不给链接"，不报错）。
     """
     global _VAULT_INDEX_CACHE
+    # 锁外快检：tuple 赋值是原子的，命中就直接返回，不阻塞其它请求。
     now = time.time()
-    if _VAULT_INDEX_CACHE and now - _VAULT_INDEX_CACHE[0] < _VAULT_INDEX_TTL:
-        return _VAULT_INDEX_CACHE[1]
-    out: dict[str, str] = {}
-    try:
-        root = _vault_root()
-    except Exception:      # noqa: BLE001 - vault 不可用不该让接口 500
+    cached = _VAULT_INDEX_CACHE
+    if cached and now - cached[0] < _VAULT_INDEX_TTL:
+        return cached[1]
+    with _vault_index_lock:
+        # 双检：等锁期间别的线程可能已扫完，避免重复扫全 vault。
+        now = time.time()
+        cached = _VAULT_INDEX_CACHE
+        if cached and now - cached[0] < _VAULT_INDEX_TTL:
+            return cached[1]
+        out: dict[str, str] = {}
+        try:
+            root = _vault_root()
+        except Exception:      # noqa: BLE001 - vault 不可用不该让接口 500
+            _VAULT_INDEX_CACHE = (now, out)
+            return out
+        pat = re.compile(r'^uid:\s*"?([^"\n]+)"?', re.M)
+        try:
+            for p in root.rglob("*.md"):
+                try:
+                    head = p.read_text(encoding="utf-8", errors="ignore")[:900]
+                except OSError:
+                    continue
+                m = pat.search(head)
+                if m:
+                    out.setdefault(m.group(1).strip(),
+                                   p.relative_to(root).as_posix())
+        except OSError:
+            pass
         _VAULT_INDEX_CACHE = (now, out)
         return out
-    pat = re.compile(r'^uid:\s*"?([^"\n]+)"?', re.M)
-    try:
-        for p in root.rglob("*.md"):
-            try:
-                head = p.read_text(encoding="utf-8", errors="ignore")[:900]
-            except OSError:
-                continue
-            m = pat.search(head)
-            if m:
-                out.setdefault(m.group(1).strip(),
-                               p.relative_to(root).as_posix())
-    except OSError:
-        pass
-    _VAULT_INDEX_CACHE = (now, out)
-    return out
 
 
 def home_page(limit: int = 8) -> dict:
@@ -1645,7 +1676,7 @@ def collect_page() -> dict:
             "failed": failed,
             "md": text[:8000],
         })
-    conn = sqlite3.connect(DB, timeout=10)
+    conn = _ro_conn()
     try:
         unassigned = conn.execute(
             "select count(*) from items i where not exists "
@@ -2185,6 +2216,10 @@ def run_action(action: str) -> dict:
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     out = open(LOG_DIR / "console-spawn.log", "a", encoding="utf-8")
+    # S6：派生日志首行打 rid，和 console.log 的同一请求对得上时间线。
+    # 只由父进程写一次，子进程后续输出仍追加到同一文件。
+    out.write(rid_header() + f"action={action} 派生日志开始\n")
+    out.flush()
     # R297：句柄统一由 finally 关。⚠ 子进程拿到的是 DuplicateHandle 副本，
     # 父进程 close 不影响它继续写日志（proc_flags.popen 走标准 Popen）。
     # 原实现 start/sync/bili 分支 return 前没关 out；backup/selfcheck 分支
@@ -2238,6 +2273,8 @@ def run_action(action: str) -> dict:
             # 凭证失效时脚本会提示重扫。独立日志，不混进抖音同步输出。
             vpy = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
             blog = open(LOG_DIR / "console-bili.log", "a", encoding="utf-8")
+            blog.write(rid_header() + f"action=bili 派生日志开始\n")
+            blog.flush()
             try:
                 p = proc_flags.popen(
                     [str(vpy), "-u", str(SCRIPTS / "bilibili_import.py"), "--favorites", "600"],
@@ -2255,6 +2292,8 @@ def run_action(action: str) -> dict:
             # 与守护/轮转同源，不在这里另造一份备份逻辑。
             vpy = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
             blog = open(LOG_DIR / "console-backup.log", "a", encoding="utf-8")
+            blog.write(rid_header() + f"action=backup 派生日志开始\n")
+            blog.flush()
             try:
                 p = proc_flags.popen(
                     [str(vpy), "-u", str(SCRIPTS / "backup_guard.py"),
@@ -2273,6 +2312,8 @@ def run_action(action: str) -> dict:
             # 不阻塞 HTTP；日志落独立文件，页面 3s/9s 后刷新只读结果页。
             vpy = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
             slog = open(LOG_DIR / "console-selfcheck.log", "a", encoding="utf-8")
+            slog.write(rid_header() + f"action=selfcheck 派生日志开始\n")
+            slog.flush()
             try:
                 p = proc_flags.popen(
                     [str(vpy), "-u", str(SCRIPTS / "selfcheck.py"), "--force"],
@@ -2293,6 +2334,15 @@ def run_action(action: str) -> dict:
 # --------------------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
     server_version = "KBConsole/1.0"
+
+    def handle_one_request(self):
+        # S6：每个 HTTP 请求生成短 rid，do_GET/do_POST 内部所有 log() 自动带上。
+        # 用 try/finally 清理，避免 keep-alive 下 rid 串到下一个请求。
+        _req_ctx.rid = secrets.token_hex(4)
+        try:
+            super().handle_one_request()
+        finally:
+            _req_ctx.rid = ""
 
     def log_message(self, fmt, *args):     # 默认会往 stderr 刷，pythonw 下是空的
         log("http " + (fmt % args))
