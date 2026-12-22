@@ -355,22 +355,79 @@ R18 实测发现，`core/store.py` 的 `backfill_media_kind()` 与
 
 ---
 
+## 十一、环境变量总表（2026-12-22 补）
+
+> 来源：`grep -rn "os.environ\|os.getenv" scripts/ core/`，逐条读上下文整理。
+> **只列变量名，不列值**——凭据实际值存 `config/` 或由系统注入，禁止写进文档。
+> 「默认」为代码里的兜底值；标「无」表示没设时走该脚本自己的分支逻辑。
+
+### 11.1 控制台 / 守护
+
+| 变量名 | 默认 | 谁读 | 作用 |
+|---|---|---|---|
+| `KB_CONSOLE_HOST` | `127.0.0.1` | `console_server.py:85` | 控制台监听地址 |
+| `KB_CONSOLE_PORT` | `core/daemon_ports.py` 的 `CONSOLE_PORT` | `console_server.py:87` | 控制台端口（默认 18888） |
+| `APPDATA` | 系统提供 | `console_server.py:1044` | 定位 Obsidian 配置，解析 vault 真身 |
+| `USERPROFILE` | 系统提供 | `rebuild_when_idle.py:46` | 用户目录兜底 |
+| `TEMP` | `/tmp` | `verify_pending_popup.py:52` | 弹窗验证的临时目录 |
+| `PYTHONPATH` | 清空 | `selfcheck.py:7045` | 子进程隔离，避免继承污染 |
+
+### 11.2 采集 / 转录
+
+| 变量名 | 默认 | 谁读 | 作用 |
+|---|---|---|---|
+| `DOUYIN_PAGE_DELAY` | 无（采集路径设 `2.0`） | `console_server.py:2224`、`core/cli.py:224` | 抖音翻页延迟，慢一点抗风控 |
+| `DOUYIN_SKIP_PLAY_URL_REFRESH` | 无 | `console_server.py`、`core/cli.py:224` | 定时同步跳过播放 URL 刷新 |
+| `DOUYIN_FAVORITES_CONFIG` | 项目 `config/config.json` | `core/account_status.py:108` | 让状态探测子进程读同一份配置 |
+| `DOUYIN_FAVORITES_PROFILE_DIR` | 项目 `profile` | `pipeline_daemon.py:1200`、`account_status.py:108` | 浏览器登录态目录 |
+| `WHISPER_DEVICE` | 无（非 `cpu` 即尝试 GPU） | `bilibili_transcribe.py:89`、`transcribe_batch.py:341` | 转录设备选择 |
+| `WHISPER_REQUIRE_GPU` | 无（`1` = 强制 GPU） | 同上 `:90` / `:344` | 没 GPU 就直接失败，不静默降级 |
+| `HF_HUB_CACHE` | 项目 `models` | `ab_test_models.py:18`、`pipeline_daemon.py:1201` | 模型缓存目录 |
+| `HF_HUB_OFFLINE` | 空（`1` = 离线） | `core/offline.py:50` | 断网跑模型 |
+| `PATH` | 系统提供 | 多个转录脚本 | 追加项目 bin 目录后找 ffmpeg 等 |
+
+### 11.3 ima（投递 / 对账）
+
+| 变量名 | 默认 | 谁读 | 作用 |
+|---|---|---|---|
+| `IMA_KB_ID` | 空 | `core/ima_target.py:34` | 目标知识库 ID，覆盖配置文件 |
+| `IMA_PLATFORM_FOLDER` | 空 | `core/ima_target.py:46` | 平台文件夹名覆盖 |
+| `IMA_MIN_INTERVAL` | `0.4` | `ima_openapi.py:109` | 调用最小间隔（秒），限流 |
+| `IMA_USE_PROXY` | 空（`1` = 启用） | `ima_openapi.py:85` | 代理开关 |
+| `IMA_UPLOAD_CONFIRM` | 空（`1` = 确认） | `core/upload_gate.py:30` | 投递确认闸门；**默认不自动投递** |
+| `IMA_OPENAPI_CLIENTID` | 空（回退 `config/client_id`） | `ima_openapi.py:57` | ima 凭据，值禁止入库 |
+| `IMA_OPENAPI_APIKEY` | 空（回退 `config/api_key`） | `ima_openapi.py:57` | ima 凭据，值禁止入库 |
+| `CODEBUDDY_MCP_CONFIG` | 空 | `ima_mcp_client.py:57`、`push_via_mcp.py:35` | MCP 配置 JSON（含凭据，勿打印） |
+
+### 11.4 其它
+
+| 变量名 | 默认 | 谁读 | 作用 |
+|---|---|---|---|
+| `OBSIDIAN_VAULT` | 无 | `build_obsidian.py:66`、`download_obsidian_images.py:31`、`selfcheck.py:4937` | 覆盖 vault 路径；正常从 `%APPDATA%/obsidian/obsidian.json` 解析 |
+| `OLLAMA_NUM_PARALLEL` | `0` | `check_toolchain.py:166` | ollama 并发数 |
+| `OLLAMA_KEEP_ALIVE` | 空 | `check_toolchain.py:221` | 模型驻留时长 |
+| `VECTOR_INDEX_PYTHON` | 无 | `rebuild_when_idle.py:43` | 索引脚本的解释器覆盖 |
+| `FEISHU_WEBHOOK_URL` | 空 | `refresh_new_favorites.py:114` | 飞书通知 webhook（配置文件优先） |
+
+> ⚠ 改这些环境变量属于改运行行为。按红线三：**不可逆操作先讲影响与回滚**，
+> 尤其是 `IMA_UPLOAD_CONFIRM=1`（会打开投递闸门）和 `WHISPER_REQUIRE_GPU=1`（没 GPU 直接失败）。
+
 ## 最后核对
 
 > 本行由 Q268 守卫校验。改了本文档里的路径/数字/基线，**同批更新本块**；
 > 守卫会拿这里的事实与现码/生产库对账，对不上就报红（不是"戳存在"就算过）。
 
-- **核对日期**：2026-12-19
+- **核对日期**：2026-12-21
 - **核对方式**：`python scripts/selfcheck.py --force`（全量）+ 生产库 SQL 只读对账
-- **本轮基线**：`items 4190` 条｜`selfcheck 304 通过 / 0 警告 / 0 失败`｜
-  `pytest 755 passed`｜`audit 18 PASS / 2 WARN / 0 FAIL`
+- **本轮基线**：`items 4210` 条｜`selfcheck 316 通过 / 0 警告 / 0 失败`｜
+  `pytest 854 passed`｜`audit 19 PASS / 2 WARN / 0 FAIL`
 - **守护端口**：`18735`（单实例锁）｜`18736`（supervisor 锁）｜控制台 `18888`
 - **卷实物**：`douyin-kb` 3452 md｜`ima-export` 90 卷（条目去重 3801）｜vault 真身 `F:\Obsidian仓库`
 
 <!-- Q268-FACTS
-items=4189
-selfcheck=304
-pytest=755
+items=4210
+selfcheck=316
+pytest=854
 daemon_port=18735
 console_port=18888
 -->

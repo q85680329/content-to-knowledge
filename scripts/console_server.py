@@ -21,6 +21,7 @@
   GET  /api/progress     实时进度快照（复用 publish_progress.build_snapshot）
   GET  /api/events       同步记录（ledger.promotions 按天汇总）
   GET  /api/alerts       告警（从 logs 里捞 ERROR / Traceback / 守护退出）
+  GET  /api/accounts     抖音/B站登录状态与失效提醒（只读、缓存 10 分钟）
   GET  /api/review       复核队列（复用 upload_review_queue.fetch_suspects）
   POST /api/review/decide  {uid, decision}  本机落库（复用 apply_review_decisions）
   GET  /api/log?name=&lines=   日志尾部
@@ -36,6 +37,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -105,6 +107,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 # E5：LLM 用量读「专用小库 + 旧 catalog 历史」合并视图，不再只认主库。
 from core.llm_ledger import ledger_reader  # noqa: E402
+from core import account_status as _accounts  # noqa: E402
 
 _log_lock = threading.Lock()
 
@@ -270,10 +273,58 @@ def _alert_level(line: str, source: str = "") -> str | None:
     return None
 
 
+def alert_key_of(created_at: str, tech: str, message: str) -> str:
+    """R291：告警的稳定标识——「时间|来源|消息」的 md5 短哈希。
+
+    前端原来用 join 拼字符串当 key，长度可达 240 字符，放进 DOM 属性
+    又放进 sessionStorage/后端都不合适。改成后端算好的短哈希，
+    前后端共用同一个口径，前端不再自己拼。
+    """
+    raw = "|".join([created_at or "", tech or "", message or ""])[:400]
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()[:16]
+
+
+# R291：已忽略告警的存储 key（app_state 表，单行 JSON 字典）。
+ALERT_ACK_KEY = "console_alert_acked"
+
+
+def load_alert_acks() -> dict[str, str]:
+    """读已忽略的告警 key → 忽略时间。读不到返回空 dict。"""
+    from core import store
+    conn = sqlite3.connect(DB, timeout=10)
+    try:
+        raw = store.get_app_state(conn, ALERT_ACK_KEY) or ""
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def save_alert_acks(acks: dict[str, str]) -> None:
+    from core import store
+    conn = sqlite3.connect(DB, timeout=10)
+    try:
+        store.set_app_state(conn, ALERT_ACK_KEY, json.dumps(acks, ensure_ascii=False))
+    finally:
+        conn.close()
+
+
 def alerts(limit: int = 10) -> list[dict]:
-    """从日志里捞异常行。只认硬信号，避免把「转录失败 417 条」这种常态噪声刷上来。"""
+    """从日志里捞异常行。只认硬信号，避免把「转录失败 417 条」这种常态噪声刷上来。
+
+    R291：每行带稳定 `key`（alert_key_of 算的短哈希）与 `acked`（是否已忽略），
+    前端据此做「忽略」按钮与角标计数。
+    """
     out: list[dict] = []
     seen: set[str] = set()
+    acked = load_alert_acks()
     for name in ("pipeline.log", "supervisor_console.log", "watchdog_console.log", "selfcheck.log"):
         path = LOG_DIR / name
         if not path.exists():
@@ -285,6 +336,13 @@ def alerts(limit: int = 10) -> list[dict]:
         all_lines = [ln.strip() for ln in text.splitlines()]
         lines = [(ln, _alert_level(ln, name)) for ln in all_lines]
         lines = [(ln, lv) for ln, lv in lines if ln and lv]
+        # R281：无时间戳的旧块不再当「当前告警」。实测两条都是已修的历史误报：
+        # ① selfcheck.log 里 Q152 检查项的**标题文字**含 Traceback/ERROR，被
+        #    告警正则当成失败行（该项本身讲的是「不再误判」）；
+        # ② supervisor_console.log 的裸 Traceback 是已修的 GBK 打印问题。
+        # 原始日志仍在日志页可查，这里只清理角标与告警页的假信号。
+        lines = [(ln, lv) for ln, lv in lines
+                 if re.match(r"^\[(\d{4}-\d{2}-\d{2})[ T]\d{2}:\d{2}:\d{2}\]", ln)]
         for ln, level in reversed(lines[-40:]):
             key = re.sub(r"^\W*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\]?\s*", "", ln)[:120]
             if key in seen:
@@ -305,9 +363,12 @@ def alerts(limit: int = 10) -> list[dict]:
             time_unknown = m is None
             when = f"{m.group(1)}T{m.group(2)}+08:00" if m else ""
             msg = re.sub(r"^\[[^\]]{8,30}\]\s*", "", ln)
+            akey = alert_key_of(when, name, msg[:300])
             out.append({
                 "kind": "alert",
                 "status": level,
+                "key": akey,
+                "acked": akey in acked,
                 "created_at": when,
                 "time_unknown": time_unknown,
                 "message": msg[:300],
@@ -317,6 +378,34 @@ def alerts(limit: int = 10) -> list[dict]:
             if len(out) >= limit:
                 return out
     return out
+
+
+def alert_ack(key: str, acked: bool = True) -> dict:
+    """R291：忽略 / 取消忽略一条告警。
+
+    告警本身来自日志（不可编辑），「处理掉」只能记一份忽略名单。
+    名单落 app_state（key=console_alert_acked，JSON 字典 key→时间戳），
+    跨会话有效——这正是 R95 已读水位线做不到的（它存在 sessionStorage，
+    关掉浏览器就没了）。
+
+    只影响角标与列表默认过滤，**不删日志、不改原始记录**：日志页仍能
+    查到全部历史。忽略是有据可查的显式操作，不是「消失」。
+    """
+    k = str(key or "").strip()
+    if not k:
+        raise BadRequest("key 不能为空")
+    if not re.fullmatch(r"[0-9a-f]{8,40}", k):
+        raise BadRequest("key 格式不合法")
+    acks = load_alert_acks()
+    if acked:
+        acks[k] = datetime.now().isoformat(timespec="seconds")
+    else:
+        acks.pop(k, None)
+    save_alert_acks(acks)
+    return {"ok": True, "key": k, "acked": acked,
+            "total_acked": len(acks),
+            "message": "已忽略该告警（角标不再计它，日志仍可查）" if acked
+            else "已取消忽略"}
 
 
 def review_page(limit: int = 20, offset: int = 0, source: str = "all",
@@ -638,11 +727,16 @@ def bodyqueue_close(uid: str, note: str) -> dict:
     note = (note or "").strip()[:120]
     conn = sqlite3.connect(DB, timeout=10)
     try:
+        # R291：**不能混用**命名参数（:note）与位置参数（?）——
+        # Python sqlite3 遇到混用会按位置给「?」编号，于是命名参数那一位
+        # 变成没有名字的 Binding，报「Binding 2 has no name, but you
+        # supplied a dictionary (which has only names)」。实测用户点
+        # 「关闭」必失败。统一改成全命名参数。
         cur = conn.execute(
             """update body_retry_queue set status='closed',
                    last_error = '人工关闭' || (:note),
                    updated_at = datetime('now','localtime')
-               where uid = ? and status = 'dead'""",
+               where uid = :uid and status = 'dead'""",
             {"note": ("：" + note) if note else "", "uid": uid})
         conn.commit()
     finally:
@@ -710,13 +804,15 @@ def ima_reconcile_page(refresh: bool = False) -> dict:
         import subprocess
         import proc_flags  # noqa: E402
         out = open(LOG_DIR / "console-spawn.log", "a", encoding="utf-8")
-        p = proc_flags.popen(
-            [sys.executable, str(SCRIPTS / "ima_reconcile.py"),
-             "--out", str(latest)],
-            cwd=str(ROOT), stdout=out, stderr=out,
-            stdin=subprocess.DEVNULL, close_fds=True,
-        )
-        out.close()
+        try:
+            p = proc_flags.popen(
+                [sys.executable, str(SCRIPTS / "ima_reconcile.py"),
+                 "--out", str(latest)],
+                cwd=str(ROOT), stdout=out, stderr=out,
+                stdin=subprocess.DEVNULL, close_fds=True,
+            )
+        finally:
+            out.close()
         return {
             "status": "running",
             "pid": p.pid,
@@ -897,12 +993,52 @@ def _query_task(name: str) -> dict:
     return out
 
 
+def _list_project_tasks() -> list[str]:
+    """R281：运行时枚举 DouyinKB*，替代写死的 _TASKS。
+
+    写死清单已经漏掉 Console 与新增的 StartupCollect，却一直显示不存在的
+    RefreshNewFavorites——用户以为开机总入口没装上。schtasks 输出是 GBK，
+    与 _query_task 同样手动解码；枚举失败返回空，绝不回退到旧清单。
+    """
+    try:
+        r = proc_flags.run(
+            ["schtasks", "/query", "/fo", "LIST"],
+            capture_output=True, timeout=25,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    raw = r.stdout or b""
+    text = ""
+    for enc in ("utf-8", "gbk"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text:
+        text = raw.decode("utf-8", errors="ignore")
+    names = []
+    for line in text.splitlines():
+        # 中文 Windows 输出「任务名:」，英文系统才是 TaskName:。
+        # 只认英文会漏掉 Console（负向测试实测抓到）。
+        label = "TaskName:" if "TaskName:" in line else (
+            "任务名:" if "任务名:" in line else "")
+        if not label:
+            continue
+        name = line.split(label, 1)[1].strip().strip('"')
+        # 任务路径形如 \DouyinKB_Console，取最后一段
+        name = name.rsplit("\\", 1)[-1]
+        if name.startswith("DouyinKB_") and name not in names:
+            names.append(name)
+    return sorted(names)
+
+
 def tasks_page() -> dict:
     with _task_lock:
         if _task_cache["data"] and time.time() - _task_cache["at"] < _TASK_TTL:
             return _task_cache["data"]
         epoch = _task_cache["epoch"]
-    tasks = [_query_task(n) for n in _TASKS]
+    tasks = [_query_task(n) for n in _list_project_tasks()]
     watchdog = ""
     try:
         startup_dir = Path(os.environ.get("APPDATA", "")) / \
@@ -1211,31 +1347,325 @@ def topics_page(per_topic: int = 12) -> dict:
     return {"topics": topics, "total": len(topics)}
 
 
+def _unclassified_files() -> list[Path]:
+    """待归类目录下的 md 文件列表（**唯一来源**，R295）。
+
+    口径：vault 里 ``10-知识库/02-待判断/待归类/`` 下的 ``*.md`` 文件数。
+    这是「待归类条数」的唯一权威落点 —— 控制台与 Obsidian 看到的是同一份。
+
+    ⚠ 以前 ``unclassified_page`` 的 ``total`` 用的是 ``len(rows)``，
+    而 rows 受 ``limit`` 截断 → 文件数超过 limit 时 total 会**少报**
+    （例如 limit=1 时报 1，实际 33）。R295 起 total 与主页磁贴都走本函数，
+    两处数字必然一致（禁错清单 §二：同一事实不许两处口径）。
+    """
+    d = _vault_root() / "10-知识库" / "02-待判断" / "待归类"
+    if not d.is_dir():
+        return []
+    try:
+        return sorted(d.glob("*.md"))
+    except OSError:
+        return []
+
+
 def unclassified_page(limit: int = 200) -> dict:
     """R202：待归类看板——vault 02-待判断/待归类 是唯一权威落点，
     控制台直接读 vault 目录，保证与 Obsidian 里看到的一模一样。
+
+    R295：``total`` 改为**文件总数**（不再被 limit 截断），
+    与主页磁贴同源（见 ``_unclassified_files``）。
     """
-    d = _vault_root() / "10-知识库" / "02-待判断" / "待归类"
+    files = _unclassified_files()
     rows: list[dict] = []
-    if d.is_dir():
-        for p in sorted(d.glob("*.md")):
+    for p in files[:limit]:
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore").split(
+                "<!-- AUTO", 1)[0]
+        except OSError:
+            continue
+        # R281：必须带 uid。vault 笔记 frontmatter 本来就有 uid，
+        # 旧正则只抓 no（21-0724）→ 前端拿 no 当 uid 调对照/批量处置，
+        # 库里根本没有这个主键，33 条全部「没有这条记录」。
+        fm = dict(re.findall(
+            r'^(no|title|source|domain|author|uid):\s*"?([^"\n]*)"?',
+            text, re.M))
+        rows.append({
+            "no": (fm.get("no") or "").strip(),
+            "uid": (fm.get("uid") or "").strip(),
+            "title": (fm.get("title") or p.stem).strip(),
+            "source": (fm.get("source") or "").strip(),
+            "author": (fm.get("author") or "").strip(),
+            "file": p.name,
+        })
+    return {"rows": rows, "total": len(files),
+            "dir": str(_vault_root() / "10-知识库" / "02-待判断" / "待归类")}
+
+
+def unclassified_decide(uids: list[str], action: str, domain: str = "") -> dict:
+    """R281：待归类看板的批量动作——先登记裁定意图，再只应用本批。
+
+    为什么不能复用 ``/api/review/decide``：那是摘要/转录复核队列的语义
+    （清 faith/halluc 标记、review→core），对「领域判不出」的条目既不对症，
+    也**不会移动 vault 的待归类笔记**。这里走项目既有的 A18 两阶段链路：
+    ``review_console.post_decision`` 写意图 → ``apply_decisions.apply_batch``
+    生效（domain 写人工覆盖层，exclude 改 keep_status），保留审计链与备份。
+
+    ``reclassify`` 是规则重判：能判出领域就转成 recategorize 意图；判不出
+    明确跳过并回报，绝不硬塞一个领域。
+    """
+    import review_console as rc
+    import apply_decisions as ad
+    from core.store import connect as db_connect
+
+    if action not in ("recategorize", "exclude", "reclassify"):
+        raise BadRequest("action 必须是 recategorize、exclude 或 reclassify")
+    clean = [str(u).strip() for u in uids if str(u).strip()]
+    if not clean:
+        raise BadRequest("uids 不能为空")
+    if len(clean) > MAX_QUALITY_BATCH:
+        raise BadRequest(f"一次最多处理 {MAX_QUALITY_BATCH} 条")
+    if action == "recategorize" and not domain:
+        raise BadRequest("指定领域必须提供 domain")
+
+    skipped: list[str] = []
+    with db_connect(DB) as conn:
+        intents: list[tuple[str, str]] = []
+        for uid in clean:
+            row = conn.execute(
+                "select title from items where uid = ?", (uid,)).fetchone()
+            if row is None:
+                skipped.append(uid)
+                continue
+            act, value = action, domain
+            if action == "reclassify":
+                import plan_structure as ps
+                txt = ""
+                s = conn.execute(
+                    "select text from transcripts where uid = ?", (uid,)).fetchone()
+                if s:
+                    txt = str(s[0] or "")[:800]
+                cls = ps.classify_item_with_fallback(str(row["title"] or ""), txt)
+                doms = cls.get("domains") or []
+                value = str(doms[0]) if doms else ""
+                if not value or value not in ad.DOMAIN_KEYS:
+                    skipped.append(uid)
+                    continue
+                act = "recategorize"
             try:
-                text = p.read_text(encoding="utf-8", errors="ignore").split(
-                    "<!-- AUTO", 1)[0]
+                rc.post_decision(conn, {
+                    "uid": uid, "action": act, "new_value": value,
+                    "note": "待归类看板处置", "reviewer": "console-unclassified",
+                })
+            except ValueError as exc:
+                skipped.append(f"{uid}: {exc}")
+                continue
+            intents.append((uid, rc.ALLOWED_ACTIONS[act][0]))
+
+        if not intents:
+            return {"ok": False, "changed": 0, "skipped": skipped,
+                    "message": "没有可处置的条目（uid 不存在或规则判不出领域）"}
+
+        # 只应用本次登记的意图，别把别人还没应用的裁定顺手带上。
+        all_pending = ad.collapse(ad.pending(conn))
+        chosen = {k: v for k, v in all_pending.items() if k in set(intents)}
+        problems = ad.validate(conn, chosen)
+        if problems:
+            return {"ok": False, "changed": 0, "skipped": skipped + problems,
+                    "message": "校验未通过，未写任何生产数据"}
+        backups = [str(p) for p in ad.backup_all()]
+        res = ad.apply_batch(conn, chosen)
+        invalidate_caches()
+        changed = int(res.get("keep", 0)) + int(res.get("domain", 0))
+        return {
+            "ok": changed > 0, "changed": changed, "skipped": skipped,
+            "backups": backups,
+            "message": f"已处置 {changed} 条" + (f"，跳过 {len(skipped)} 条" if skipped else ""),
+        }
+
+
+_VAULT_INDEX_TTL = 600.0
+_VAULT_INDEX_CACHE: tuple[float, dict[str, str]] | None = None
+
+
+def _vault_index() -> dict[str, str]:
+    """uid → vault 内相对路径（Obsidian ``obsidian://open?file=`` 用）。
+
+    **为什么需要索引**：库里 ``items.note_path`` 指向的是**产出目录**
+    （D:\\douyin-knowledge\\douyin-kb\\*.md），不是用户在 Obsidian 里
+    打开的那一份（vault 内 10-知识库/01-收藏/<领域>/<标题>.md）。
+    两边文件名不同（vault 用标题命名），靠 title 反推会撞重名，
+    所以只能按 frontmatter 的 ``uid`` 建索引——这也是禁错清单 §3.4
+    要求的唯一可靠键。
+
+    扫全 vault 约 1 秒 / 4000 文件，故缓存 10 分钟。
+    vault 不在就返回空索引（调用方据此降级为"不给链接"，不报错）。
+    """
+    global _VAULT_INDEX_CACHE
+    now = time.time()
+    if _VAULT_INDEX_CACHE and now - _VAULT_INDEX_CACHE[0] < _VAULT_INDEX_TTL:
+        return _VAULT_INDEX_CACHE[1]
+    out: dict[str, str] = {}
+    try:
+        root = _vault_root()
+    except Exception:      # noqa: BLE001 - vault 不可用不该让接口 500
+        _VAULT_INDEX_CACHE = (now, out)
+        return out
+    pat = re.compile(r'^uid:\s*"?([^"\n]+)"?', re.M)
+    try:
+        for p in root.rglob("*.md"):
+            try:
+                head = p.read_text(encoding="utf-8", errors="ignore")[:900]
             except OSError:
                 continue
-            fm = dict(re.findall(r'^(no|title|source|domain|author):\s*"?([^"\n]*)"?',
-                                 text, re.M))
-            rows.append({
-                "no": (fm.get("no") or "").strip(),
-                "title": (fm.get("title") or p.stem).strip(),
-                "source": (fm.get("source") or "").strip(),
-                "author": (fm.get("author") or "").strip(),
-                "file": p.name,
-            })
-            if len(rows) >= limit:
-                break
-    return {"rows": rows, "total": len(rows), "dir": str(d)}
+            m = pat.search(head)
+            if m:
+                out.setdefault(m.group(1).strip(),
+                               p.relative_to(root).as_posix())
+    except OSError:
+        pass
+    _VAULT_INDEX_CACHE = (now, out)
+    return out
+
+
+def home_page(limit: int = 8) -> dict:
+    """R295：主页聚合数据——「最近入库」列表 + 首页磁贴要的待归类条数。
+
+    **口径（唯一来源，和 ``build_briefing._new_items`` 同源）**：
+      判据是 ``items.first_seen`` —— 首次进入本机库的时刻。
+
+    ⚠ 为什么不用 ``last_seen``：那是"最近一次采集又看到了"，
+    刷新即变，用它排序会天天刷出同一批老条目。
+    ⚠ 为什么不用 ``decided_at``：那是判定层落判时刻，
+    批量重判会一次性把上千条同时刷成"刚刚"。
+    ⚠ **首次批量导入不算新增**：实测 3343 条的 first_seen 都落在导入当天
+    （2026-12-03），把它们算进"最近入库"会变成一份导入清单。
+    这里沿用 ``build_briefing._baseline_day`` 的做法：**排除最早那一天**。
+
+    只读，不写库。
+    """
+    conn = _ro_conn()
+    try:
+        base = conn.execute(
+            "select min(substr(first_seen,1,10)) from items where first_seen != ''"
+        ).fetchone()[0] or ""
+        rows = conn.execute(
+            "select i.uid, i.title, i.platform, i.first_seen, i.source_url,"
+            "       i.bucket, i.seq, s.summary, s.value"
+            " from items i left join summaries s on s.uid = i.uid"
+            " where i.first_seen != '' and substr(i.first_seen,1,10) > ?"
+            " order by i.first_seen desc, i.seq desc limit ?",
+            (base, limit)).fetchall()
+        # 基线之后的**真实总量**（不受 limit 截断）——磁贴上的「近 N 条」用它。
+        new_total = int(conn.execute(
+            "select count(*) from items "
+            " where first_seen != '' and substr(first_seen,1,10) > ?",
+            (base,)).fetchone()[0])
+    finally:
+        conn.close()
+
+    # 待归类条数：走 _unclassified_files()（唯一来源，与待归类页 total 同口径）。
+    try:
+        unclassified = len(_unclassified_files())
+    except Exception:      # noqa: BLE001 - vault 不可用就报 0，不 500
+        unclassified = 0
+    # Obsidian 深链用的 vault 名（Obsidian 默认用文件夹名当 vault 名）。
+    try:
+        vault_name = _vault_root().name
+    except Exception:      # noqa: BLE001
+        vault_name = ""
+
+    idx = _vault_index()
+    out: list[dict] = []
+    for r in rows:
+        rel = idx.get(r["uid"]) or ""
+        out.append({
+            "uid": r["uid"],
+            "title": r["title"] or "",
+            "platform": r["platform"] or "",
+            "first_seen": r["first_seen"] or "",
+            "source_url": r["source_url"] or "",
+            "domain": r["bucket"] or "",
+            "seq": r["seq"],
+            "summary": (r["summary"] or "")[:180],
+            "value": (r["value"] or "")[:120],
+            # vault 内路径（Obsidian URI 用）；没有就空串，前端据此不给链接
+            "vault_path": rel,
+        })
+    return {"recent": out, "total": len(out),
+            "new_total": new_total,
+            "baseline_day": base, "unclassified": unclassified,
+            "vault_name": vault_name}
+
+
+def collect_page() -> dict:
+    """R282：采集总览——开机报告 + 各源上次成功时间 + 主题未归属数。
+
+    只读。所有时间都取标记文件的 mtime 或文件内容，不拿日志 mtime 冒充
+    （Q152 教训）；没有标记就明确写「尚无记录」，不猜。
+    """
+    def _marker(name: str, label: str) -> dict:
+        p = ROOT / "config" / "state" / name
+        try:
+            value = p.read_text(encoding="utf-8").strip()
+            mtime = datetime.fromtimestamp(p.stat().st_mtime).isoformat(
+                timespec="seconds")
+            return {"name": label, "last": mtime, "value": value,
+                    "ok": True}
+        except OSError:
+            return {"name": label, "last": "", "value": "", "ok": False}
+
+    def _log_mtime(name: str, label: str) -> dict:
+        p = LOG_DIR / name
+        try:
+            return {"name": label,
+                    "last": datetime.fromtimestamp(p.stat().st_mtime).isoformat(
+                        timespec="seconds"),
+                    "value": f"{p.stat().st_size / 1024:.0f} KB", "ok": True}
+        except OSError:
+            return {"name": label, "last": "", "value": "", "ok": False}
+
+    sources = [
+        _marker(".last_big_refresh", "抖音收藏"),
+        _marker(".last_bili_refresh", "B站收藏"),
+        _log_mtime("child-ingest_sources.log", "Obsync / 收件箱入库"),
+        _log_mtime("child-collect_inputs.log", "本地 / WPS / 百度网盘"),
+        _marker(".last_nightly_maintenance", "夜间维护"),
+    ]
+    reports = []
+    for p in sorted((ROOT / "output").glob("开机采集报告-*.md"),
+                    key=lambda x: x.stat().st_mtime, reverse=True)[:10]:
+        try:
+            text = p.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        failed = len(re.findall(r"^## ✗", text, re.M))
+        reports.append({
+            "name": p.name,
+            "time": datetime.fromtimestamp(p.stat().st_mtime).isoformat(
+                timespec="seconds"),
+            "failed": failed,
+            "md": text[:8000],
+        })
+    conn = sqlite3.connect(DB, timeout=10)
+    try:
+        unassigned = conn.execute(
+            "select count(*) from items i where not exists "
+            "(select 1 from topic_entries t where t.uid = i.uid)"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    from core import pending as _pending
+    try:
+        decisions = _pending.load_decisions()
+        items = _pending.list_items(decisions=decisions)
+        undecided = _pending.pending_count(items)
+        decided = len(items) - undecided
+    except (ValueError, OSError):
+        undecided = decided = 0
+    return {
+        "sources": sources, "reports": reports,
+        "unassigned": unassigned,
+        "pending": {"undecided": undecided, "decided": decided},
+    }
 
 
 def nightly_page() -> dict:
@@ -1697,7 +2127,8 @@ def _mark_action(name: str) -> None:
         log(f"写动作时间戳失败：{exc}")
 
 
-MIN_GAP = {"start": 15, "stop": 15, "sync": 300, "bili": 600}
+MIN_GAP = {"start": 15, "stop": 15, "sync": 300, "bili": 600,
+           "backup": 300, "selfcheck": 600}
 
 
 # ---------------------------------------------------------------- Q75 写接口鉴权
@@ -1754,68 +2185,109 @@ def run_action(action: str) -> dict:
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     out = open(LOG_DIR / "console-spawn.log", "a", encoding="utf-8")
+    # R297：句柄统一由 finally 关。⚠ 子进程拿到的是 DuplicateHandle 副本，
+    # 父进程 close 不影响它继续写日志（proc_flags.popen 走标准 Popen）。
+    # 原实现 start/sync/bili 分支 return 前没关 out；backup/selfcheck 分支
+    # 关的是 out 而不是自己开的 blog/slog —— 长驻控制台会累积泄漏。
+    try:
+        if action == "start":
+            p = proc_flags.popen(
+                [_pythonw(), str(SCRIPTS / "start_daemon.py"), "--with-progress"],
+                cwd=str(ROOT), stdout=out, stderr=out,
+                stdin=subprocess.DEVNULL, close_fds=True,
+            )
+            _mark_action(action)
+            log(f"action start → pid={p.pid}")
+            return {"ok": True, "message": f"已拉起守护（pid={p.pid}），10 秒后刷新看状态"}
 
-    if action == "start":
-        p = proc_flags.popen(
-            [_pythonw(), str(SCRIPTS / "start_daemon.py"), "--with-progress"],
-            cwd=str(ROOT), stdout=out, stderr=out,
-            stdin=subprocess.DEVNULL, close_fds=True,
-        )
-        _mark_action(action)
-        log(f"action start → pid={p.pid}")
-        return {"ok": True, "message": f"已拉起守护（pid={p.pid}），10 秒后刷新看状态"}
+        if action == "stop":
+            ps = ("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "
+                  + "'pipeline_supervisor|pipeline_daemon|publish_progress' }"
+                  + " | ForEach-Object { $_.ProcessId }")
+            try:
+                r = proc_flags.run(["powershell", "-NoProfile", "-Command", ps],
+                                   capture_output=True, text=True, timeout=40)
+                pids = [x for x in r.stdout.split() if x.isdigit()]
+            except subprocess.SubprocessError as exc:
+                return {"ok": False, "message": f"查进程失败：{exc}"}
+            killed = 0
+            for pid in pids:
+                k = proc_flags.run(["taskkill", "/PID", pid, "/T", "/F"],
+                                   capture_output=True, text=True, timeout=30)
+                if k.returncode == 0:
+                    killed += 1
+            _mark_action(action)
+            log(f"action stop → killed={killed} pids={pids}")
+            return {"ok": True, "message": f"已停止 {killed} 个进程"}
 
-    if action == "stop":
-        ps = ("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "
-              + "'pipeline_supervisor|pipeline_daemon|publish_progress' }"
-              + " | ForEach-Object { $_.ProcessId }")
-        try:
-            r = proc_flags.run(["powershell", "-NoProfile", "-Command", ps],
-                               capture_output=True, text=True, timeout=40)
-            pids = [x for x in r.stdout.split() if x.isdigit()]
-        except subprocess.SubprocessError as exc:
-            out.close()
-            return {"ok": False, "message": f"查进程失败：{exc}"}
-        killed = 0
-        for pid in pids:
-            k = proc_flags.run(["taskkill", "/PID", pid, "/T", "/F"],
-                               capture_output=True, text=True, timeout=30)
-            if k.returncode == 0:
-                killed += 1
+        if action == "sync":
+            env = os.environ.copy()
+            env["DOUYIN_SKIP_PLAY_URL_REFRESH"] = "1"
+            env["DOUYIN_PAGE_DELAY"] = "2.0"
+            p = proc_flags.popen(
+                ["cmd", "/c", str(ROOT / "knowledge.cmd"), "sync", "--max-items", "300"],
+                cwd=str(ROOT), stdout=out, stderr=out, stdin=subprocess.DEVNULL,
+                env=env, close_fds=True,
+            )
+            _mark_action(action)
+            log(f"action sync → pid={p.pid}")
+            return {"ok": True, "message": "已开始拉取收藏，进度看「实时进度」页（首次要扫码）"}
+
+        if action == "bili":
+            # B站收藏导入（2026-12-13）：复用已持久化的 DPAPI 凭证，通常免扫码；
+            # 凭证失效时脚本会提示重扫。独立日志，不混进抖音同步输出。
+            vpy = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
+            blog = open(LOG_DIR / "console-bili.log", "a", encoding="utf-8")
+            try:
+                p = proc_flags.popen(
+                    [str(vpy), "-u", str(SCRIPTS / "bilibili_import.py"), "--favorites", "600"],
+                    cwd=str(ROOT), stdout=blog, stderr=blog,
+                    stdin=subprocess.DEVNULL, close_fds=True,
+                )
+            finally:
+                blog.close()
+            _mark_action(action)
+            log(f"action bili → pid={p.pid}")
+            return {"ok": True, "message": "已开始拉取 B站 收藏（约 15 分钟），日志见 logs/console-bili.log；凭证失效会提示重扫"}
+
+        if action == "backup":
+            # 手动快照：走 backup_guard.py 的 WAL 安全备份 + 备份后自检，
+            # 与守护/轮转同源，不在这里另造一份备份逻辑。
+            vpy = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
+            blog = open(LOG_DIR / "console-backup.log", "a", encoding="utf-8")
+            try:
+                p = proc_flags.popen(
+                    [str(vpy), "-u", str(SCRIPTS / "backup_guard.py"),
+                     "--snapshot", "--tag", "console-manual"],
+                    cwd=str(ROOT), stdout=blog, stderr=blog,
+                    stdin=subprocess.DEVNULL, close_fds=True,
+                )
+            finally:
+                blog.close()
+            _mark_action(action)
+            log(f"action backup → pid={p.pid}")
+            return {"ok": True, "message": "已开始打快照（WAL 安全，含备份后自检），结果见 logs/console-backup.log"}
+
+        if action == "selfcheck":
+            # 全量自检：--force 强制真跑（忽略签名缓存），后台长任务。
+            # 不阻塞 HTTP；日志落独立文件，页面 3s/9s 后刷新只读结果页。
+            vpy = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
+            slog = open(LOG_DIR / "console-selfcheck.log", "a", encoding="utf-8")
+            try:
+                p = proc_flags.popen(
+                    [str(vpy), "-u", str(SCRIPTS / "selfcheck.py"), "--force"],
+                    cwd=str(ROOT), stdout=slog, stderr=slog,
+                    stdin=subprocess.DEVNULL, close_fds=True,
+                )
+            finally:
+                slog.close()
+            _mark_action(action)
+            log(f"action selfcheck → pid={p.pid}")
+            return {"ok": True, "message": "已开始全量自检（--force 真跑，约需数分钟），结果见 logs/console-selfcheck.log"}
+
+        return {"ok": False, "message": f"未知动作 {action}"}
+    finally:
         out.close()
-        _mark_action(action)
-        log(f"action stop → killed={killed} pids={pids}")
-        return {"ok": True, "message": f"已停止 {killed} 个进程"}
-
-    if action == "sync":
-        env = os.environ.copy()
-        env["DOUYIN_SKIP_PLAY_URL_REFRESH"] = "1"
-        env["DOUYIN_PAGE_DELAY"] = "2.0"
-        p = proc_flags.popen(
-            ["cmd", "/c", str(ROOT / "knowledge.cmd"), "sync", "--max-items", "300"],
-            cwd=str(ROOT), stdout=out, stderr=out, stdin=subprocess.DEVNULL,
-            env=env, close_fds=True,
-        )
-        _mark_action(action)
-        log(f"action sync → pid={p.pid}")
-        return {"ok": True, "message": "已开始拉取收藏，进度看「实时进度」页（首次要扫码）"}
-
-    if action == "bili":
-        # B站收藏导入（2026-12-13）：复用已持久化的 DPAPI 凭证，通常免扫码；
-        # 凭证失效时脚本会提示重扫。独立日志，不混进抖音同步输出。
-        vpy = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
-        blog = open(LOG_DIR / "console-bili.log", "a", encoding="utf-8")
-        p = proc_flags.popen(
-            [str(vpy), "-u", str(SCRIPTS / "bilibili_import.py"), "--favorites", "600"],
-            cwd=str(ROOT), stdout=blog, stderr=blog,
-            stdin=subprocess.DEVNULL, close_fds=True,
-        )
-        _mark_action(action)
-        log(f"action bili → pid={p.pid}")
-        return {"ok": True, "message": "已开始拉取 B站 收藏（约 15 分钟），日志见 logs/console-bili.log；凭证失效会提示重扫"}
-
-    out.close()
-    return {"ok": False, "message": f"未知动作 {action}"}
 
 
 # --------------------------------------------------------------------------- HTTP
@@ -1951,6 +2423,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/alerts":
                 self._json({"rows": alerts()})
                 return
+            if path == "/api/accounts":
+                force = (q.get("force") or [""])[0].lower() in ("1", "true", "yes")
+                self._json(_accounts.snapshot(force=force))
+                return
             if path == "/api/review":
                 self._json(review_page(
                     limit=_int("limit", 20), offset=_int("offset", 0),
@@ -1979,6 +2455,11 @@ class Handler(BaseHTTPRequestHandler):
             # ---- R271：待拍板决策清单（只读） ----
             if path == "/api/pending":
                 self._json(pending_page())
+                return
+            # ---- R289：决策执行记录（只读，回答「点了以后到底跑了没有」） ----
+            if path == "/api/pending/executions":
+                from core import pending_exec as _pe
+                self._json({"ok": True, "items": _pe.executions()})
                 return
             # ---- R209：占位队列 + 摘要对照（只读） ----
             if path == "/api/bodyqueue":
@@ -2022,6 +2503,40 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/nightly":
                 self._json(nightly_page())
+                return
+            if path == "/api/collect":
+                self._json(collect_page())
+                return
+            if path == "/api/home":
+                # R295：主页聚合（最近入库 + 待归类条数）。口径见 home_page()。
+                self._json(home_page(limit=_int("limit", 8)))
+                return
+            if path == "/api/login/qr":
+                # 只读：一次性令牌换二维码 PNG，不返回任何凭证。
+                # R286：抖音也有页面内二维码，platform 必须按请求选，不能写死 bili。
+                import core.qr_login as _qr
+                plat = (q.get("platform") or ["bili"])[0]
+                sess = _qr.get((q.get("token") or [""])[0], plat)
+                if sess is None or not sess.png:
+                    self._json({"error": "二维码不存在或已过期"}, 404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(sess.png)))
+                self.end_headers()
+                self.wfile.write(sess.png)
+                return
+            if path == "/api/login/status":
+                import core.qr_login as _qr
+                plat = (q.get("platform") or [""])[0]
+                token = (q.get("token") or [""])[0]
+                if plat == "bili":
+                    self._json(_qr.bili_poll(token))
+                elif plat == "douyin":
+                    self._json(_qr.douyin_poll(token))
+                else:
+                    raise BadRequest("platform 必须是 bili 或 douyin")
                 return
             if path == "/api/gone":
                 self._json(gone_page(
@@ -2126,6 +2641,20 @@ class Handler(BaseHTTPRequestHandler):
                     raise BadRequest("id 与 key 都不能为空")
                 self._json(pending_decide(item_id, option_key))
                 return
+            if path == "/api/pending/execute":
+                # R289：选择落盘后，真正执行该选项的机器可做部分。
+                # 二次确认由前端给；这里仍强制 confirmed，防止直接构造请求误触。
+                if not _token_ok(self):
+                    return
+                from core import pending_exec as _pe
+                item_id = str(body.get("id", "")).strip()
+                option_key = str(body.get("key", "")).strip()
+                if not item_id or not option_key:
+                    raise BadRequest("id 与 key 都不能为空")
+                res = _pe.execute(item_id, option_key,
+                                  confirmed=bool(body.get("confirm")))
+                self._json(res, 200 if res.get("ok") else 400)
+                return
             if path == "/api/gold/label":
                 # R85：盲标保存（写侧车 JSON，不碰生产库）
                 if not _token_ok(self):
@@ -2141,6 +2670,43 @@ class Handler(BaseHTTPRequestHandler):
                 if not _token_ok(self):
                     return
                 self._json(_gold_export())
+                return
+            if path == "/api/login/start":
+                if not _token_ok(self):
+                    return
+                import core.qr_login as _qr
+                plat = str(body.get("platform", "")).strip()
+                mode = str(body.get("mode", "")).strip()
+                if plat == "bili":
+                    res = _qr.bili_start()
+                elif plat == "douyin":
+                    # 默认保持旧行为（本机窗口）；页面显式传 inline 才走页面内二维码。
+                    res = (_qr.douyin_inline_start() if mode == "inline"
+                           else _qr.douyin_start())
+                else:
+                    raise BadRequest("platform 必须是 bili 或 douyin")
+                self._json(res)
+                return
+            if path == "/api/login/cancel":
+                if not _token_ok(self):
+                    return
+                import core.qr_login as _qr
+                plat = str(body.get("platform", "")).strip()
+                token = str(body.get("token", "")).strip()
+                if plat != "douyin":
+                    raise BadRequest("目前只支持取消抖音登录")
+                self._json(_qr.cancel_douyin(token))
+                return
+            if path == "/api/unclassified/decide":
+                if not _token_ok(self):
+                    return
+                uids = body.get("uids")
+                if not isinstance(uids, list):
+                    raise BadRequest("uids 必须是数组")
+                res = unclassified_decide(
+                    uids, str(body.get("action", "")),
+                    str(body.get("domain", "") or ""))
+                self._json(res)
                 return
             if path == "/api/review/decide":
                 if not _token_ok(self):
@@ -2178,6 +2744,16 @@ class Handler(BaseHTTPRequestHandler):
                                       str(body.get("note", "")))
                 invalidate_caches()
                 self._json(res)
+                return
+            # ---- R291：告警忽略/取消忽略（token 鉴权） ----
+            # 之前告警是纯只读日志视图，没有「处理掉」的入口，角标只靠
+            # sessionStorage 已读水位线；用户点完仍显示有告警，且刷新
+            # 会话后水位线丢失，角标又回来。改为服务端持久化忽略状态。
+            if path == "/api/alerts/ack":
+                if not _token_ok(self):
+                    return
+                self._json(alert_ack(str(body.get("key", "")),
+                                      bool(body.get("acked", True))))
                 return
             # ---- 2026-12-10 扩展：质量动作（token + 两段确认，白名单子进程） ----
             if path == "/api/quality/action":

@@ -1487,11 +1487,24 @@ def check_classification(conn: sqlite3.Connection) -> None:
           ratio <= 0.15,
           "" if ratio <= 0.15 else "分类词表可能被改坏，先在 260 条上跑 classify 抽查")
 
-    for slot, name in ((22, "健康与育儿"), (23, "家居维修")):
-        files = sorted(out.glob(f"{slot:02d}-*.md"))
-        n = len(_volume_entry_seqs(files))
-        check(f"G34「{name}」卷存在且有内容（{n} 条）", n > 0,
-              "" if n else "该卷被并进 20-其他：检查 MIN_GROUP_OVERRIDE 与领域词表")
+    # R293：长尾三卷（19 体育与竞技 / 22 健康与育儿 / 23 家居维修）
+    # 已按用户拍板合并进 15 生活与形象。原守卫意图（防卷被门槛吞掉）
+    # 前提已不存在——改为守卫合并后的结构。
+    # ① 落点卷 15 必须有内容；
+    # ② 三个旧卷号不再产出（仍产出 = 合并没生效，会出现同条目两份 md）；
+    # ③ 内容真的落在 15 里（按 no 编号匹配，不用标题）。
+    _v15 = sorted(out.glob("15-*.md"))
+    _n15 = len(_volume_entry_seqs(_v15))
+    check(f"G34「生活与形象」卷存在且有内容（{_n15} 条）", _n15 > 0,
+          "" if _n15 else "合并落点卷为空：检查 DOMAIN_GROUP 是否还指向旧组")
+
+    for slot, name in ((19, "体育与竞技"), (22, "健康与育儿"), (23, "家居维修")):
+        _old = sorted(out.glob(f"{slot:02d}-*.md"))
+        _n_old = len(_volume_entry_seqs(_old))
+        check(f"G34b「{name}」卷已合并不再产出（剩 {_n_old} 条）", _n_old == 0,
+              "" if _n_old == 0 else
+              "R293 已把这三卷并入 15 生活与形象；旧卷仍在产出说明合并未生效，"
+              "同一批条目会出现两份 md（正本 + 旧位置副本）")
 
     check_fallback_invariant()
 
@@ -2814,6 +2827,15 @@ def check_r35_render(conn) -> None:
         "Q150 控制台源守卫/失败四分/暂停刷新三项修复都在（2026-12-12）",
         "const BAD_ORIGIN = location.protocol === 'file:'" in panel
         and "location.hostname !== '127.0.0.1'" in panel
+        # 2026-12-21：localhost 无端口（预览面板）曾放行，导致 /api/* 打到代理端口。
+        and "location.port !== '18888'" in panel
+        and "location.protocol !== 'http:'" in panel
+        # 2026-12-21 R287：地址栏对、但 sandbox iframe 的 origin 为 null，
+        # /api/* 会被 CORS 拒绝并只报 Failed to fetch。必须显式识别并给出口。
+        and "const OPAQUE_ORIGIN = window.origin === 'null'" in panel
+        and "window.top.location.replace(target)" in panel
+        and "沙箱 iframe 的 origin 为 null" in panel
+        and "预览面板沙箱拦截" in panel
         and "function describeFetchError(e, path)" in panel
         and "kind: 'timeout'" in panel
         and "kind: 'http'" in panel
@@ -2839,13 +2861,314 @@ def check_r35_render(conn) -> None:
     check(
         "Q151 控制台页签分组不破坏遍历：按钮/清单/section 三者集合一致（2026-12-12）",
         tab_buttons == all_tabs == tab_sections
-        and len(tab_buttons) == 18  # R209 +queue（R202 时 17）
+        and len(tab_buttons) == 19  # R283 +collect（R209 时 18，R202 时 17）
         and panel.count('class="tab-group"') == 3
         and '<a class="skip-link" href="#tabNav"' in panel
         and 'id="tabNav"' in panel
         and "$$('.tab')" in panel,  # 遍历仍只选 button，分组 span 不混入
         "分组标签是 span（不进 $$('.tab')），但若重排时漏改 data-tab / ALL_TABS / "
         "section，点页签会像 12-12 的 search 一样空白；集合一致是唯一可靠守卫",
+    )
+    _qr_src = (ROOT / "core" / "qr_login.py").read_text(encoding="utf-8")
+    _qr_worker = (ROOT / "scripts" / "douyin_qr_worker.py").read_text(encoding="utf-8")
+    _console_src = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
+    check(
+        "Q286 抖音页面内二维码：独立 profile 取图 + 锁内写回 + 可降级（2026-12-21）",
+        "def douyin_inline_start" in _qr_src
+        and "def cancel_douyin" in _qr_src
+        and '"qr_ready"' in _qr_src
+        and "#douyin_login_comp_scan_code_qrcode img" in _qr_worker
+        and "el.screenshot(timeout=5000)" in _qr_worker
+        and "headless=False" in _qr_worker
+        and "profile_lock(args.collection_profile" in _qr_worker
+        and "add_cookies(cookies)" in _qr_worker
+        and '"cookie":' not in _qr_worker  # 负向：事件里不得带 Cookie 值
+        and 'mode == "inline"' in _console_src
+        and 'q.get("platform")' in _console_src
+        and 'path == "/api/login/cancel"' in _console_src
+        and 'id="loginFallback"' in panel
+        and "st.qr_ready" in panel
+        and "startQrLogin('douyin', 'inline')" in panel,
+        "取图必须独立 profile（headless 会出验证码中间页）、写回必须拿锁；"
+        "页面要有降级按钮且接口不能把 platform 写死成 bili",
+    )
+    _pe_src = (ROOT / "core" / "pending_exec.py").read_text(encoding="utf-8")
+    _pend_data = json.loads(
+        (ROOT / "config" / "pending.json").read_text(encoding="utf-8"))
+    _pe_names = set(re.findall(r'^    "([a-z0-9_]+)": _[a-z0-9_]+,', _pe_src, re.M))
+    _pend_execs = {
+        str(o.get("execute")) for i in _pend_data.get("items", [])
+        for o in i.get("options", []) if isinstance(o, dict) and o.get("execute")
+    }
+    check(
+        "Q289 选择必须真能执行：白名单执行器 + 二次确认 + 执行记录（2026-12-21）",
+        len(_pend_execs) >= 4
+        and _pend_execs <= _pe_names
+        and "def execute(" in _pe_src
+        and "confirmed" in _pe_src
+        and "import sqlite3" not in _pe_src   # 负向：执行层不得直连生产库
+        and 'path == "/api/pending/execute"' in _console_src
+        and 'path == "/api/pending/executions"' in _console_src
+        and 'confirmed=bool(body.get("confirm"))' in _console_src
+        and ".pd-exec" in panel
+        and "chosen.execute" in panel
+        and "askDialog('执行所选决策'" in panel
+        and "loadPendingExecLog()" in panel,
+        "弹窗只写侧车记录会让用户以为点了没用；执行器必须白名单化、"
+        "二次确认且落执行记录，否则「已选」与「已执行」会混为一谈。"
+        + (f" 未注册的执行器：{sorted(_pend_execs - _pe_names)}"
+           if _pend_execs - _pe_names else ""),
+    )
+    check(
+        "Q290 主页三项操作真落地：速记/快照/全量自检（2026-12-21）",
+        'path == "/api/quicknote"' in cs_src
+        and '"backup": 300' in cs_src
+        and '"selfcheck": 600' in cs_src
+        and 'action == "backup"' in cs_src
+        and 'action == "selfcheck"' in cs_src
+        and "backup_guard.py" in cs_src
+        and '"--force"' in cs_src
+        and 'id="qnText"' in panel
+        and "postJSON('/api/quicknote'" in panel
+        and 'data-act="backup"' in panel
+        and 'data-act="selfcheck"' in panel
+        and "askDialog('现在打一份库快照？'" in panel
+        and "askDialog('现在跑一次全量自检？'" in panel
+        and "document.addEventListener('click', ev => {" in panel
+        and "全量 305 项" not in panel,
+        "后端有接口但主页没按钮＝用户以为功能不存在；按钮无二次确认或"
+        "不在白名单/节流里＝误触可打断流水线。305 是过期数字，必须去掉。",
+    )
+    _bo291 = (ROOT / "scripts" / "build_obsidian.py").read_text(encoding="utf-8")
+    _cs292 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
+    check(
+        "Q292 控制台三项修复：SQL 绑定/告警忽略/玻璃拟态（2026-12-21）",
+        # ① bodyqueue close：SQL 不得混用位置参数与命名参数
+        "where uid = :uid and status = 'dead'" in _cs292
+        and "def alert_key_of(" in _cs292
+        and "def alert_ack(" in _cs292
+        and "def load_alert_acks()" in _cs292
+        and 'path == "/api/alerts/ack"' in _cs292
+        and '"acked": akey in acked' in _cs292
+        and 'data-alert-ack' in panel
+        # ② 玻璃拟态：**R293 规范**（浅色高级玻璃）。R292 的深色蓝紫
+        #    方案被用户明确否决（"太廉价、太 AI 感"），色值守卫随之换版；
+        #    材质纪律不变：独立 blur 变量、不把预设函数值当长度用、
+        #    关透明时退回实底、字体优先 Inter。
+        and "--bg:        #F1F2F6" in panel
+        and "rgba(255, 255, 255, 0.78)" in panel
+        and "rgba(15, 23, 42, 0.09)" in panel
+        and "blur(var(--glass-blur))" not in panel
+        and '"Inter"' in panel
+        and "prefers-reduced-transparency: reduce" in panel,
+        "用户三项反馈：①关闭失败「Binding 2 has no name」——bodyqueue_close "
+        "的 SQL 混用命名参数(:note)与位置参数(?)，Python sqlite3 给 '?' 编号"
+        "后命名参数那一位成了无名 Binding，必失败；②角标点完不消失——告警是"
+        "纯只读日志视图，没有「处理掉」的入口，只靠 sessionStorage 已读水位线"
+        "（关掉浏览器就丢）；③主页按 glassmorphism 重做。R292 落地了①②与"
+        "深色版③；R293 把③换成浅色高级玻璃（用户反馈深色版廉价/AI 感），"
+        "①②的真 bug 修复不变、断言原样保留。",
+    )
+    # R293 新增：禁止复活高饱和蓝紫底 + 三档玻璃预设不得有深色面。
+    # 只查生效声明（剥掉 CSS 注释），否则会误报注释里的历史色值说明。
+    _panel_live = re.sub(r"/\*.*?\*/", "", panel, flags=re.S)
+    check(
+        "Q293 视觉改版防回潮：浅色玻璃/焦点锚点/更多弹层（2026-12-21）",
+        # ① 不许退回 R292 的高饱和底
+        all(b not in _panel_live for b in ("#1e3a5f", "#312e81", "#141c3a"))
+        # ② 三档玻璃预设都是白玻璃面（否则导航条是深色脏带）
+        and _panel_live.count("--glass:        rgba(255, 255, 255") >= 3
+        # ③ 焦点区：大数字锚点 + 真实取数 + 趋势图
+        and "function renderFocus()" in panel
+        # R294：焦点区随主页三段式布局改名 focusTotal2（老 id 已删）
+        and ("id=\"focusTotal\"" in panel or "id=\"focusTotal2\"" in panel)
+        and "c['条目总数']" in panel
+        and "async function loadFocusTrend()" in panel
+        # ④ KPI 四宫格在今日页隐藏（同一批数字不出现两次）
+        and 'body[data-tab="today"] #kpis { display: none; }' in panel
+        # ⑤ 「更多」弹层：19 个页签按钮一个不少 + hidden 显式处理
+        and len(re.findall(r'<button[^>]*\bdata-tab="([^"]+)"', panel)) == 19
+        and 'id="moreNav"' in panel
+        and "function moreNavInit()" in panel
+        and ".more-nav[hidden] { display: none; }" in panel,
+        "用户 2026-12-21 反馈 R292 的深色蓝紫主页「太廉价、太 AI 感」，"
+        "并给了金融 App 玻璃拟态参考图。R293 改为浅色高级玻璃："
+        "①禁止复活高饱和蓝紫底；②三档玻璃预设必须都是白玻璃面"
+        "（实测预设里的深色 --glass 会让导航条变成灰蓝脏带）；"
+        "③焦点区大数字锚点取真实快照计数，附近 14 天入库趋势迷你图；"
+        "④今日页隐藏 KPI 四宫格，避免同一批数字出现两次；"
+        "⑤19 个页签按钮一个都不能删，低频的收进「更多」弹层，"
+        "且 [hidden] 必须显式 display:none（display:flex 会盖掉 UA 默认值）。",
+    )
+    # ── R293：结构精简守卫（长尾三组合并进生活与形象）─────────────────
+    _ps293 = (ROOT / "scripts" / "plan_structure.py").read_text(encoding="utf-8")
+    _bk293 = (ROOT / "scripts" / "build_kb.py").read_text(encoding="utf-8")
+    try:
+        import sys as _sys293
+        if str(ROOT / "scripts") not in _sys293.path:
+            _sys293.path.insert(0, str(ROOT / "scripts"))
+        import plan_structure as _ps_mod293
+        import build_kb as _bk_mod293
+        _dg293 = set(_ps_mod293.DOMAIN_GROUP.values())
+        _keys_ok293 = (
+            _dg293 == set(_bk_mod293.GROUP_SLOT.keys())
+            == set(_bk_mod293.GROUP_TITLE.keys())
+            == set(_bk_mod293.GROUP_DESC.keys())
+            == set(_ps_mod293.GROUP_ORDER)
+        )
+        _tail_gone293 = not (
+            {"体育与竞技", "健康与育儿", "家居维修"} & (_dg293 | set(_bk_mod293.GROUP_SLOT))
+        )
+        _merge_ok293 = all(
+            _ps_mod293.DOMAIN_GROUP.get(d) == "生活与形象"
+            for d in ("sports", "health", "fixit")
+        )
+        _slots_free293 = all(
+            s_ not in _bk_mod293.GROUP_SLOT.values() for s_ in (19, 22, 23)
+        )
+    except Exception as _exc293:      # noqa: BLE001 - 导入失败即视为不通过
+        _keys_ok293 = _tail_gone293 = _merge_ok293 = _slots_free293 = False
+        _exc293_msg293 = f"{type(_exc293).__name__}: {_exc293}"
+    # ── R294：主页三段式 + 四页修复防回潮 ──────────────────────────────
+    check(
+        "Q295 主页三段式布局与四页修复（2026-12-22）",
+        (
+          # ① 主页是三段式网格，且有「执行列」（最常用放左上）
+          'class="home-grid"' in panel
+          and "home-col-main" in panel
+          and ".home-grid {" in panel
+          # ② 【同一个坑，两处】display 覆盖 [hidden] → 必须显式 display:none
+          #    否则切页签后两页内容叠在一起（R294 在 .home-grid 上重犯）
+          and ".home-grid[hidden] { display: none; }" in panel
+          and ".more-nav[hidden] { display: none; }" in panel
+          # ③ 采集页错误提示走真实分类，不再硬编码「入口不对」
+          and "describeFetchError(e, '/api/collect')" in panel
+          and "正确入口 http://127.0.0.1:18888/。若从预览面板打开" not in panel
+          # ④ 待归类每行有行内操作（不只靠顶部批量条）
+          and "data-unc-act" in panel
+          and 'id="uncBatchBar"' in panel
+          # ⑤ 卷预览：范围说明 + 全库平台分布（说明「只有抖音」是设计边界）
+          and 'id="pvScopePlat"' in panel
+          and 'id="pvPlatforms"' in panel
+          and "function renderPreviewPlatforms()" in panel
+          # ⑥ 采集页来源卡片化 + 每源挂操作
+          and 'class="src-grid"' in panel
+          and "SRC_ACT" in panel
+          and "actHint" in panel
+        ),
+        "用户 2026-12-22 反馈四条：①待归类没有操作选项——实况是后端本就支持"
+        "单条（unclassified_decide 传单个 uid），但前端只露了顶部批量条，"
+        "每行无按钮；现每行加「选领域+归入/规则重判/排除」。②卷预览只显示抖音"
+        "——实况是卷体系只处理抖音（build_kb.py:35 写死），B站415/微信315 在"
+        "库里但不进卷；现加范围说明卡 + 全库平台分布卡，讲清内容去哪了。"
+        "③采集页设计不对——原为纯只读一列文字且所有动作在别的页签；现五张来源"
+        "卡各带自己的操作。④主页不够美观高级——按 Obsidian 主页实践（联网核实）"
+        "改成三段式网格：一屏扫完、按意图分组、最常用放左上。**同一个坑重犯**："
+        ".home-grid{display:grid} 覆盖了 UA 的 [hidden]{display:none}，切页签后"
+        "今日页不隐藏、两页内容叠在一起（R293 在 .more-nav 上已踩过一次）；"
+        "故两条 [hidden] 规则都写进守卫钉死。",
+    )
+
+    # ── R295：主页功能补齐（最近入库 / 档位构成 / 模块裁剪）防回潮 ────────
+    _home_ok296 = True
+    _home_err296: list[str] = []
+    for _pat, _why in [
+        ('id="recentList"', "最近入库列表容器缺失"),
+        ('id="recentMeta"', "最近入库计数说明缺失"),
+        ('id="heroTiers"', "今日待办档位构成区缺失"),
+        ('id="heroTodoNum"', "今日待办主数字缺失"),
+        ('class="home-mod"', "可裁剪模块标记缺失"),
+        ('data-home-mod="bands"', "模块裁剪粒度缺失"),
+        ('id="apHomeMods"', "外观面板缺主页模块开关"),
+        ("async function loadHome()", "最近入库加载函数缺失"),
+        ("'/api/home?limit=8'", "最近入库未走 /api/home"),
+        ("HOME_MOD_KEYS", "模块键清单缺失"),
+        (".home-mod.off { display: none !important; }", "模块隐藏样式缺失"),
+    ]:
+        if _pat not in panel:
+            _home_ok296 = False
+            _home_err296.append(_why)
+    # 口径守卫：最近入库必须走 first_seen（唯一真源），不得用 last_seen/decided_at
+    if "'/api/home" not in panel:
+        _home_ok296 = False
+        _home_err296.append("主页未调用 /api/home")
+    _srv296 = (ROOT / "scripts" / "console_server.py").read_text(encoding="utf-8")
+    if 'path == "/api/home"' not in _srv296 or "def home_page(" not in _srv296:
+        _home_ok296 = False
+        _home_err296.append("服务端缺 /api/home 路由或 home_page()")
+    # ⚠ 只查**SQL 判据**，不查 docstring —— 函数的 docstring 里本来就写着
+    # 「为什么不用 last_seen / decided_at」，全文包含会被自己的说明文字命中
+    # （2026-12-22 首次跑就是假阳性：命中的是我自己写的注释）。
+    _hp296 = _srv296.split("def home_page(")[1].split("\ndef ")[0]
+    _sql296 = " ".join(l for l in _hp296.split("\n") if not l.strip().startswith("#"))
+    _sql296 = _sql296.split('"""')[0] + _sql296.split('"""')[-1] if '"""' in _sql296 else _sql296
+    for _bad296, _why296 in [
+        ("last_seen", "home_page 的 SQL 用了 last_seen 判据（每次采集都刷新）"),
+        ("decided_at", "home_page 的 SQL 用了 decided_at 判据（批量重判会整体刷新）"),
+    ]:
+        if _bad296 in _sql296:
+            _home_ok296 = False
+            _home_err296.append(_why296)
+    if "first_seen" not in _sql296:
+        _home_ok296 = False
+        _home_err296.append("home_page 的 SQL 没用 first_seen 判据")
+    check(
+        "Q296 主页功能补齐：最近入库/档位构成/模块裁剪（2026-12-22）",
+        _home_ok296,
+        f"问题={_home_err296 or '无'}｜"
+        "R295 补三件：①最近入库列表（真数据，判据 first_seen，"
+        "排除首次批量导入日）；②今日待办的档位构成条（只表达比例，"
+        "不重复下方卡片里的条数）；③主页模块可裁剪（外观面板开关，"
+        "存 kbAppearance.homeMods）。",
+    )
+
+    check(
+        "Q294 结构精简：长尾三组并入生活与形象，四表键集一致（2026-12-21）",
+        bool(_keys_ok293)
+        and bool(_tail_gone293)
+        and bool(_merge_ok293)
+        and bool(_slots_free293)
+        # 文档同步：分类速查表不得还写那三组（文档与代码同属交付物）
+        and "| 19 | 体育与竞技" not in _bo291
+        and "| 22 | 健康与育儿" not in _bo291
+        and "| 23 | 家居维修" not in _bo291,
+        "实测 13 个三级领域目录，长尾 5 个（<100 篇）合计 240 篇却占 5/13 "
+        "目录。按用户拍板「分类与结构按你的方案修复」，把体育与竞技(59) / "
+        "健康与育儿(56) / 家居维修(24) 三组并入「生活与形象」（语义同族："
+        "穿搭/家居/美食/健身与健康）。判据四条：①DOMAIN_GROUP 的值集合必须"
+        "== GROUP_SLOT 键 == GROUP_TITLE 键 == GROUP_DESC 键 == GROUP_ORDER；"
+        "②三组已从四表移除；③sports/health/fixit 三个 domain 指向生活与形象"
+        "（domain key 不变，frontmatter 仍留细分，可检索可反查）；"
+        "④卷号 19/22/23 保留空置不回收——ima 的夹删不掉，回收号会与历史夹"
+        "的 folder_id 语义冲突。",
+    )
+
+    check(
+        "Q291 Obsidian 显示层修复：H1 收敛/原链可点/OCR 去重/domain 口径（2026-12-21）",
+        "def short_heading" in _bo291
+        and "def clean_ocr" in _bo291
+        and "def _is_tag_like" in _bo291
+        and "def _looks_like_fragment" in _bo291
+        and 'body: list[str] = [f"# {short_heading(title)}", ""]' in _bo291
+        and 'f"[{_src_label}]({_src_url})"' in _bo291
+        and "*md_quote(clean_ocr(ocr)).splitlines()" in _bo291
+        and "_domain_val = tagify(domain)" in _bo291
+        and "domain = tagify(folder.title)" in _bo291
+        and 'if _collected_val else []' in _bo291
+        and "_MAX_TAG_LEN = 24" in _bo291
+        and "frontmatter=_fm_payload" in _bo291
+        and "def content_fingerprint(auto: str, uid: str = \"\"," in _bo291
+        and "def _strip_alias_on_archive(path: Path) -> bool:" in _bo291
+        and "_strip_alias_on_archive(dst)" in _bo291,
+        "用户反馈「md 排版不好看、显示的信息不合理」。实测 vault 3775 篇定位到"
+        "6 类问题：①H1 用整条抖音文案（最长 506 字，首屏是文字墙）；"
+        "②正文无原链（Obsidian 不渲染 frontmatter 里的 URL，3775 条里只有 56 条"
+        "正文带 source）；③画面文字区有连续重复行（627 条）与空尾段（466 条）；"
+        "④clean_title 把正文里带 # 的整段当标签剥掉（80 条标题被砍成残句）；"
+        "⑤domain 字段与目录名两套写法（922 条「AI 与效率」vs「AI与效率」）；"
+        "⑥collected 字段全库恒空却在属性面板占行。"
+        "现逐条修：short_heading 收敛 H1、正文补可点原链、clean_ocr 清 OCR、"
+        "_is_tag_like 判标签、domain/collected 口径统一。",
     )
     check(
         "Q152 告警页白话化：服务端翻译映射 + 时间戳不再冒充（2026-12-12）",
@@ -4106,11 +4429,13 @@ def check_r35_render(conn) -> None:
         "保留原始标题不变形，搜索语义不变。",
     )
     # R208：图文类笔记图片内联不折叠 + 纯标签标题 H1 可读化。
+    # R291：H1 改走 short_heading（原 display_title），守卫同步更新断言。
     _bo208 = (ROOT / "scripts" / "build_obsidian.py").read_text(encoding="utf-8")
     check(
         "Q208 图文排版：media=image 图片内联「## 图片」在 OCR 前 + 纯标签标题 H1 转可读",
         "def display_title" in _bo208
-        and 'body: list[str] = [f"# {display_title(title)}", ""]' in _bo208
+        and 'body: list[str] = [f"# {short_heading(title)}", ""]' in _bo208
+        and "def short_heading" in _bo208
         and 'is_gallery = row.get("media_kind") == "image"' in _bo208
         and 'lines = ["## 图片", ""] if uncollapsed else' in _bo208
         and "if is_gallery and images:" in _bo208
@@ -4119,8 +4444,10 @@ def check_r35_render(conn) -> None:
         "R208 前图文类收藏的图片本体折叠在 [!example] callout 且排在 OCR 文字墙"
         "之后（打开笔记先见文字墙，图反而隐藏），纯标签标题 H1 是一串 # 号。"
         "现 media=image 内联「## 图片」置于 OCR 前，其余类型维持文末折叠；"
-        "整条由标签组成的标题 H1 转为「A · B · C」，文件名与 frontmatter title "
-        "不变（避免大规模重命名与搜索语义漂移）。",
+        "整条由标签组成的标题 H1 转为「A · B · C」。"
+        "R291 起 H1 再经 short_heading 收敛（抖音长文案标题最长 506 字，"
+        "打开笔记第一屏是文字墙），文件名与 frontmatter title 不变"
+        "（避免大规模重命名与搜索语义漂移）。",
     )
     # R208b：下载脚本以 vault 实际嵌入为准收割 manifest 漏网 URL（注册口径
     # 漏掉的 cover/关键帧曾以 CDN 形式残留 307 篇）。
@@ -5971,7 +6298,9 @@ def check_q272_pending_sync(conn) -> None:
          ——防止清单里出现台账根本没有的凭空事项；
       ② 台账 §八「待拍板清单」表里的每个编号必须在 pending.json 有对应项
          ——防止台账登记了却没进弹窗（用户看不到 = 事实上的丢失）。
-    只做①会漏掉「台账写了但弹窗没收录」；只做②会漏掉「弹窗有但台账没记」。
+      ③ 台账 §八 写了机器可读 option key 的项，侧车记录必须一致（R288）
+         ——防止「弹窗显示已选 link_only、台账写 resolve_no_source」这种漂移。
+    只做①②会漏掉「编号对、但选错项」；那比漏登记更危险：用户以为已结案。
 
     【为什么不用「项数相等」】
     项数相等挡不住「A 项换成 B 项但总数不变」这种对调漂移，
@@ -6030,6 +6359,17 @@ def check_q272_pending_sync(conn) -> None:
                 if _m.group(0) not in _ids:
                     _errs.append(
                         f"台账 §八 登记了 {_m.group(0)}，但 pending.json 里没有")
+
+        # ③ 已记录的决策键必须与台账 §八 写明的 option key 一致（R288）
+        try:
+            _decisions = _pending.load_decisions()
+        except Exception as exc:  # noqa: BLE001
+            _errs.append(f"pending_decisions.json 读取失败：{type(exc).__name__}: {exc}")
+        else:
+            for _bad in _pending.ledger_decision_mismatches(_items, _decisions, _sec8):
+                _errs.append(
+                    f"{_bad['id']} 弹窗已记 {_bad['chosen']}，台账 §八 写的是 "
+                    f"{_bad['ledger']}")
 
     check(
         "Q272 待拍板清单与台账双向对账（弹窗推荐不能建在漂移的数字上）",
@@ -6334,6 +6674,57 @@ def check_q275_ima_inbox_safety() -> None:
                 f"（只读远端 + 不直写库 + 默认 dry-run + 计数前接入）")
     check("Q275 云端收件箱链路的安全边界（不直写库/只读远端/默认dry-run）",
           _ok, _detail)
+
+
+def check_q277_signal_prefilter_boundary() -> None:
+    """Q277（R278，2026-12-20）：P10 信号预筛探针必须守「只读 + 保守阈值」。
+
+    【为什么需要】P10 实测（37 条）证明：段级静音门在批量模式失效、改参数
+    是负收益、BGM 幻觉不是声学静音（empty 组 13/14 音量正常）。唯一可行的是
+    只读信号探针 + 极保守阈值（只抓全片静音）。这条守卫防止两件事回潮：
+      ① 有人放宽阈值到正常音量区间 → 必误杀真口播（实测 overlap 严重）；
+      ② 有人把探针接进转录队列/写库 → 变成未经拍板的产线行为变更。
+
+    【判据】
+      ① 探针脚本存在；
+      ② 阈值保守：silence_ratio_min >= 0.9 且 mean_volume_max_db <= -60；
+      ③ 只读边界：不 connect 生产库、不 save_transcript、不写 items/transcripts；
+      ④ 文档说明保留（docstring 含「BGM 幻觉不是声学静音」的边界声明）。
+    """
+    _errs: list[str] = []
+    _p = ROOT / "scripts" / "audit" / "signal_prefilter_probe.py"
+    if not _p.exists():
+        check("Q277 信号预筛只读+保守阈值边界", False,
+              "探针脚本不存在：scripts/audit/signal_prefilter_probe.py")
+        return
+    try:
+        src = _p.read_text(encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        check("Q277 信号预筛只读+保守阈值边界", False,
+              f"读探针脚本失败：{type(exc).__name__}: {exc}")
+        return
+
+    # ② 阈值保守（解析 THRESHOLDS 常量，不查写死整段）
+    m = re.search(r'"silence_ratio_min":\s*([\d.]+)', src)
+    if not m or float(m.group(1)) < 0.9:
+        _errs.append("silence_ratio_min 缺失或被放宽到 <0.9（会误杀真口播）")
+    m = re.search(r'"mean_volume_max_db":\s*(-?[\d.]+)', src)
+    if not m or float(m.group(1)) > -60:
+        _errs.append("mean_volume_max_db 缺失或被放宽到 >-60dB（会误杀真口播）")
+
+    # ③ 只读边界：不直连库、不改转录/条目
+    for bad in ("sqlite3.connect", "store.connect", "save_transcript",
+                "update items", "update transcripts", "DELETE FROM"):
+        if bad in src:
+            _errs.append(f"探针含写库动作：{bad}（必须只读）")
+
+    # ④ 边界声明保留（防后人删掉实测结论后放宽阈值）
+    if "BGM 幻觉不是声学静音" not in src:
+        _errs.append("缺「BGM 幻觉不是声学静音」的实测边界声明")
+
+    _ok = not _errs
+    check("Q277 信号预筛只读+保守阈值边界（P10）",
+          _ok, f"问题={_errs or '无'}｜（只读 + 阈值 ≥0.9/≤-60dB + 边界声明）")
 
 
 def check_q270_create_time_semantics(conn) -> None:
@@ -6957,7 +7348,7 @@ def check_e7_hardening() -> None:
         and 'ARCHIVE / "自动清理孤儿"' in _bo       # 已搬走的不被重复搬
         and "def ensure_vault_layout() -> None:" in _bo
         and 'f"uid: {yq(_uid)}"' in _bo              # frontmatter 真写 uid
-        and "digest = content_fingerprint(auto, _uid)" in _bo  # 只加 uid 也会重写
+        and "digest = content_fingerprint(auto, _uid, frontmatter=_fm_payload)" in _bo  # 只加 uid 也会重写
         and "if is_protected(p):" in _bo
         and "bo.plan_wps_moves(work_keys)" in _g1
         and "bo.apply_moves(" in _g1
@@ -7167,6 +7558,9 @@ def main() -> int:
             # Q275 同样必须先于 Q268（同理：项数对账）
             print("\n[Q275] 云端收件箱链路的安全边界")
             check_q275_ima_inbox_safety()
+            # Q277 同样必须先于 Q268（同理：项数对账）
+            print("\n[Q277] 信号预筛只读+保守阈值边界")
+            check_q277_signal_prefilter_boundary()
             print("\n[Q268] 常驻文档核对戳")
             # full_run：--fast（守护每轮跑）与 --only 分组执行时项数不同，
             # 不能拿它们与文档里的**全量**基线对账（否则每轮假红灯）。

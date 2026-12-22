@@ -387,7 +387,14 @@ Vault 固定在 `F:\Obsidian仓库`，目录骨架：
 **手机闭环**：任何 App → 分享 →「存知识库」快捷指令 → 坚果云同步 → 收件箱 →
 一键收网/夜间维护 → 本地库 → 精选层后续投 ima（R201，未启用）。
 
-** Obsidian 镜像（R203/R206）**：`python scripts/build_obsidian.py` 把本地库渲染进 `10-知识库/`：
+**收件箱自动清空（R275，2026-12-20）**：手机投进 `00-收件箱` 的内容，由常驻守护每轮自动
+「入库 → 分类 → 摘要 → 图片归位 → 清空收件箱 → 重建 Obsidian 镜像」。清理脚本
+`scripts/clean_ingested_inbox.py` 只清「已确认入库」的源文件（库里有 uid + 正文已落盘），
+图片先归位到 `generic-kb\附件资源\` + `ima-export\附件资源\` 校验通过后才送系统回收站（可还原），
+带 `keep_inbox: true` frontmatter 的文件永不删。默认 dry-run，`--apply` 才真做。
+开关 `config.json inputs.auto_inbox` / `auto_mirror`（默认开）。
+
+** Obsidian 镜像（R203/R206/R275）**：`python scripts/build_obsidian.py` 把本地库渲染进 `10-知识库/`：
 frontmatter 属性（domain/no/seq/status/faith/evidence）供 Bases 筛选、摘要用 `> [!abstract]` callout、
 相关条目用 `[[编号|标题]]` 双链（编号锚点在 frontmatter `aliases`）。R206 起文件名不带序号——
 是剥离尾部 `#话题标签`/`@账号提及` 的干净标题（重名标题自动追加 `(编号)` 消歧），标题原始形态
@@ -404,17 +411,17 @@ frontmatter 属性（domain/no/seq/status/faith/evidence）供 Bases 筛选、�
 > 本行由 Q268 守卫校验。改了本文档里的路径/数字/基线，**同批更新本块**；
 > 守卫会拿这里的事实与现码/生产库对账，对不上就报红（不是"戳存在"就算过）。
 
-- **核对日期**：2026-12-19
+- **核对日期**：2026-12-21
 - **核对方式**：`python scripts/selfcheck.py --force`（全量）+ 生产库 SQL 只读对账
-- **本轮基线**：`items 4190` 条｜`selfcheck 304 通过 / 0 警告 / 0 失败`｜
-  `pytest 755 passed`｜`audit 18 PASS / 2 WARN / 0 FAIL`
+- **本轮基线**：`items 4210` 条｜`selfcheck 316 通过 / 0 警告 / 0 失败`｜
+  `pytest 854 passed`｜`audit 19 PASS / 2 WARN / 0 FAIL`
 - **控制台地址**：`http://127.0.0.1:18888/`（只监听本机）
 - **Obsidian 真身**：`F:\Obsidian仓库`｜收件箱目录名 `00-收件箱`
 
 <!-- Q268-FACTS
-items=4189
-selfcheck=304
-pytest=755
+items=4210
+selfcheck=316
+pytest=854
 daemon_port=18735
 console_port=18888
 -->
