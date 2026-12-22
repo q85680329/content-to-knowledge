@@ -48,6 +48,19 @@ from core.daemon_ports import DAEMON_LOCK_PORT as LOCK_PORT  # noqa: E402  端�
 
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
+
+
+def _ro_conn() -> sqlite3.Connection:
+    """S5：只读统一入口（mode=ro + 统一 timeout）。
+
+    守护里 count_pending_* 每轮都会调用，若走 store.connect() 每次都跑
+    SCHEMA+migrate+索引检查，开销大。只读路径用只读 URI 连即可。
+    """
+    conn = sqlite3.connect(f"file:{Path(DB).as_posix()}?mode=ro", uri=True, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 LOG_DIR = ROOT / "logs"
 LOG_FILE = LOG_DIR / "pipeline.log"
 # LOCK_PORT 已从 core.daemon_ports 导入（见文件头），不再本地硬编码。
@@ -135,7 +148,7 @@ def count_pending_images() -> int:
     """待下载+OCR 的图文条目数。独立于转录三元组，不参与空转判定。"""
     if not DB.exists():
         return 0
-    conn = sqlite3.connect(DB, timeout=30)
+    conn = _ro_conn()
     try:
         return int(conn.execute(
             "select count(*) from items where media_kind = 'image' "
@@ -166,7 +179,7 @@ def count_pending_keyframes() -> int:
     """
     if not DB.exists():
         return 0
-    conn = sqlite3.connect(DB, timeout=30)
+    conn = _ro_conn()
     try:
         return int(conn.execute(
             """
@@ -197,7 +210,7 @@ def count_pending_faith() -> int:
     """
     if not DB.exists():
         return 0
-    conn = sqlite3.connect(DB, timeout=30)
+    conn = _ro_conn()
     try:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(summaries)").fetchall()}
         if "faith_status" not in cols:
@@ -217,7 +230,7 @@ def count_pending_halluc() -> int:
     clean 的重审不计入（避免守护每轮都认为有活干而空转）。"""
     if not DB.exists():
         return 0
-    conn = sqlite3.connect(DB, timeout=30)
+    conn = _ro_conn()
     try:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(transcripts)").fetchall()}
         if "halluc_status" not in cols:
@@ -239,7 +252,7 @@ def needs_rebuild_flag() -> bool:
     """Q79：复核裁决后置位的卷重建标记（app_state.needs_rebuild）。"""
     if not DB.exists():
         return False
-    conn = sqlite3.connect(DB, timeout=30)
+    conn = _ro_conn()
     try:
         return store_mod.get_app_state(conn, "needs_rebuild") is not None
     except sqlite3.OperationalError:
@@ -249,14 +262,14 @@ def needs_rebuild_flag() -> bool:
 
 
 def clear_rebuild_flag() -> None:
-    conn = sqlite3.connect(DB, timeout=30)
-    try:
-        conn.execute("delete from app_state where key='needs_rebuild'")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
-    finally:
-        conn.close()
+    # S5：写路径走 store.connect() 的迁移/PRAGMA 统一入口。
+    # 迁移异常在 with 入口抛出（不被下面的降级分支吞）——库版本已对齐，
+    # 真出迁移失败应显式暴露，而不是静默写坏。
+    with store.connect(Path(DB)) as conn:
+        try:
+            conn.execute("delete from app_state where key='needs_rebuild'")
+        except sqlite3.OperationalError:
+            pass   # app_state 表尚未迁移时按无标记处理（历史降级）
 
 
 # 收工空转保护（2026-12-10）：待办全 0 时，收工分支原本每轮都重建 67 卷 +
@@ -517,19 +530,17 @@ def _log_deliver_event(ref: str, detail: str, *, ok: bool) -> None:
     """Q72/Q102：投递事件写 events 表，失败进死信表。"""
     if not DB.exists():
         return
-    conn = sqlite3.connect(DB, timeout=30)
-    try:
-        store_mod.log_event(conn, "deliver", ref, detail, ok=ok)
-        conn.commit()
-        if not ok:
-            store_mod.add_deadletter(
-                conn, uid=ref, platform="douyin", native_id=ref,
-                kind="deliver", detail=detail,
-            )
-    except sqlite3.OperationalError:
-        pass
-    finally:
-        conn.close()
+    with store.connect(Path(DB)) as conn:   # S5 写路径
+        try:
+            store_mod.log_event(conn, "deliver", ref, detail, ok=ok)
+            if not ok:
+                store_mod.add_deadletter(
+                    conn, uid=ref, platform="douyin", native_id=ref,
+                    kind="deliver", detail=detail,
+                )
+        except sqlite3.OperationalError:
+            pass
+    # commit 由 store.connect 的 __exit__ 统一处理
 
 
 def set_rebuild_flag() -> None:
@@ -540,20 +551,18 @@ def set_rebuild_flag() -> None:
     """
     if not DB.exists():
         return
-    conn = sqlite3.connect(DB, timeout=30)
-    try:
-        store_mod.set_app_state(conn, "needs_rebuild", "1")
-    except sqlite3.OperationalError:
-        pass
-    finally:
-        conn.close()
+    with store.connect(Path(DB)) as conn:   # S5 写路径
+        try:
+            store_mod.set_app_state(conn, "needs_rebuild", "1")
+        except sqlite3.OperationalError:
+            pass
 
 
 def count_pending_filter() -> int:
     """待知识价值审查的条目（未转录未审 + 已转录未审的存量补审）。"""
     if not DB.exists():
         return 0
-    conn = sqlite3.connect(DB, timeout=30)
+    conn = _ro_conn()
     try:
         return int(conn.execute(
             "select count(*) from items where (keep_status = '' or keep_status is null) "
@@ -571,7 +580,7 @@ def count_pending_llm_retry() -> int:
     """
     if not DB.exists():
         return 0
-    conn = sqlite3.connect(DB, timeout=30)
+    conn = _ro_conn()
     try:
         return int(conn.execute(
             "select count(*) from items where keep_status = 'keep'"
@@ -595,7 +604,7 @@ def count_pending_topics() -> int:
     """
     if not DB.exists():
         return 0
-    conn = sqlite3.connect(DB, timeout=30)
+    conn = _ro_conn()
     try:
         return int(conn.execute(
             "select count(*) from items i where " + store.in_volume_where('i')
@@ -630,7 +639,7 @@ def count_pending() -> tuple[int, int, int]:
     """
     if not DB.exists():
         return 0, 0, 0
-    conn = sqlite3.connect(DB, timeout=30)
+    conn = _ro_conn()
     try:
         to_transcribe = conn.execute(
             "select count(*) from items where transcript_status = 'not_requested' "
@@ -659,7 +668,7 @@ def count_pending_rewrite() -> int:
     """
     if not DB.exists():
         return 0
-    conn = sqlite3.connect(DB, timeout=30)
+    conn = _ro_conn()
     try:
         return store.count_rewrites(conn)
     finally:
@@ -905,7 +914,7 @@ def write_progress_report(round_no: int) -> None:
     失败清单清洗掉 hashtag 噪声，手机上能直接看。
     """
     try:
-        conn = sqlite3.connect(DB, timeout=30)
+        conn = _ro_conn()
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
         cur.execute(

@@ -42,6 +42,15 @@ from core.daemon_ports import (  # noqa: E402  端口与存活判定单一来源
 from core.daemon_ports import daemon_alive as _daemon_alive  # noqa: E402
 PY = ROOT / "douyin-favorites-to-knowledge" / ".venv" / "Scripts" / "python.exe"
 DB = ROOT / "config" / "state" / "catalog.sqlite3"
+
+
+def _ro_conn() -> sqlite3.Connection:
+    """S5：只读统一入口（mode=ro + Row 工厂，与 console/daemon 同形）。"""
+    conn = sqlite3.connect(f"file:{Path(DB).as_posix()}?mode=ro", uri=True, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 LOG_FILE = ROOT / "logs" / "supervisor.log"
 
 # LOCK_PORT / SUP_LOCK_PORT 已从 core.daemon_ports 导入（见文件头），不再本地硬编码。
@@ -116,7 +125,7 @@ def pending_counts() -> dict[str, int]:
     import pipeline_daemon as daemon
 
     transcribe, polish, summarize = daemon.count_pending()
-    conn = sqlite3.connect(DB, timeout=30)
+    conn = _ro_conn()
     try:
         # 只数**可重试**的失败：transcripts 表里 417 条 status='failed' 中，
         # 405 条对应 filtered、10 条 skipped_no_video——都是终态，重试一万次
@@ -173,9 +182,9 @@ def reset_failed_for_retry() -> int:
       transient 临时 → 重试（立即）
       terminal  终态 → **不重试**
     """
-    conn = sqlite3.connect(DB, timeout=30)
-    conn.row_factory = sqlite3.Row   # 下面按列名取 uid/error；tuple 索引会 TypeError
-    try:
+    # S5：本函数会 update + commit，必须用读写连接（store.connect 统一迁移/PRAGMA）。
+    # 不能用 _ro_conn()——mode=ro 下 update 会抛 readonly database。
+    with store.connect(Path(DB)) as conn:
         rows = conn.execute(
             "select t.uid, t.error, coalesce(t.attempts, 0) as attempts "
             "from transcripts t "
@@ -216,8 +225,6 @@ def reset_failed_for_retry() -> int:
         )
         conn.commit()
         return int(cur.rowcount)
-    finally:
-        conn.close()
 
 
 def start_daemon() -> subprocess.Popen:
