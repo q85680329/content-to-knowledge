@@ -148,7 +148,14 @@ def test_three_link_target_kinds_are_distinguishable(ag):
         assert notes, "vault 01-收藏 下没有笔记"
 
         alias_map, no_map = set(), set()
-        for p in notes:
+        # R280：与 scripts/audit_guardrails.py 的 G7 判据同源——概念页条目
+        # 双链也指向 02-待判断（弃权区，no 形如 30-5241），只扫 01-收藏会
+        # 把合法链接误判为悬空。两处必须同步，否则 selfcheck 与 pytest 分裂。
+        entry_notes = list(notes)
+        abstain_dir = vault / "10-知识库" / "02-待判断"
+        if abstain_dir.exists():
+            entry_notes.extend(abstain_dir.rglob("*.md"))
+        for p in entry_notes:
             h = ag.read_head(p, 1500)
             m = re.search(r"^aliases:\s*\[(.*?)\]", h, re.M)
             if m:

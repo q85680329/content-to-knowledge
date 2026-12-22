@@ -164,7 +164,17 @@ def main() -> int:
     emb_re = re.compile(r"!\[\[([^\]|#]+)")
     alias_map: set[str] = set()
     no_map: set[str] = set()
-    for p in notes:
+    # R280：概念页的条目双链不只指向 01-收藏，也指向 02-待判断（弃权区）——
+    # build_obsidian 的 entry_index = planned + gone_planned，弃权条目生成的
+    # 笔记落在 02-待判断/*，其 no 形如 30-5241。此前只扫 01-收藏，把 3 条
+    # 指向弃权区合法笔记的双链（MCP/Skill/Token → 30-5241）误判为悬空。
+    # 扫所有「条目笔记区」（有 uid/no/aliases 的收藏与弃权区），不碰概念/导航区。
+    entry_notes: list[Path] = list(notes)
+    for zone in ("02-待判断",):
+        zone_dir = vault / "10-知识库" / zone
+        if zone_dir.exists():
+            entry_notes.extend(zone_dir.rglob("*.md"))
+    for p in entry_notes:
         h = read_head(p, 1500)
         m = re.search(r"^aliases:\s*\[(.*?)\]", h, re.M)
         if m:
@@ -410,6 +420,23 @@ def main() -> int:
         )
     except Exception as exc:  # noqa: BLE001
         record("G17 编号体系：seq 与 no 槽位分离", "FAIL", f"槽位表不可用：{exc}")
+
+    # ---------- G18 主题归属表孤儿行（R281，2026-12-20） ----------
+    # topic_entries 指向已被删除/从未入库的 uid 时，主题计数虚高、且永远
+    # 不会被修（没有对应的 item 触发重建）。与 G12「孤儿转录行」同类，
+    # 用 WARN 暴露、不阻塞；2026-12-20 清理了 5 条 obsidian:* 孤儿。
+    try:
+        orphan_topics = conn.execute(
+            "select count(*) from topic_entries e "
+            "left join items i on i.uid=e.uid where i.uid is null"
+        ).fetchone()[0]
+        record(
+            "G18 topic_entries 孤儿行",
+            "WARN" if orphan_topics else "PASS",
+            f"{orphan_topics} 条主题归属指向不存在的 item（2026-12-20 清理过 5 条）",
+        )
+    except Exception as exc:  # noqa: BLE001
+        record("G18 topic_entries 孤儿行", "WARN", f"检查失败：{exc}")
 
     # ---------- 汇总 ----------
     print()

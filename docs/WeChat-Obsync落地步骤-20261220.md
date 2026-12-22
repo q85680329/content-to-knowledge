@@ -39,8 +39,19 @@
 | 下载文章图片到本地 | 开 | 防微信防盗链图裂 |
 | 自定义 Frontmatter 模板 | 留空 | 默认即可 |
 
-> **本机已配置完成**（2026-12-20）：`data.json` 里 `syncFolder=00-收件箱`、token 已绑定、
+> **本机已配置完成并闭环验证**（2026-12-20）：`data.json` 里 `syncFolder=00-收件箱`、token 已绑定、
 > Obsidian 已重启生效。配置文件在 `F:\Obsidian仓库\.obsidian\plugins\wechat-obsync\data.json`。
+>
+> **闭环实测**：用户从微信投的《没想到WorkBuddy+剪映还能自动剪辑视频了》已由插件自动落进
+> `F:\Obsidian仓库\00-收件箱\2026-12-16 - 没想到WorkBuddy+剪映还能自动剪辑视频了.md`，
+> 正文 + 11 张配图（附件资源子目录）齐全，frontmatter 含 source_url/sync_id/saved_at 等字段。
+> 云端待同步队列已清空（`/v2/sync/articles` 返回 0 篇），说明 ack 成功、不会重复入库。
+>
+> **绑定收尾踩坑记录**：第一版 `finish_obsync_binding.py` 轮询确认后，在 `taskkill` / `tasklist`
+> 环节用 `text=True` 按 UTF-8 解码 Windows 中文输出，触发 `UnicodeDecodeError` 导致 `out=None`
+> 崩溃，token 未写入。已改为按字节捕获再容错解码（`_run_cmd`）。**绑定码确认后状态可重复查询**，
+> 用同一 code 重跑脚本即可取回 token，无需重新生成绑定码。流程顺序（先杀进程 → 再写配置 →
+> 最后启动）保持不变，防止旧进程内存里的空 token 回写覆盖。
 
 ### 3. 生成绑定码
 同页面「绑定设备」区 → 点 **生成绑定码** → 得到 **6 位数字**（**10 分钟内有效**）。
@@ -70,13 +81,27 @@
 
 ## 四、电脑端怎么收（已全自动，不用管）
 
-开机自启任务 `DouyinKB_NightlyMaintenance` 已装且 Ready，会自动跑「一键收网」：
-- 扫 `F:\Obsidian仓库\00-收件箱` 里 ObSync 写的 `.md` → 直接入库
-- 扫 `F:\BaiduSyncdisk\图片` 里截图 → OCR 入库
-- 扫 `F:\BaiduSyncdisk\网页链接` 里链接 → 抓正文入库
+**两条自动链，前提都是电脑开机（白天关机没问题，开机后自动补做）：**
 
-**想立刻手动收一次**：双击项目根目录 `console.cmd` 打开控制台 → 今日关注/一键收网；
-或命令行 `douyin-favorites-to-knowledge\.venv\Scripts\python.exe scripts\collect_inputs.py --apply`。
+1. **常驻守护 `pipeline_daemon.py`（R275，主路径）**：每轮扫描 `F:\Obsidian仓库\00-收件箱`，
+   发现 ObSync 投的 `.md` 就走一条快速链路：只扫收件箱根入库（不碰 7.92GB 全量）
+   → 分类打标 → 摘要 → 进卷 → **图片归位** → **收件箱自动清空** → 重建
+   **Obsidian `10-知识库` 镜像**。从投文章到能在 Obsidian 里搜到，全自动。
+2. **开机自启任务 `DouyinKB_NightlyMaintenance`**：登录时跑一次全量收网，兜底扫
+   `F:\BaiduSyncdisk\图片`（截图 OCR）、`网页链接`（抓正文）等其余输入根。
+
+**收件箱自动清空细则**（2026-12-20 用户拍板）：
+- 只有「已确认入库」（库里有 uid + 正文已落盘）的源文件才会被清，手写未入库的不动；
+- 图片先归位到 `generic-kb\附件资源\` 和 `ima-export\附件资源\`（笔记和卷旁），
+  校验 11/11 张可解析后，才把收件箱原件+附件送**系统回收站**（可还原）；
+- 想让某个文件常驻收件箱，在它 frontmatter 加 `keep_inbox: true`。
+- 相关脚本：`scripts/clean_ingested_inbox.py`（dry-run 预览 / `--apply` 真做）。
+
+**开关**：`config.json` 的 `inputs.auto_inbox` / `inputs.auto_mirror` 设为 `false` 可分别关闭
+收件箱自动处理 / Obsidian 镜像生成，默认都开。
+
+**想立刻手动收一次**：双击 `console.cmd` → 今日关注/一键收网；或命令行
+`douyin-favorites-to-knowledge\.venv\Scripts\python.exe scripts\clean_ingested_inbox.py`（先预览）。
 
 ## 五、排错
 
@@ -86,7 +111,10 @@
 | 绑定码提示过期 | 超 10 分钟 | 回电脑重新生成，立即在手机填 |
 | 手机保存成功但 Obsidian 没出现 | 插件没在拉取 / 同步文件夹错 | Obsidian 保持打开一次；确认「同步文件夹」是 `00-收件箱` |
 | Obsidian 有笔记但自建库没进 | 收网没跑 / 目录放错 | 确认文件在 `F:\Obsidian仓库\00-收件箱`，手动跑一次 §四 的收网命令 |
-| 文章图片裂 | 自动下载没开 | 插件设置打开「自动下载图片」 |
+| 文章图片裂 | 图片没归位到笔记旁 | 守护每轮自动归位；急用可手动跑 `clean_ingested_inbox.py --apply`（会先归位再清） |
+| 收件箱文章没被清空 | 还没入库 / 守护没跑 / 文件带 `keep_inbox: true` | 看 `logs/pipeline.log` 有无「本地收件箱处理」；手动 `clean_ingested_inbox.py` 预览原因 |
+| Obsidian 里搜不到新文章 | 镜像没生成 / 守护没跑 | 手动 `python scripts/build_obsidian.py --incremental`；确认 `inputs.auto_mirror` 非 false |
+| 开机自启任务失败 | 见 `output/nightly-report-*.md` | 12-20 已修 GBK 崩溃（collect）+ 文档戳漂移（Q268）；真跑结果 rc=0 |
 | 安卓手机没有小程序入口 | 微信版本旧 | 更新微信；文章「···」→「用小程序打开」需微信支持 |
 
 ## 六、为什么这条最省事（对比你连卡 6 轮的路）

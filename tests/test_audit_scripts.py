@@ -471,3 +471,44 @@ def test_audit_scripts_are_readonly_or_gated_by_apply():
              f"早于 apply 判断（第 {apply_line} 行）—— "
              "那意味着默认路径也会写库")
 
+
+
+# ── P10 信号侧预筛探针（R278，2026-12-20）─────────────────────────────
+# 判据必须保守：只抓「全片静音」，正常音量（含 BGM 幻觉组）一律不标记。
+# 实测依据：37 条样本 empty 组 13/14 音量 -6.9~-21.4dB 与正常口播重叠，
+# 放宽阈值到该区间必误杀真口播（见 output/asr-ab-20261211.json）。
+def test_signal_prefilter_probe_is_conservative():
+    spf = _load("signal_prefilter_probe.py", "spf_probe")
+
+    # 阈值本身必须保守（防有人放宽）
+    assert spf.THRESHOLDS["silence_ratio_min"] >= 0.9
+    assert spf.THRESHOLDS["mean_volume_max_db"] <= -60
+
+    # 正常音量（含 BGM/empty 组实测区间）一律不标记为无口播
+    for mv in (-6.9, -12.2, -21.4, -25.2):
+        hit, _ = spf.is_no_speech({
+            "duration_sec": 60.0, "silence_ratio": 0.0,
+            "mean_volume_db": mv,
+        })
+        assert hit is False, f"正常音量 {mv}dB 被误判为无口播"
+
+    # 全片静音（实测那 1 条 mean=-91dB / sil=0.99）命中
+    hit, reason = spf.is_no_speech({
+        "duration_sec": 4.0, "silence_ratio": 0.991,
+        "mean_volume_db": -91.0,
+    })
+    assert hit is True and "静音" in reason
+
+    # 只有平均音量极低（无静音段标记）也命中
+    hit, reason = spf.is_no_speech({
+        "duration_sec": 30.0, "silence_ratio": 0.0,
+        "mean_volume_db": -75.0,
+    })
+    assert hit is True and "音量" in reason
+
+    # 短于下限的片段命中（无口播价值）
+    hit, _ = spf.is_no_speech({
+        "duration_sec": 0.5, "silence_ratio": 0.0,
+        "mean_volume_db": -12.0,
+    })
+    assert hit is True

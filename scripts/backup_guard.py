@@ -41,6 +41,12 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
+# R290：Windows 计划任务/控制台子进程默认是 GBK 控制台，打印 ✓/▲ 会
+# UnicodeEncodeError 让「备份其实成功」的脚本以非零退出——用户会误以为失败。
+# 与 backup_db.py 保持同一处理，输出统一 UTF-8。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
@@ -92,8 +98,12 @@ def _probe(db: Path) -> dict:
             cols = {r[1] for r in conn.execute("pragma table_info(items)")}
         finally:
             conn.close()
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        # R297：列结构读不到时 cols 为空，下面会把 has_evidence_fp 判成 False
+        # （"无"）——那是"读不到"不是"真的没有"。记下来，别让快照报告误导。
+        print(f"⚠ 读 items 列结构失败，evidence_fp 状态不可信："
+              f"{type(exc).__name__}: {exc}", flush=True)
+        info["cols_error"] = str(exc)
     info["has_evidence_fp"] = "evidence_fp" in cols
     has_hd = False
     try:

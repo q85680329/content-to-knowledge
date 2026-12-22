@@ -272,6 +272,32 @@ def baseline_topic(item: dict, topics: list[dict]) -> tuple[dict | None, float]:
     return topic, float(cls.get("d_score") or 0) / 3.0
 
 
+# R282（2026-12-20）：主题归属每 5 分钟跑一次，库里有 3 条「图片收藏 /
+# 无效链接」条目既无正文也无 OCR，LLM 每次都返回空 → 每轮白烧 3 次推理，
+# 且永远停在「未归属 3」。它们不是判不出，而是**根本没有可判的文本**。
+# 这些标记来自 summaries 自己对无效转录的描述（静态文案，不是业务判据）。
+_NO_SIGNAL_MARKERS = (
+    "图片收藏", "图片占位", "无效转录", "无效链接", "无效内容", "无效数据",
+    "占位符", "未提取到", "未取得文章正文", "仅包含一张图片",
+)
+
+
+def _text_has_signal(value: object) -> bool:
+    """单个文本字段是否含可判内容：排除空值、纯链接、无效转录占位文案。"""
+    s = str(value or "").strip()
+    if not s or s.lower().startswith(("http://", "https://")):
+        return False
+    return not any(marker in s for marker in _NO_SIGNAL_MARKERS)
+
+
+def has_assignable_signal(item: dict) -> bool:
+    """是否值得送 LLM 判主题。四个信号全空/全是占位文案 → 不送。
+
+    注意放在 baseline 之后：规则层能判的条目仍按基线归属，不受此限制。
+    """
+    return any(_text_has_signal(item.get(k)) for k in ("title", "tags", "summary", "ocr"))
+
+
 def assign(conn: sqlite3.Connection, *, limit: int = 0, use_llm: bool = True,
            force: bool = False) -> dict:
     topics = load_topics(conn)
@@ -300,6 +326,10 @@ def assign(conn: sqlite3.Connection, *, limit: int = 0, use_llm: bool = True,
                 (uid, topic["id"], conf, "基线：领域判定命中", store.utc_now()),
             )
             stats["baseline"] += 1
+            continue
+        # R282：无文本信号就别送 LLM——实测这 3 条每轮必定空返，白烧积分。
+        if not has_assignable_signal(item):
+            stats["unassigned"] += 1
             continue
         if not use_llm:
             stats["unassigned"] += 1

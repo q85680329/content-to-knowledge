@@ -1158,8 +1158,10 @@ def run(args: argparse.Namespace) -> int:
                         platform=row.get("platform") or "douyin",
                     )
                 thread_conn.commit()
-            except Exception:
-                pass
+            except Exception as exc:
+                # R297：写摘要失败必须留痕。原来直接 pass，调用方只看到模型
+                # 返回的 err，误以为是模型没产出，实际是结果根本没落库。
+                log(f"⚠ 写摘要失败 uid={row['uid']}: {type(exc).__name__}: {exc}")
             thread_conn.close()
             return ("failed", row, "", [], time.time() - tick, err)
 

@@ -56,7 +56,17 @@ def collect(conn: sqlite3.Connection, vault: Path) -> tuple[list[dict], list[dic
     }
 
     # 按 uid 建 vault 索引（唯一可靠键，禁错清单 §3.4）
+    #
+    # R293 修：**同 uid 冲突时正主优先**。原来是无条件「取最后一个」，
+    # 而 vault.rglob 遍历整个 vault（含 98-已归档/ 自动清理孤儿/ 的旧位置
+    # 副本、98-已归档/离库存档/），归档副本会把收藏区正主覆盖掉 →
+    # 回填把 note_path 指到归档副本上。R293 结构迁移一次产生 139 个旧
+    # 副本，把这个既有缺陷放大成 23 条 note_path 会写错。
+    #
+    # 正主判据 = 文件在收藏区或工作资料区（bo 的产出位置常量），
+    # 副本只作兜底（正主确实缺失时才用）。
     uidmap: dict[str, Path] = {}
+    backup_map: dict[str, Path] = {}
     for p in vault.rglob("*.md"):
         try:
             text = p.read_text(encoding="utf-8", errors="ignore")
@@ -66,8 +76,18 @@ def collect(conn: sqlite3.Connection, vault: Path) -> tuple[list[dict], list[dic
             continue
         meta = cat.parse_frontmatter(text)
         u = str(meta.get("uid", "") or "").strip()
-        if u:
-            uidmap[u] = p  # uid 唯一；重复的极端情况取最后一个（可回滚）
+        if not u:
+            continue
+        try:
+            in_collect = bo.COLLECT in p.parents
+        except Exception:                   # noqa: BLE001 - 判不成就当副本
+            in_collect = False
+        if in_collect:
+            uidmap[u] = p          # 正主：直接占位（后来者覆盖也仍是正主区）
+        else:
+            backup_map.setdefault(u, p)   # 副本：只作兜底，先到先得
+    for u, p in backup_map.items():
+        uidmap.setdefault(u, p)
 
     refill: list[dict] = []
     clear: list[dict] = []

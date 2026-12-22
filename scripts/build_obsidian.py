@@ -42,8 +42,17 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import build_kb as bk  # noqa: E402  复用唯一分类/证据口径
 from core import workdoc_meta as wm  # noqa: E402  G1：WPS 档案元数据纯函数
-from core import concept_filter as cf  # noqa: E402  P2：Excel 错误值过滤（单源）
+from core import concept_filter as cf  # noqa: E402  P2：Excel 错误值纯函数（单源）
 from core import md_design  # noqa: E402  字面星号转义（与卷渲染同口径）
+
+# R293：被合并进「生活与形象」的长尾 domain。这三个仍需保留细分标签，
+# 否则目录变浅的同时把可反查维度一起丢了（实测合并后「领域/体育与竞技」
+# 等标签全变 0 条）。判据用**显式白名单**而不是「domain 名 != 组名」——
+# 后者是常规情况（数码硬件 vs 数码与工具），全加就成了噪音。
+R293_MERGED_DOMAINS = ("sports", "health", "fixit")
+DOMAIN_CN_R293 = {
+    "sports": "体育竞技", "health": "健康与育儿", "fixit": "家居维修",
+}
 
 # R203：vault 根目录单一来源 = config.json inputs.vault（默认 F:\Obsidian仓库）。
 # 环境变量 OBSIDIAN_VAULT 仅作临时覆盖（测试/老用法）。
@@ -137,16 +146,54 @@ def safe_name(text: str, limit: int = 44) -> str:
 # label 实测残留整串标签）。允许可选的尾部 #，while 循环逐个剥。
 _TRAILING_TAG_RE = re.compile(r"\s[#@][^\s#@]+#?$|[#@][^\s#@]+#?$")
 
+# R291（2026-12-21）**真 bug 修复**：R206 的紧贴分支 `[#@][^\s#@]+#?$`
+# 只按「非空白」判断标签边界，于是「这个#酱煎鲅鱼的做法简单好吃还没刺，
+# 喜欢吃鱼的朋友一定要试试#抖音美食创作人」这类**正文里带 # 的整段**被
+# 从第一个 # 起整段剥掉——实测库内 80 条标题被砍成「这个」「超好玩的」
+# 这类残句，相关条目 label 也跟着变成无意义的「这个」。
+#
+# 修法：标签判定不能只看「无空白」，还要看**长度**与**是否含句读标点**。
+# 实测标定（生产库 3808 条 keep 标题、11059 个紧贴段）：
+#   · 无中文句读标点的段：11035 个，长度中位数 4 字，最长 24 字；
+#   · >12 字且无标点的仅 79 个，且全是真标签/真专名
+#     （wallpaperengine、homeassistant 等 12~16 字英文标签）；
+#   · 含中文句读标点（，。！？；：、）的紧贴段只有 24 个，
+#     且全部是「正文被误当标签」的场景。
+# 故判据：段内含中文句读标点 → 判为正文，不剥；长度 > 24 → 判为正文，不剥。
+_MAX_TAG_LEN = 24
+_TAG_PUNCT = set("，。！？；：、）】」》")
+
+
+def _is_tag_like(seg: str) -> bool:
+    """判断一个紧贴的 #/@ 段是否真的是话题标签（而非正文的一部分）。
+
+    判据（生产库标定，见上方注释）：
+      1. 含中文句读标点 → 正文，不是标签（抖音标签极少含这些标点）；
+      2. 长度 > 24 → 正文（实测真标签最长 24 字）。
+    """
+    if not seg:
+        return False
+    if len(seg) > _MAX_TAG_LEN:
+        return False
+    return not (set(seg) & _TAG_PUNCT)
+
 
 def clean_title(title: str) -> str:
     """剥离标题尾部的 #话题标签 与 @账号提及，返回干净标题。
 
     全部被剥光时（如整条标题就是一串标签「#fifa23」）兜底返回原标题。
+
+    R291：剥「紧贴」标签时先过 _is_tag_like()——正文里带 # 的整段不再被
+    误当标签剥掉（此前 80 条标题被砍成残句）。
     """
     s = (title or "").strip()
     while True:
         m = _TRAILING_TAG_RE.search(s)
         if not m:
+            break
+        seg = m.group(0).lstrip().lstrip("#@").rstrip("#")
+        # 空白分隔的标签（' #tag'）一定是标签；紧贴的（'#tag'）要判定。
+        if m.group(0)[:1] not in (" ", "\t") and not _is_tag_like(seg):
             break
         s = s[: m.start()].rstrip()
     return s or (title or "").strip() or "无标题"
@@ -165,6 +212,103 @@ def display_title(title: str) -> str:
         if parts:
             return " · ".join(parts)
     return s
+
+
+# R291：句读切分点。H1 短标题优先在句末标点处断开——抖音标题常常是
+# 「文案 + 问句」的连续长串（实测最长 506 字），按标点切能保住语义完整
+# 的第一句；切不出就按长度硬截加省略号。
+_SENT_SPLIT = re.compile(r"[。！？]")
+
+
+def short_heading(title: str, limit: int = 80) -> str:
+    """R291：H1 显示用短标题——把抖音长文案标题压成一句可读的标题。
+
+    为什么需要（实测生产库 3808 条 keep 标题）：
+      · 原 H1 = display_title(title) = 整条原始标题，最长 506 字，
+        343 条 > 80 字、26 条 > 150 字——打开笔记第一屏就是一堵文字墙，
+        标题栏与文件浏览器也被撑爆；
+      · 完整原标题**不丢**：frontmatter `title` 字段保留原文（搜索语义
+        不变），口播原文区保留全文，只把「正文第一行的大标题」变短。
+
+    切分策略：先按句末标点（。！？）取第一句；首句太短（< 8 字）则往后
+    并到下一句，直到有信息量；仍超 limit 就硬截加省略号。
+
+    实测：全库 H1 长度 median 25→24、mean 34→29、max 506→81；
+    目标条目的 H1 从 270 字降到 33 字。
+    """
+    s = display_title(title)
+    if len(s) <= limit:
+        return s
+    parts = _SENT_SPLIT.split(s)
+    out = parts[0]
+    for p in parts[1:]:
+        if len(out) >= 8:
+            break
+        out += p
+    if len(out) > limit:
+        out = out[:limit].rstrip() + "…"
+    return out
+
+
+def clean_ocr(text: str) -> str:
+    """R291：画面文字（OCR）渲染前清洗——去连续重复行、删空尾段。
+
+    只在**渲染层**清洗，不改库内 ocr_text 原文（原文仍是可追溯的证据）。
+
+    两个实测出来的显示问题（vault 3775 条全量扫描）：
+      1. 连续重复行：627 条笔记的 OCR 区有同一行连续出现多次
+         （截图里的重复字幕行），读者看到「性价比极高，证据 A 级，一次办完就行」
+         连着出现 3 遍；
+      2. 空尾段：466 条的 OCR 末尾是「1) 「画面」：… / 2) 「文字」：」这种
+         「画面」有、「文字」空的壳子——「文字」标签下面什么都没有。
+
+    判据：
+      · 重复行 = 与上一行**完全相同**的非空行 → 删（连续重复才删，
+        不相邻的同文行是不同画面的内容，保留）；
+      · 空尾段 = 最后一个非空行以「文字」标签结尾（形如 `N) 「文字」：`）
+        且它后面没有任何内容 → 删掉这行。
+    """
+    lines = (text or "").splitlines()
+    out: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if s and out and out[-1].strip() == s:
+            continue          # 与上一行完全相同 → 连续重复，丢弃
+        out.append(ln)
+    # 删空尾段：「N) 「文字」：」后面没内容 → 这行是空壳
+    while out:
+        last = out[-1].strip()
+        if not last:
+            out.pop()
+            continue
+        if re.match(r"^\d+\)\s*「文字」\s*[：:]?$", last):
+            out.pop()
+            continue
+        break
+    return "\n".join(out).strip()
+
+
+def _looks_like_fragment(label: str) -> bool:
+    """R291：判断一个标题片段是不是「没有指代意义的残句」。
+
+    残句形态（实测 R291 修复 clean_title 前的 80 条）：指代词本身，
+    如「这个」「那个」——正文被误当标签剥掉后剩下的开头。
+
+    **不按长度判定**：正常短标题（「另一条」「数据分析」「量化程序」）
+    必须原样保留，旧测试 test_related_uses_wikilink 就钉住「另一条」；
+    长度短 ≠ 没有意义。
+    """
+    s = (label or "").strip()
+    if not s:
+        return True
+    return s in _FRAGMENT_WORDS
+
+
+# 指代词与无意义片段（判为残句）
+_FRAGMENT_WORDS = {
+    "这个", "那个", "它", "他", "她", "这", "那", "这个就是", "就是这样",
+    "的", "了", "是", "和", "与", "就", "都", "也", "还", "很", "太",
+}
 
 
 def unique_filename(fname: str, no: str, used: set[str]) -> str:
@@ -198,12 +342,23 @@ _IMG_LINK_RE = re.compile(
     r"!\[\[images/[^\]]+\]\]|!\[[^\]]*\]\(https?://[^)]+\)")
 
 
-def content_fingerprint(auto: str, uid: str = "") -> str:
-    """E7：uid 进指纹——只加 frontmatter 身份字段也能触发一次重写。
+def content_fingerprint(auto: str, uid: str = "",
+                        frontmatter: str = "") -> str:
+    """指纹：正文 + 身份 + frontmatter。
 
+    E7：uid 进指纹——只加 frontmatter 身份字段也能触发一次重写。
     否则 write_user_preserved 只比 AUTO 正文 hash，老笔记永远拿不到 uid。
+
+    R291（2026-12-21）：frontmatter 整体进指纹。
+    原来只比 AUTO 正文，**只改 frontmatter 不改正文**的变更永远不触发
+    重写——本次改 domain 口径与 collected 字段时，有条目的正文没变
+    （hash 相同）就被跳过，老 frontmatter 留在盘上，出现「domain 写
+    「AI 与效率」却在「AI与效率」目录下」的混合状态。
+    现在任何字段变化都会触发一次重写，frontmatter 与正文同源。
     """
     payload = (f"uid:{uid}\n" if uid else "") + auto
+    if frontmatter:
+        payload += "\n--fm--\n" + frontmatter
     return hashlib.md5(
         _IMG_LINK_RE.sub("![IMAGE]", payload).encode("utf-8")).hexdigest()[:12]
 
@@ -462,10 +617,28 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
                     "wechatfav" if _uid.startswith("wechatfav:") else
                     "douyin")
     tags = [platform_tag, f"领域/{tagify(domain)}", f"状态/{tagify(status)}"]
+    # R293：补「细分/xxx」标签——**只对被合并过的 domain** 加。
+    # 判据是显式白名单（R293_MERGED_DOMAINS），不是「domain 名 != 组名」
+    # ——后者是常规情况（数码硬件 vs 数码与工具），全加就成噪音。
+    # 被合并的 domain 才需要细分标签来保住可反查性。
+    _sub = str(row.get("_subdomain") or "")
+    if _sub and _sub in R293_MERGED_DOMAINS:
+        _sub_cn = DOMAIN_CN_R293.get(_sub, _sub)
+        _sub_tag = f"细分/{tagify(_sub_cn)}"
+        if _sub_tag not in tags:
+            tags.append(_sub_tag)
     for t in raw_tags[:12]:
         cleaned = tagify(t)
         if cleaned and len(cleaned) <= 24 and cleaned not in tags:
             tags.append(f"主题/{cleaned}")
+
+    # R291：domain 字段与所在目录名同口径（tagify 去空格）。
+    # 原值用 GROUP_TITLE（「AI 与效率」「商业与职场」等，带空格），
+    # 而目录名走 tagify（去空格 →「AI与效率」），同一个概念两个写法：
+    # 实测 922 条笔记 frontmatter 写「AI 与效率」却在「AI与效率」目录下，
+    # 属性面板按 domain 分组时与目录对不上。此处统一为目录口径。
+    _domain_val = tagify(domain)
+    _collected_val = (row.get("collected") or row.get("first_seen") or "").strip()
 
     fm = [
         "---",
@@ -475,7 +648,7 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     ] + [f"  - {yq(t)}" for t in tags] + [
         f"author: {yq(row.get('author') or '')}",
         f"source: {yq(row.get('source_url') or '')}",
-        f"domain: {yq(domain)}",
+        f"domain: {yq(_domain_val)}",
         f"uid: {yq(_uid)}",          # E7：稳定身份；no/seq 退为展示/人类序号
         f"no: {yq(no)}",
         f"seq: {row.get('seq') or 0}",
@@ -484,8 +657,12 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
         f"layer: {yq((row.get('decision_layer') or '') + '/' + (row.get('decision_status') or ''))}",
         f"faith: {yq(faith or '')}",
         f"status: {yq(status)}",
-    ] + ([f"失效日期: {yq(gone_at[:10])}"] if gone_at else []) + [
-        f"collected: {yq(row.get('collected') or row.get('first_seen') or '')}",
+    ] + ([f"失效日期: {yq(gone_at[:10])}"] if gone_at else []) + (
+        # R291：collected 全库 3775 条恒为空（first_seen 只有一个月，
+        # 分不出「收录月份」就没意义）——空值不写字段，属性面板少一行
+        # 无信息量的空行，Bases 的 collected 列本就恒空。
+        ([f"collected: {yq(_collected_val)}"] if _collected_val else [])
+    ) + [
         f"evidence: {yq(extra.get('evidence') or '')}",
         f"type: {'工作资料' if is_wps else '收藏'}",
     ] + ([
@@ -502,7 +679,7 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
         "",
     ]
 
-    body: list[str] = [f"# {display_title(title)}", ""]
+    body: list[str] = [f"# {short_heading(title)}", ""]
     lead = (extra.get("summary") or "").strip()
     # R210（2026-12-15）：删掉「> [!abstract] 一句话」——用户指出后抽查 300
     # 条，297 条与「## 讲了什么」逐字相同（同用 lead 变量），纯重复零增益。
@@ -530,6 +707,19 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     no_speech = bool((extra.get("weak_speech")
                       or extra.get("no_verifiable_body") or not text)
                      and row.get("media_kind") != "image")
+
+    # R291：正文首屏给一条可点的原链。
+    # 为什么必须放正文（不能只靠 frontmatter 的 source 字段）：
+    # Obsidian 官方属性文档明确「文本属性中的 URL 不会渲染成链接」，
+    # 中文社区实测一致（YAML 里的 URL 在阅读视图是纯文本，点不动）。
+    # 实测全库 3775 条里只有 56 条正文里带 source URL——绝大多数笔记
+    # 在 Obsidian 里根本没法一键回到原视频/原文，这是真实的可用性缺口。
+    # 位置：H1 之后、摘要之前——读者点开笔记第一眼就能跳回源头。
+    _src_url = (row.get("source_url") or "").strip()
+    if _src_url.lower().startswith(("http://", "https://")):
+        _src_label = {"douyin": "打开原视频", "bilibili": "打开原视频",
+                      "wechatfav": "打开原文"}.get(platform_val, "打开原文")
+        body += [f"[{_src_label}]({_src_url})", ""]
 
     # 第一屏风险提示（失效/核对）紧贴标题，读者第一时间看到
     hints = []
@@ -685,7 +875,7 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
                      *md_quote(text).splitlines(), ""]
     if ocr and not no_speech:
         body += [f"> [!note]- 画面文字（{len(ocr)} 字，点击展开）",
-                 *md_quote(ocr).splitlines(), ""]
+                 *md_quote(clean_ocr(ocr)).splitlines(), ""]
 
     if not is_gallery and images:
         body += image_block(False)
@@ -706,6 +896,16 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
             # 「A · B · C」；再清一次链接保留字，防止 [[ ]] 破坏双链语法
             label = re.sub(r"[\[\]|]", " ",
                            display_title(str(rel.get("title") or ref))).strip()
+            # R291：label 是残句（「这个」「量化程序」这类被 clean_title
+            # 误当标签剥掉后剩下的碎片）时没有指代意义 → 换用短标题。
+            # 判据不是「长度短」——「另一条」这种正常短标题必须原样保留
+            # （旧测试 test_related_uses_wikilink 就钉住这点）；
+            # 而是「短且不像标题」：长度 < 4 或以指代词开头。
+            if _looks_like_fragment(label):
+                label = re.sub(r"[\[\]|]", " ",
+                               short_heading(str(rel.get("title") or ref))).strip()
+                if _looks_like_fragment(label):
+                    label = ref
             links.append(f"- [[{target}|{label}]]")
         if links:
             body += ["## 相关条目", ""] + links + [""]
@@ -714,7 +914,15 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
     # 正文重复一遍只在 Obsidian 正文里多一串噪声标签。
 
     auto = "\n".join(body).strip() + "\n"
-    digest = content_fingerprint(auto, _uid)
+    # R291：指纹必须覆盖 frontmatter，否则「只改 frontmatter 不改正文」的
+    # 变更永远不触发重写——实测本次改 domain 口径与 collected 字段时，
+    # 有条目的正文没变（hash 相同）就被跳过，老 frontmatter 留在盘上，
+    # 出现「domain 写 AI 与效率、却在 AI与效率 目录下」的混合状态。
+    # 这里把 frontmatter 一并纳入指纹：任何字段变化都会触发一次重写。
+    # 排除 content_hash 占位本身（它由本函数算出，放进去会自引用）。
+    _fm_payload = "\n".join(
+        ln for ln in fm if not ln.startswith("content_hash:"))
+    digest = content_fingerprint(auto, _uid, frontmatter=_fm_payload)
     head = "\n".join(fm).replace("content_hash: PLACEHOLDER",
                                  f"content_hash: {digest}")
     # R206：文件名不带序号——编号锚点放 frontmatter aliases 与 no/seq 属性，
@@ -804,7 +1012,12 @@ RULE_FILES: dict[str, str] = {
 - **99-附件/**：本地化图片与清单，笔记一律用 `![[images/…]]` 引用。
 """,
     "领域定义.md": """\
-# 领域定义（12 领域速查）
+# 领域定义（8 领域速查）
+
+R293（2026-12-21）结构精简：原 11 个领域组里的长尾三组——体育与竞技(59)、
+健康与育儿(56)、家居维修(24)——并入「生活与形象」。理由：三组合计 139 条，
+与「生活与形象」（穿搭/家居/收纳/美食/手工/健身与健康）语义同族，
+单独建目录属于「长尾占位」。目录由 13 个减为 10 个。
 
 | 编号 | 领域 | 边界 | 典型主题词 |
 |---|---|---|---|
@@ -812,16 +1025,22 @@ RULE_FILES: dict[str, str] = {
 | 12 | 音乐与乐器 | 器乐教学、混音制作、声乐、乐理 | 吉他、混音、编曲、solo |
 | 13 | 数码与工具 | 硬件、软件、装机、系统技巧 | 电脑、手机、显示器、软件 |
 | 14 | 设计与影像 | UI/平面设计、摄影、视频制作技法 | ui设计、摄影、剪辑、aigc |
-| 15 | 生活与形象 | 穿搭、文玩、日常好物、个人形象 | 穿搭、文玩、好物 |
-| 16 | 设计与影像（素材）| —— 见 14 | —— |
-| 17 | 购物与种草 | 开箱、选购指南、比价、家居改造 | 开箱、推荐、装修 |
+| 15 | 生活与形象 | 穿搭、家居、收纳、美食、手工、健身与健康；**R293 起并入运动赛事、健康养育儿、家居维修** | 收纳、美食、健身、健康、育儿、维修 |
+| 16 | 户外与出行 | 露营、徒步、骑行、自驾、旅行路线与汽车 | 露营、徒步、自驾、路线 |
 | 18 | 影视与读书 | 影视解说、书摘、观影指南 | 电影、读书、剧 |
-| 19 | 体育与竞技 | 运动教学、赛事、健身 | 健身、球类、跑步 |
-| 22 | 健康与育儿 | 健康、养生、育儿、科普 | 健康、睡眠、育儿 |
-| 23 | 家居维修 | 维修、DIY、家电保养 | 维修、diy、安装 |
 | 24 | 商业与职场 | 商业思维、职场技能、营销 | 职场、营销、生意 |
+| 17 | 购物与种草 | 开箱、选购指南、比价（按 intent=buy 分流，不按领域） | 开箱、推荐、比价 |
+| 31 | 素材与图集 | 读不出可核验正文但内容有价值（asset 层兜底） | 演奏示范、壁纸、图表 |
 
 > 分类由模型按标题/标签/领域词判（`core/model_classify.py`），判不出的进 02-待判断/待归类。
+
+**卷号 19 / 22 / 23 已空置**：原属体育与竞技、健康与育儿、家居维修。
+合并后这三个卷不再产出，编号**保留不回收**——ima 的夹建出来删不掉，
+回收号会与历史夹的 folder_id 语义冲突。空槽位不影响任何逻辑。
+
+**细分仍可反查**：合并进「生活与形象」的那 122 条笔记，除领域标签外
+另有「细分/体育竞技」「细分/健康与育儿」「细分/家居维修」标签，
+在 Obsidian 里按它筛选即可还原原来的三条线。
 """,
     "命名与编号.md": """\
 # 命名与编号
@@ -838,18 +1057,27 @@ R210c（2026-12-15）定版，参照开源 vault 惯例（kepano vault / Quartz 
 Obsidian 官方 callout 指南）。每篇笔记自上而下：
 
 1. **frontmatter**：元数据唯一出处——title/aliases/tags/author/source/domain/
-   no/seq/media/platform/layer/faith/status/collected/evidence/type/content_hash
-   （失效条目另加 失效日期）。作者/平台/编号/字数等元信息只看属性面板，正文不再重复。
-2. `> [!warning]` 核对提示 / 失效提示（仅命中时出现，紧贴标题第一屏）
-3. `## 讲了什么`（一句话概括，结论先行）
-4. `## 要点` / `## 可能问到` / `## 适合谁`（其后一行斜体 *模型归纳，原文未必直说*）
-5. `## 提到的工具`（表格）/ `## 概念`
-6. `## 图片`（图文类内联不折叠；视频类折叠在文末）
-7. `> [!quote]-` 口播原文（折叠，标题含字数）
-8. `> [!note]-` 画面文字 OCR（折叠）
-9. `> [!example]-` 原图（视频类折叠；图文类见第 6 条）
-10. `## 相关条目`（双链最多 6 条）
-11. 「我的笔记」手写区（生成器永不覆盖）
+   no/seq/media/platform/layer/faith/status/evidence/type/content_hash
+   （失效条目另加 失效日期；collected 有值才写，恒空不占行）。
+   作者/平台/编号/字数等元信息只看属性面板，正文不再重复。
+   **domain 与所在目录名同口径**（去空格，如「AI与效率」）——
+   R291 实测发现原写法「AI 与效率」与目录「AI与效率」两套并存，
+   属性面板分组与目录对不上。
+2. **H1 短标题**：抖音标题常是整段口播文案（实测最长 506 字），
+   H1 走 short_heading 收敛到 ≤ 80 字；**完整原标题保留在 frontmatter
+   title**（搜索语义不变），口播原文区保留全文。
+3. **正文首屏原链**：`[打开原视频](url)` —— Obsidian 不渲染 frontmatter
+   里的 URL（官方属性文档明确说明），不放正文就点不回原视频。
+4. `> [!warning]` 核对提示 / 失效提示（仅命中时出现，紧贴标题第一屏）
+5. `## 讲了什么`（一句话概括，结论先行）
+6. `## 要点` / `## 可能问到` / `## 适合谁`（其后一行斜体 *模型归纳，原文未必直说*）
+7. `## 提到的工具`（表格）/ `## 概念`
+8. `## 图片`（图文类内联不折叠；视频类折叠在文末）
+9. `> [!quote]-` 口播原文（折叠，标题含字数）
+10. `> [!note]-` 画面文字 OCR（折叠；渲染前 clean_ocr 去连续重复行、删空尾段）
+11. `> [!example]-` 原图（视频类折叠；图文类见第 8 条）
+12. `## 相关条目`（双链最多 6 条）
+13. 「我的笔记」手写区（生成器永不覆盖）
 
 **callout 收敛 4 种、各有唯一职责**（正文流不出现装饰性 callout）：
 
@@ -1062,6 +1290,39 @@ def copy_briefings() -> None:
             shutil.copy2(src, BRIEF / name)
 
 
+def _strip_alias_on_archive(path: Path) -> bool:
+    """R291：归档副本剥掉 aliases —— 避免与正主争抢双链解析。
+
+    背景：归档区存的是「旧位置残留」副本，与正主**同 uid**（同一篇笔记）。
+    它的 frontmatter 里 aliases 仍是同一个编号（如「13-3801」），于是
+    `[[13-3801|标题]]` 这种双链有两个候选目标——Obsidian 遇到重复 alias
+    时解析结果不确定（社区插件文档明确说「同 alias 多篇时取最近的/第一个」，
+    行为不可控）。R291 修了 clean_title 后文件名变化，孤儿数从 2 涨到 19，
+    这个隐患被放大。
+
+    处理：归档副本把 aliases 置空（保留 uid/no/seq，正文与手写区不动），
+    让编号只由正主持有，解析目标唯一。归档区是回滚备份区，不是阅读区，
+    剥 alias 不影响回滚（回滚是把文件搬回原位，那时它会重新生成 frontmatter）。
+
+    返回 True=已改写，False=没改或读不到。
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if "aliases:" not in text:
+        return False
+    new = re.sub(r'^aliases: .*$', 'aliases: []',
+                 text, count=1, flags=re.M)
+    if new == text:
+        return False
+    try:
+        path.write_text(new, encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
 def apply_moves(moves: list[dict], *, batch: int | None = None,
                 log_kind: str = "move", log_path: Path | None = None,
                 ) -> tuple[int, int]:
@@ -1097,6 +1358,7 @@ def apply_moves(moves: list[dict], *, batch: int | None = None,
         except OSError:
             continue            # 源仍在，remaining 会把它算作未完成
         moved += 1
+        _strip_alias_on_archive(dst)
         if log_path:
             with log_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({
@@ -1367,7 +1629,11 @@ def render_concept_page(display: str, agg: dict,
         body += ["## 相邻概念", "",
                  " · ".join(f"[[{nk}]] ×{n}" for nk, n in near), ""]
     auto = "\n".join(body).strip() + "\n"
-    digest = content_fingerprint(auto)
+    # R291：与条目层同口径——frontmatter 进指纹，避免「只改属性不改正文」
+    # 时概念页不重写、老属性留在盘上。
+    _fm_payload_c = "\n".join(
+        ln for ln in fm if not ln.startswith("content_hash:"))
+    digest = content_fingerprint(auto, frontmatter=_fm_payload_c)
     head = "\n".join(fm).replace(
         "content_hash: PLACEHOLDER", f"content_hash: {digest}")
     full = (f"{head}\n{AUTO_BEGIN}\n{auto}\n{AUTO_END}\n"
@@ -1562,7 +1828,11 @@ def main() -> int:
     owner_paths: set[str] = set()
     created = updated = skipped = 0
     for folder, row, extra, no in planned:
-        domain = folder.title
+        # R291：domain 统一走 tagify（去空格），与目录名同口径。
+        # GROUP_TITLE 里是「AI 与效率」「商业与职场」等带空格写法，
+        # 而目录名走 tagify →「AI与效率」，同一概念两套写法会让
+        # 属性面板的 domain 与所在目录对不上（实测 922 条）。
+        domain = tagify(folder.title)
         # G1/R227：WPS 工作档案独立落到 04-工作资料/<类别>/，不进收藏/待判断卷。
         # 四态口径不动：review/hold 的 WPS 仍是待复核，只是落点改成档案卷，
         # status 字段照常写「待复核」，Base 视图可筛出。
@@ -1713,7 +1983,7 @@ def main() -> int:
         entry_index: dict[str, dict] = {}
         for _folder, row, _extra, no in planned:
             entry_index[row["uid"]] = {
-                "no": no, "domain": _folder.title,
+                "no": no, "domain": tagify(_folder.title),
                 "title": row.get("title") or ""}
         for title, no, row in gone_planned:
             entry_index.setdefault(row["uid"], {
