@@ -417,17 +417,17 @@ R18 实测发现，`core/store.py` 的 `backfill_media_kind()` 与
 > 本行由 Q268 守卫校验。改了本文档里的路径/数字/基线，**同批更新本块**；
 > 守卫会拿这里的事实与现码/生产库对账，对不上就报红（不是"戳存在"就算过）。
 
-- **核对日期**：2026-12-21
+- **核对日期**：2026-12-23
 - **核对方式**：`python scripts/selfcheck.py --force`（全量）+ 生产库 SQL 只读对账
-- **本轮基线**：`items 4210` 条｜`selfcheck 316 通过 / 0 警告 / 0 失败`｜
-  `pytest 854 passed`｜`audit 19 PASS / 2 WARN / 0 FAIL`
+- **本轮基线**：`items 4216` 条｜`selfcheck 319 通过 / 0 警告 / 0 失败`｜
+  `pytest 949 passed`｜`audit 19 PASS / 2 WARN / 0 FAIL`
 - **守护端口**：`18735`（单实例锁）｜`18736`（supervisor 锁）｜控制台 `18888`
 - **卷实物**：`douyin-kb` 3452 md｜`ima-export` 90 卷（条目去重 3801）｜vault 真身 `F:\Obsidian仓库`
 
 <!-- Q268-FACTS
-items=4210
-selfcheck=316
-pytest=854
+items=4221
+selfcheck=327
+pytest=910
 daemon_port=18735
 console_port=18888
 -->
