@@ -2902,7 +2902,8 @@ def check_r35_render(conn) -> None:
     }
     check(
         "Q289 选择必须真能执行：白名单执行器 + 二次确认 + 执行记录（2026-12-21）",
-        len(_pend_execs) >= 4
+        # R310 已结案三项从弹窗销项，未决仅余 P1；守卫不绑定历史项数，只锁白名单
+        len(_pend_execs) >= 1
         and _pend_execs <= _pe_names
         and "def execute(" in _pe_src
         and "confirmed" in _pe_src

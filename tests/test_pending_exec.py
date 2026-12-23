@@ -16,7 +16,7 @@ from core import pending, pending_exec as pe  # noqa: E402
 
 
 def test_repo_decided_options_have_whitelisted_executor():
-    """当前四项已拍板选项必须挂上白名单执行器，否则页面只会假装能执行。"""
+    """当前未决项带 execute 的选项必须挂上白名单执行器，否则页面只会假装能执行。"""
     data = pending.load_pending()
     got = {}
     for it in data["items"]:
@@ -25,9 +25,6 @@ def test_repo_decided_options_have_whitelisted_executor():
                 got[(it["id"], opt["key"])] = opt["execute"]
     assert got == {
         ("P1", "provide_credential"): "gitee_push_readiness",
-        ("P6", "resolve_no_source"): "archive_p6_evidence",
-        ("P10", "signal_prefilter_readonly"): "run_signal_probe",
-        ("P11", "use_baidu"): "verify_baidu_channel",
     }
     assert all(name in pe.EXECUTORS for name in got.values())
 
@@ -46,15 +43,15 @@ def test_execute_unsaved_or_unconfirmed_or_stale_never_runs(monkeypatch, tmp_pat
         "fake": lambda: calls.append(1) or {"ok": True, "message": "ran"}})
     monkeypatch.setattr(pending, "load_decisions", lambda: {})
 
-    r = pe.execute("P6", "resolve_no_source", True)
+    r = pe.execute("P1", "provide_credential", True)
     assert r["ok"] is False and "尚未保存" in r["message"]
 
     monkeypatch.setattr(pending, "load_decisions",
-                        lambda: {"P6": {"key": "resolve_no_source"}})
-    r = pe.execute("P6", "resolve_no_source", False)
+                        lambda: {"P1": {"key": "provide_credential"}})
+    r = pe.execute("P1", "provide_credential", False)
     assert r["ok"] is False and "确认" in r["message"]
 
-    r = pe.execute("P6", "link_only", True)
+    r = pe.execute("P1", "keep_local", True)
     assert r["ok"] is False and "不一致" in r["message"]
 
     assert calls == []
@@ -64,18 +61,18 @@ def test_execute_dispatches_and_appends_record(monkeypatch, tmp_path):
     log = tmp_path / "exec.json"
     monkeypatch.setattr(pe, "LOG", log)
     monkeypatch.setattr(pending, "load_decisions",
-                        lambda: {"P6": {"key": "resolve_no_source"}})
+                        lambda: {"P1": {"key": "provide_credential"}})
     seen = []
 
     def fake():
         seen.append(1)
         return {"ok": True, "message": "done", "artifacts": ["output/x.md"]}
 
-    monkeypatch.setattr(pe, "EXECUTORS", {"archive_p6_evidence": fake})
-    r = pe.execute("P6", "resolve_no_source", True)
+    monkeypatch.setattr(pe, "EXECUTORS", {"gitee_push_readiness": fake})
+    r = pe.execute("P1", "provide_credential", True)
     assert r["ok"] is True and seen == [1]
     rows = json.loads(log.read_text(encoding="utf-8"))
-    assert rows[0]["id"] == "P6" and rows[0]["executor"] == "archive_p6_evidence"
+    assert rows[0]["id"] == "P1" and rows[0]["executor"] == "gitee_push_readiness"
     assert rows[0]["artifacts"] == ["output/x.md"]
 
 
@@ -83,13 +80,13 @@ def test_executor_exception_is_recorded_as_failure(monkeypatch, tmp_path):
     log = tmp_path / "exec.json"
     monkeypatch.setattr(pe, "LOG", log)
     monkeypatch.setattr(pending, "load_decisions",
-                        lambda: {"P6": {"key": "resolve_no_source"}})
+                        lambda: {"P1": {"key": "provide_credential"}})
 
     def boom():
         raise RuntimeError("kaboom")
 
-    monkeypatch.setattr(pe, "EXECUTORS", {"archive_p6_evidence": boom})
-    r = pe.execute("P6", "resolve_no_source", True)
+    monkeypatch.setattr(pe, "EXECUTORS", {"gitee_push_readiness": boom})
+    r = pe.execute("P1", "provide_credential", True)
     assert r["ok"] is False and "RuntimeError" in r["message"]
     assert json.loads(log.read_text(encoding="utf-8"))[0]["ok"] is False
 
