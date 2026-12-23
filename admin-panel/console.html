@@ -3210,6 +3210,215 @@
   /* R294：账号卡的扫码按钮独立成行，避免标题被挤换行 */
   .ac-ops { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: var(--sp-3); }
 
+  /* ══ R311（2026-12-23）：主页「安静外壳 × 单一焦点 × 三步节奏」深度重构 ══
+     公开可验证依据（不编造项目与功能）：
+       · Material Design 3《Data visualization → Dashboards》（material.io）：
+         运营看板按「要回答的问题」排布，用位置/尺寸/视觉权重建立单一焦点，
+         细节渐进披露；
+       · Vercel Geist 设计系统（vercel.com/design.md 公开规范）：4px 网格 +
+         3 步间距节奏（组内 8 / 组间 16 / 板块 24~32）、单强调色、字重与
+         间距承担结构、tabular-nums、弱叠层阴影、display 字重上限 600；
+       · 2026 SaaS dashboard 公开评审（Linear / Stripe / Vercel / Supabase，
+         adminlte.io 汇编）：quiet chrome、高信息密度、颜色只留给状态与语义；
+       · 项目既有 R293/R295（Homepage / Homarr「一屏扫完、按意图分组」）。
+
+     与既有体系联动：只写主页 CSS，DOM id / data-home-mod / HOME_MOD_KEYS /
+     JS 渲染函数与后端接口一律不动；零硬编码色值（全走既有 CSS 变量），
+     数据面零 backdrop-filter（R268 纪律），语义色只用既有五支；
+     prefers-reduced-motion / reduced-transparency 与暗色档全适配。 */
+  :root {
+    --r311-inline: var(--sp-2);   /* 8px  组内 */
+    --r311-group:  var(--sp-4);   /* 16px 组间 */
+    --r311-block:  var(--sp-5);   /* 24px 板块间 */
+    --r311-r-card: 14px;          /* 介于 --r-md / --r-lg，卡片收一档 */
+    --r311-r-ctrl: 9px;           /* 控件圆角，与 4px 网格对齐 */
+    --r311-eyebrow: 11.5px;       /* 眉标：小、稳、不抢数字 */
+    --r311-meta: 12px;            /* 辅助说明 */
+    --r311-num: clamp(42px, 4.2vw, 54px); /* 唯一大数字锚点 */
+  }
+
+  /* ── ① 栅格：主栏更宽、板块留白统一 24px，窄屏断点与导航同步 ──────── */
+  .home-grid {
+    grid-template-columns: minmax(0, 1.48fr) minmax(0, 1fr);
+    gap: var(--r311-block);
+    margin-top: var(--r311-group);
+  }
+  .home-col { gap: var(--r311-group); }
+  .home-col .home-mod { gap: var(--r311-group); }
+  @media (max-width: 1140px) {
+    .home-grid { grid-template-columns: minmax(0, 1fr);
+                 grid-template-areas: "hero" "quick" "main" "side" "pipe"; }
+    .home-hero { grid-template-columns: minmax(0, 1fr); gap: var(--r311-group); }
+    .hero-todo {
+      padding-left: 0; padding-top: var(--r311-group);
+      border-left: none; border-top: 1px solid var(--border);
+    }
+  }
+
+  /* ── ② 焦点区：去径向光晕，改「纯表面 + 顶部 2px 强调线 + 中缝」──────
+     安静外壳：只有一条强调色锚定视线，其余靠字重与留白建立层级。 */
+  .home-hero {
+    position: relative;
+    grid-template-columns: minmax(0, 1.06fr) minmax(0, 0.94fr);
+    gap: var(--r311-block);
+    padding: var(--r311-block);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    box-shadow: var(--sh-1), var(--sh-2);
+  }
+  .home-hero::before {
+    content: ""; position: absolute; top: 0;
+    left: var(--r311-block); right: var(--r311-block); height: 2px;
+    border-radius: 2px; opacity: .72;
+    background: linear-gradient(90deg,
+      var(--accent), color-mix(in srgb, var(--accent) 15%, transparent));
+  }
+  .hero-todo {
+    padding-left: var(--r311-block);
+    border-left: 1px solid var(--border);
+  }
+
+  /* ── ③ 排版阶梯：中文友好（不强转大写 / 收紧字距）+ 数字等宽 ───────── */
+  .home-sec {
+    font-size: 12.5px; font-weight: 650; letter-spacing: .3px;
+    text-transform: none; color: var(--fg-dim);
+    padding-bottom: 8px; margin-top: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .home-sec::before {
+    content: ""; display: inline-block; flex: none;
+    width: 3px; height: 12px; border-radius: 2px;
+    background: var(--accent); opacity: .75; margin-right: 4px;
+  }
+  .home-sec .right { font-size: 11.5px; letter-spacing: 0; text-transform: none; }
+  .home-hint { font-size: var(--r311-meta); line-height: 1.65; max-width: 82ch; }
+  .home-hero .focus-label,
+  .home-hero .hero-todo-label {
+    font-size: var(--r311-eyebrow); font-weight: 600; letter-spacing: .8px;
+    text-transform: none; color: var(--muted);
+  }
+  .home-hero .focus-value,
+  .home-hero .hero-todo-num {
+    font-size: var(--r311-num); font-weight: 700;
+    line-height: 1.02; letter-spacing: -2px;
+    font-variant-numeric: tabular-nums;
+    margin: var(--r311-inline) 0 2px;
+  }
+  .home-hero .focus-sub,
+  .home-hero .hero-todo-sub { font-size: 12.5px; color: var(--fg-dim); }
+  .home-hero .platbar { margin-top: var(--r311-group); }
+  .hero-tiers { margin-top: var(--r311-group); }
+  .tier-bar { height: 6px; margin-top: var(--r311-group); }
+  .tier-legend { gap: 10px; font-size: 11.5px; }
+
+  /* 所有数字等宽：列表时间、角标、磁贴、待办数、焦点统计统一不跳动 */
+  .count, .qtile .n, .recent-when, .td-band .td-n,
+  .focus-side .focus-stat-v, .pipe-n {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ── ④ 命令条：一行工具条，唯一实心主按钮，其余降为安静幽灵按钮 ────── */
+  .home-quick {
+    gap: var(--r311-inline);
+    padding: var(--sp-2) var(--sp-3);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+  }
+  .home-quick .actions { display: contents; }
+  .home-quick .actions .btn,
+  .home-quick .qtile {
+    min-height: 34px; padding: 0 12px;
+    font-size: 12.5px; font-weight: 600;
+    border-radius: var(--r311-r-ctrl);
+    background: transparent; border: 1px solid transparent;
+    box-shadow: none; transform: none;
+    transition: background .15s ease, border-color .15s ease, color .15s ease;
+  }
+  .home-quick .actions .btn:hover,
+  .home-quick .qtile:hover {
+    background: var(--surface); border-color: var(--border-2);
+    box-shadow: none; transform: none;
+  }
+  .home-quick .actions .btn.primary {
+    background: var(--accent); color: var(--surface);
+    border-color: transparent;
+  }
+  .home-quick .actions .btn.primary:hover {
+    filter: brightness(.92);
+  }
+  .theme-dark .home-quick .actions .btn.primary { color: var(--fg); }
+  .home-quick .actions .btn.danger { color: var(--danger); }
+  .quick-sep { height: 18px; background: var(--border-2); }
+
+  /* ── ⑤ 卡片表面：弱叠影、无发光、hover 不抬升（quiet chrome）───────── */
+  .home-col .card {
+    padding: var(--sp-4);
+    border-radius: var(--r311-r-card);
+    background: var(--surface); border: 1px solid var(--border);
+    box-shadow: var(--sh-1);
+    transition: border-color .15s ease, box-shadow .15s ease;
+  }
+  .home-col .card:hover {
+    border-color: var(--border-2); box-shadow: var(--sh-1), var(--sh-2);
+    transform: none;
+  }
+  .home-col .card-h { margin-bottom: var(--sp-3); }
+  .home-col .card-h h2 { font-size: 14.5px; font-weight: 650; letter-spacing: -.1px; }
+  .home-col .card-h .right { font-size: 11.5px; }
+
+  /* 待办档位卡：保留 .td-band::before 语义色条，统一内边距与数字节奏 */
+  .home-col .td-grid {
+    gap: var(--r311-group);
+    grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+  }
+  .td-band {
+    padding: var(--sp-4) var(--sp-4) var(--sp-4) calc(var(--sp-4) + 4px);
+    border-radius: var(--r311-r-card);
+    background: var(--surface); border: 1px solid var(--border);
+    box-shadow: var(--sh-1);
+    transition: border-color .15s ease, box-shadow .15s ease;
+  }
+  .td-band:hover {
+    background: var(--surface);
+    border-color: var(--border-2); box-shadow: var(--sh-1), var(--sh-2);
+    transform: none;
+  }
+  .td-band .td-n { font-size: 28px; font-weight: 700; letter-spacing: -1px; }
+  .td-band .td-t { font-size: 14px; font-weight: 600; color: var(--fg); }
+  .td-band .td-d { font-size: 12px; color: var(--fg-dim); line-height: 1.6; }
+
+  /* 最近入库：更清晰的标题 / 摘要分层，行间轻描边 */
+  .recent-row { padding: 9px 2px; }
+  .recent-t { font-size: 13px; font-weight: 600; }
+  .recent-meta { font-size: 11.5px; }
+
+  /* 流水线轨道：降噪为一条浅面横带，与上方板块留足呼吸 */
+  .home-pipe { margin-top: var(--sp-2); }
+  .home-pipe .pipe {
+    padding: var(--sp-3) var(--sp-4);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+  }
+
+  /* ── ⑥ 窄屏与无障碍降级 ────────────────────────────────────────────── */
+  @media (max-width: 720px) {
+    .home-grid { gap: var(--r311-group); }
+    .home-hero { padding: var(--sp-4); }
+    .home-col .card, .td-band { padding: var(--sp-3) var(--sp-4); }
+    .home-hero::before { left: var(--sp-4); right: var(--sp-4); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .home-grid *, .home-grid *::before, .home-grid *::after {
+      transition: none !important; animation: none !important; transform: none !important;
+    }
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    .home-quick, .home-pipe .pipe { background: var(--surface); }
+  }
+
 </style>
 </head>
 <body>
