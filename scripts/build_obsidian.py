@@ -32,7 +32,7 @@ import re
 import shutil
 import sqlite3
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
@@ -44,6 +44,9 @@ import build_kb as bk  # noqa: E402  复用唯一分类/证据口径
 from core import workdoc_meta as wm  # noqa: E402  G1：WPS 档案元数据纯函数
 from core import concept_filter as cf  # noqa: E402  P2：Excel 错误值纯函数（单源）
 from core import md_design  # noqa: E402  字面星号转义（与卷渲染同口径）
+from core.vault_links import (  # noqa: E402  A1/A2 概念双链；R306 输出层技术片段保护
+    concept_key, concept_names, protect_technical_spans, restore_technical_spans,
+)
 
 # R293：被合并进「生活与形象」的长尾 domain。这三个仍需保留细分标签，
 # 否则目录变浅的同时把可反查维度一起丢了（实测合并后「领域/体育与竞技」
@@ -116,7 +119,9 @@ RE_SEQ_FIELD = re.compile(r'^seq:\s*(\d+)', re.M)
 VAULT_DIRS = (
     VAULT, MIRROR, COLLECT, PENDING, WORK, NAV, BRIEF, ARCHIVE, GONE_DIR,
     ARCHIVE / "工作资料迁移前旧文件", ARCHIVE / "自动清理孤儿",
-    RULES, ATTACH, ATTACH / "images", MIRROR / "04-概念",
+    RULES, ATTACH, ATTACH / "图片存档", ATTACH / "手机壁纸", ATTACH / "头像",
+    ATTACH / "展示图集", RULES / "体检报告",
+    VAULT / "01-随笔", MIRROR / "04-概念",
 )
 MOVE_LOG = ROOT / "config" / "state" / ".vault_moves.jsonl"
 DEFAULT_MOVE_BATCH = 40   # 工具层 turn 级删除/移动闸门是 50，留 10 个余量
@@ -331,15 +336,15 @@ def image_ext_of(url: str) -> str:
 
 
 def local_image_of(url: str) -> Path:
-    return ATTACH / "images" / (
+    return ATTACH / "图片存档" / (
         f"img_{hashlib.md5(url.encode()).hexdigest()[:12]}{image_ext_of(url)}")
 
 
 # 内容指纹要把「同一张图的两种表示」视为同一内容：
-# 下载前是 ![图 N](https://cdn...)，下载后是 ![[images/xxx.webp]]。
+# 下载前是 ![图 N](https://cdn...)，下载后是 ![[图片存档/xxx.webp]]。
 # 若按原文算 hash，图片本地化一次就会让全库增量都误判为变化。
 _IMG_LINK_RE = re.compile(
-    r"!\[\[images/[^\]]+\]\]|!\[[^\]]*\]\(https?://[^)]+\)")
+    r"!\[\[图片存档/[^\]]+\]\]|!\[[^\]]*\]\(https?://[^)]+\)")
 
 
 def content_fingerprint(auto: str, uid: str = "",
@@ -581,9 +586,55 @@ def isolated_fallback_links(
     return out
 
 
+# K7（R296 按快消销售校准）：保守词表，按销售相关性排序取前 2，零命中不输出。
+# 词频依据 vault 3833 篇实测（客户 176 / 渠道 98 / 销售 88 / 报表 85 / PPT 471 / 教程 1234），
+# 刻意不收「AI」「效率」等全库高频泛词；改词表须同步 tests/test_obsidian_depth_r294.py。
+SCENE_RULES = (
+    ("客户沟通", ("客户", "销售", "谈判", "话术", "成交", "复购", "异议",
+                  "邀约", "拜访", "客情", "报价", "回款", "私域", "朋友圈")),
+    ("渠道动销", ("渠道", "陈列", "铺货", "促销", "动销", "快消", "门店",
+                  "导购", "带货", "经销商", "终端", "商超")),
+    ("报表提效", ("报表", "Excel", "WPS", "表格", "汇总", "台账", "统计", "数据看板")),
+    ("演示素材", ("演示", "汇报", "可视化", "模板", "封面", "配图", "海报",
+                  "动效", "PPT", "提案", "短视频", "剪辑", "文案")),
+    ("个人学习", ("教程", "入门", "原理", "概念", "速查", "指南", "清单", "方法论")),
+)
+
+
+def scene_of(*texts: str) -> list[str]:
+    """K7：快消销售场景规则标注（保守取前 2 个，零命中不输出）。"""
+    body = " ".join(t or "" for t in texts)
+    low = body.lower()
+    hits = [name for name, kws in SCENE_RULES
+            if any(kw.lower() in low for kw in kws)]
+    return hits[:2]
+
+
+def load_depth_cards() -> dict:
+    """K5：读 config/state/depth_cards.json；不存在返回空（零破坏性）。"""
+    path = ROOT / "config" / "state" / "depth_cards.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data.get("cards") or {}
+    except (OSError, ValueError):
+        return {}
+
+
 def build_note(row: dict, extra: dict, no: str, domain: str,
-               link_index: dict[str, str], faith: str) -> tuple[str, str, list[str]]:
-    """返回 (文件名, 完整正文, 图片 URL 列表)。"""
+               link_index: dict[str, str], faith: str,
+               concept_map: dict[str, str] | None = None,
+               depth_cards: dict | None = None
+               ) -> tuple[str, str, list[str]]:
+    """返回 (文件名, 完整正文, 图片 URL 列表)。
+
+    concept_map（A2）：{concept_key(页名): 页名}，命中时给「## 概念」与
+    「## 提到的工具」加正链；None 时保持纯文本（兼容既有调用与测试）。
+    depth_cards（K5）：uid → {view, steps, boundary}，命中时追加深度卡片块。
+    """
+    cmap = concept_map or {}
+    dcards = depth_cards or {}
     title = (row.get("title") or "").strip() or "无标题"
     clean = clean_title(title)
     show_derived = not extra.get("no_verifiable_body")
@@ -627,6 +678,10 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
         _sub_tag = f"细分/{tagify(_sub_cn)}"
         if _sub_tag not in tags:
             tags.append(_sub_tag)
+    # R309：Obsidian 显示层合并「素材与图集」（4 条 asset/keep）进「生活与形象」，
+    # 保留「细分/素材与图集」标签与 31-xxxx 原编号，不丢可反查维度，也不动生产库分类口径。
+    if str(no).startswith("31-") and "细分/素材与图集" not in tags:
+        tags.append("细分/素材与图集")
     for t in raw_tags[:12]:
         cleaned = tagify(t)
         if cleaned and len(cleaned) <= 24 and cleaned not in tags:
@@ -777,8 +832,21 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
             # 字面星号串（WPS 日期占位 `****-**-**`）转义，否则 Markdown 会
             # 把它渲染成空粗体 → 读者只看到「格式：-」，原文信息在渲染层丢失。
             # 与 core/md_design.bullet_list 同一处理，两条渲染路径口径一致。
-            body += ["## 要点", ""] + [
-                f"- {md_design.escape_literal_stars(p)}" for p in pts] + [""]
+            body += ["## 要点", ""]
+            # K4：来源范围锚点（不逐条猜测匹配）。曾试按 3-gram 给每条要点
+            # 配「原文依据」，实测 45% 命中里大量误配到原文首句（ts_segments
+            # 仅 848 条且每段 30~70 秒，粒度不足），故降级为可 100% 核验的
+            # 来源范围声明，不编造逐条对应。
+            _src_bits = []
+            if extra.get("evidence"):
+                _src_bits.append(str(extra["evidence"]))
+            if text:
+                _src_bits.append(f"口播原文 {chars or len(text)} 字")
+            if ocr:
+                _src_bits.append(f"画面文字 {len(ocr)} 字")
+            if _src_bits:
+                body += ["> 依据：" + " · ".join(_src_bits) + "（原文折叠于下文）", ""]
+            body += [f"- {md_design.escape_literal_stars(p)}" for p in pts] + [""]
         qs = [q for q in (extra.get("questions") or [])
               if q.strip()]
         if qs:
@@ -786,12 +854,33 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
         value = (extra.get("value") or "").strip()
         if value:
             body += ["## 适合谁", "", value, "", "*以上为模型归纳，原文未必直说*", ""]
+        # K7：销售场景标注（保守规则词表，只作检索线索，不替人判断）
+        scenes = scene_of(title, lead, (extra.get("points") or ""))
+        if scenes:
+            body += [f"> 可用于：{' · '.join(scenes)}（关键词规则，供筛选）", ""]
+        # K5：深度卡片（基于有效口播原文提炼；无卡片则不渲染）
+        card = dcards.get(str(row.get("uid") or ""))
+        if isinstance(card, dict):
+            c_lines = []
+            if card.get("view"):
+                c_lines += ["**一句话观点**：" + str(card["view"])]
+            if card.get("steps"):
+                c_lines += ["", "**可操作步骤**"] + [
+                    f"- {s}" for s in card["steps"] if s]
+            if card.get("boundary"):
+                c_lines += ["", "**适用边界 / 反例**：" + str(card["boundary"])]
+            if c_lines:
+                body += ["## 深度卡片", "", *c_lines, "",
+                         "*由模型基于口播原文提炼，请核对原文*", ""]
         concepts = cf.filter_concepts(extra.get("concepts") or [])
-        concept_lines = [
-            f"- {c.get('term')}：{c.get('def')}"
-            for c in concepts
-            if isinstance(c, dict) and c.get("term") and c.get("def")
-        ]
+        concept_lines = []
+        for c in concepts:
+            if not (isinstance(c, dict) and c.get("term") and c.get("def")):
+                continue
+            term = str(c["term"])
+            page = cmap.get(concept_key(term))
+            label = f"[[{page}]]" if page else term
+            concept_lines.append(f"- {label}：{c.get('def')}")
         if concept_lines:
             body += ["## 概念", ""] + concept_lines + [""]
         tools = extra.get("tools") or []
@@ -803,7 +892,9 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
                     use = t.get("use") or t.get("desc") or ""
                 else:
                     name, use = str(t), ""
-                body.append(f"| {name} | {use} |")
+                page = cmap.get(concept_key(name))
+                label = f"[[{page}]]" if page else name
+                body.append(f"| {label} | {use} |")
             body.append("")
 
     # load_content 的 images 只放 image_urls；封面在 cover_url。ima 卷里
@@ -821,7 +912,7 @@ def build_note(row: dict, extra: dict, no: str, domain: str,
             local = local_image_of(url)
             # 已本地化就写 Obsidian 原生链接；否则保留 CDN URL，等下载脚本替换。
             # 这样增量重跑不会把本地链接改回过期 CDN。
-            lines.append(f"![[images/{local.name}]]" if local.exists()
+            lines.append(f"![[图片存档/{local.name}]]" if local.exists()
                          else f"![图 {i}]({url})")
         lines.append("")
         return lines
@@ -1009,7 +1100,7 @@ RULE_FILES: dict[str, str] = {
 - **02-待判断/弃权待判断/**：明确排除（`excluded/drop`），进 ima 供你自行复核。
 - **04-工作资料/**：WPS 云盘报表/合同/通知等工作档案（1056 条），按 `01-报表台账 / 02-合同协议 / 03-通知制度 / 04-其他文档 / 99-待定与空壳` 分类。它们**不是收藏**，是档案；同系列不同期用「系列/期间/部门」字段串起来，不删原件。用 [[工作资料.base]] 查。首屏是「档案速览」表，不是知识卡四段。
 - **98-已归档/离库存档/**：已从收藏列表移除（取消收藏/作者撤下），但正文与摘要本地留存，保留价值仍在；「离库」不等于链接失效，原文链接可能仍可打开。这是**手动归档区**——抖音侧不自动判失效；在抖音加回收藏后，下一轮同步自动清标记、放回主卷。
-- **99-附件/**：本地化图片与清单，笔记一律用 `![[images/…]]` 引用。
+- **99-附件/**：本地化图片与清单，笔记一律用 `![[图片存档/…]]` 引用。
 """,
     "领域定义.md": """\
 # 领域定义（8 领域速查）
@@ -1104,8 +1195,9 @@ tags 在 frontmatter）。
 - 本 vault 的 `10-知识库/` 是**程序镜像区**：由 `scripts/build_obsidian.py` 从生产库
   （`config/state/catalog.sqlite3`）生成，`<!-- AUTO -->` 区与 frontmatter 请勿手改。
 - 手写内容写在每篇末尾「我的笔记」区或 `00-收件箱/`，生成器增量重跑时原样保留。
-- 查数据口径先读 `99-规则/` 五份文件；改结构先改生成器，不要手改镜像文件。
-- 唯一台账在项目仓库 `output/项目问题汇总与路线图.md`；本 vault 内的文档只是引用。
+- 查数据口径先读 `99-规则/` 六份文件（含 [[索引与日志协议]]）；改结构先改生成器，不要手改镜像文件。
+- AI 查询读序见 [[索引与日志协议]]；项目级工作规范见项目根 `AGENTS.md`。
+- 唯一台账在项目仓库 `docs/未闭环与计划总表.md`；本 vault 内的文档只是引用。
 - Bases 视图过滤依赖 frontmatter 字段（platform/status/domain），新增字段需同步
   `build_obsidian.py` 与 `scripts/selfcheck.py` 守卫。
 """,
@@ -1113,7 +1205,7 @@ tags 在 frontmatter）。
 
 
 def write_rules() -> None:
-    """R210：生成 99-规则区五份文件；已存在不覆盖（用户可自行完善）。"""
+    """R210：生成 99-规则区五份口径文件；已存在不覆盖（M4 协议文档人工维护，共六份）。"""
     RULES.mkdir(parents=True, exist_ok=True)
     for name, body in RULE_FILES.items():
         p = RULES / name
@@ -1121,7 +1213,196 @@ def write_rules() -> None:
             p.write_text(body, encoding="utf-8")
 
 
-def write_bases(folder_stats: Counter) -> None:
+_FM_NO = re.compile(r'^aliases:\s*\["?([^"\]\n]+)', re.M)
+_FM_UID = re.compile(r'^uid:\s*"?([^"\n]+)"?\s*$', re.M)
+_FM_TITLE = re.compile(r'^title:\s*"(.*)"\s*$', re.M)
+_FM_PLATFORM = re.compile(r'^platform:\s*(\S+)', re.M)
+_FM_SEQ = re.compile(r'^seq:\s*(\d+)', re.M)
+
+
+def scan_vault_notes() -> list[dict]:
+    """K1/K3：只读已生成的 vault 实物，按目录口径聚合概念/工具/代表条目。
+
+    刻意不读 items.bucket（采集期快照会与现判分叉，审查禁错清单 §1.3），
+    只用笔记所在目录 + frontmatter + 正文，保证 MOC 与现有双链 100% 一致。
+    """
+    out: list[dict] = []
+    for p in sorted(COLLECT.rglob("*.md")):
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        head = text[:1200]
+        m_no = _FM_NO.search(head)
+        if not m_no:
+            continue
+        m_title = _FM_TITLE.search(head)
+        raw_title = m_title.group(1) if m_title else p.stem
+        no = m_no.group(1).strip()
+        m_c = re.search(r'^## 概念\s*\n(.+?)(?=\n## |\n> \[!|\n<!-- AUTO: END -->|\Z)',
+                        text, re.S | re.M)
+        concepts = []
+        if m_c:
+            for line in m_c.group(1).splitlines():
+                m = re.match(r'^- \[\[([^\]|]+)', line)
+                if m:
+                    concepts.append(m.group(1))
+        m_t = re.search(r'^## 提到的工具\s*\n(.+?)(?=\n## |\n> \[!|\n<!-- AUTO: END -->|\Z)',
+                        text, re.S | re.M)
+        tools = []
+        if m_t:
+            for line in m_t.group(1).splitlines():
+                m = re.match(r'^\| (?:\[\[([^\]|]+)(?:\|[^\]]+)?\]\]|([^|]+)) \| ([^|]+) \|',
+                             line)
+                if m and (m.group(1) or m.group(2) or "").strip() not in ("工具", ""):
+                    tools.append(
+                        ((m.group(1) or m.group(2) or "").strip(),
+                         (m.group(3) or "").strip()))
+        out.append({
+            "no": no,
+            "uid": (_FM_UID.search(head).group(1).strip()
+                    if _FM_UID.search(head) else ""),
+            "title": display_title(raw_title),
+            "domain": p.parent.name,
+            "platform": (_FM_PLATFORM.search(head).group(1)
+                         if _FM_PLATFORM.search(head) else ""),
+            "seq": int(_FM_SEQ.search(head).group(1))
+                   if _FM_SEQ.search(head) else 0,
+            "concepts": concepts,
+            "tools": tools,
+        })
+    return out
+
+
+def write_domain_mocs(notes: list[dict],
+                      cmap: dict[str, str]) -> list[str]:
+    """K1/A3：12 张领域 MOC 综述页，每页 ≤30 条双链（MOC 是索引不是仓库）。"""
+    MOC = NAV / "MOC"
+    MOC.mkdir(parents=True, exist_ok=True)
+    by_dom: dict[str, list[dict]] = defaultdict(list)
+    for n in notes:
+        by_dom[n["domain"]].append(n)
+    wrote: list[str] = []
+    for dom, items in sorted(by_dom.items()):
+        cnt = Counter(n["platform"] or "未知" for n in items)
+        concepts = Counter(c for n in items for c in n["concepts"])
+        tools = Counter(t for n in items for t, _u in n["tools"])
+        recent = sorted(items, key=lambda x: -x["seq"])[:12]
+        lines = [
+            "---",
+            f"title: {yq(dom + '·领域地图')}",
+            "tags:",
+            "  - MOC",
+            f"  - {yq('领域/' + dom)}",
+            f"type: moc",
+            f"entries: {len(items)}",
+            "---",
+            "",
+            f"# {dom}·领域地图",
+            "",
+            f"> 领域地图（MOC）：本域共 {len(items)} 条笔记；"
+            "按概念与工具聚合高频入口，完整清单见 [[全部收藏.base|全部收藏]]。",
+            "",
+            "## 概览",
+            "",
+            f"- 条目数：{len(items)}｜平台："
+            + "、".join(f"{k} {v}" for k, v in cnt.most_common(4)),
+            "",
+            "## 高频概念",
+            "",
+        ]
+        c_hits = [(cmap.get(concept_key(c), c), n)
+                  for c, n in concepts.most_common(8)]
+        lines.append(" · ".join(f"[[{c}]] ×{n}" for c, n in c_hits) or "（暂无）")
+        lines += ["", "## 高频工具", ""]
+        t_hits = [(cmap.get(concept_key(t), t), n)
+                  for t, n in tools.most_common(8)]
+        lines.append(" · ".join(f"[[{t}]] ×{n}" for t, n in t_hits) or "（暂无）")
+        lines += ["", "## 代表条目（按入库序号取最近 12 条）", ""]
+        for n in recent:
+            lines.append(f"- [[{n['no']}|{n['title'][:50]}]]")
+        lines += ["", "## 更多", "",
+                  "- [[全部收藏.base|全部收藏]] · [[概念索引]] · [[工具对比矩阵]] · [[首页]]",
+                  ""]
+        (MOC / f"{dom}·领域地图.md").write_text(
+            "\n".join(lines), encoding="utf-8")
+        wrote.append(dom)
+    return wrote
+
+
+def _tidy_use_text(text: str, limit: int = 68) -> str:
+    """清洗模型归纳的用途摘录：去「。；」脏标点、去重复分号、限长补省略号。
+
+    工具对比矩阵与工具清单共用同一口径，避免两处各写一套清洗规则。
+    """
+    t = (text or "").strip()
+    # R306：输出层标点清洗前保护代码/URL/函数/浮点等技术片段，不改源 md
+    t, spans = protect_technical_spans(t)
+    t = re.sub(r"[。；;]\s*[；;]+", "；", t)
+    t = re.sub(r"[；;]{2,}", "；", t)
+    t = t.strip("；;。 ")
+    if len(t) > limit:
+        t = t[:limit].rstrip("，、；; ") + "…"
+    return (restore_technical_spans(t, spans) or "—")
+
+
+def _short_cell_title(title: str, limit: int = 22) -> str:
+    """表格内代表条目标题：硬截断补省略号，不假装完整。"""
+    t = (title or "").strip()
+    return t if len(t) <= limit else t[:limit].rstrip(" ，、·|｜") + "…"
+
+
+def write_tool_matrix(notes: list[dict],
+                      cmap: dict[str, str]) -> int:
+    """K3：跨条目工具对比矩阵（提及数 / 主要用途 / 代表条目双链）。"""
+    agg: dict[str, dict] = {}
+    for n in notes:
+        for name, use in n["tools"]:
+            if not name:
+                continue
+            a = agg.setdefault(name, {"count": 0, "uses": Counter(), "entries": []})
+            a["count"] += 1
+            if use and len(a["uses"]) < 200:
+                a["uses"][use[:90]] += 1
+            if len(a["entries"]) < 2:
+                a["entries"].append(n)
+    ranked = sorted(agg.items(), key=lambda kv: -kv[1]["count"])[:60]
+    lines = [
+        "---",
+        'title: "工具对比矩阵"',
+        "tags:",
+        "  - MOC",
+        "type: moc",
+        f"entries: {len(ranked)}",
+        "---",
+        "",
+        "# 工具对比矩阵",
+        "",
+        f"> 跨条目聚合：从 {len(notes)} 条收藏笔记的「提到的工具」表汇总，"
+        f"按提及条数排序，收录前 {len(ranked)} 个工具。"
+        "用途为模型归纳，有出入以原文为准。",
+        "",
+        "| 工具 | 提及条数 | 常见用途（摘录） | 代表条目 |",
+        "|---|---:|---|---|",
+    ]
+    for name, a in ranked:
+        page = cmap.get(concept_key(name))
+        # 概念页同名不写 [[X|X]] 冗余双链，纯文本即可（Obsidian 自动链接照常生效）
+        label = f"[[{page}|{name}]]" if page and page != name else name.replace("|", "｜")
+        uses = "；".join(
+            _tidy_use_text(u, 68) for u, _c in a["uses"].most_common(2)
+        ).replace("|", "｜") or "—"
+        reps = "、".join(
+            f"[[{e['no']}|{_short_cell_title(e['title'])}]]"
+            for e in a["entries"]) or "—"
+        lines.append(f"| {label} | {a['count']} | {uses} | {reps} |")
+    lines += ["", "完整逐条清单见 [[08-工具清单]]；按领域钻取见 [[首页]]。", ""]
+    (NAV / "工具对比矩阵.md").write_text("\n".join(lines), encoding="utf-8")
+    return len(ranked)
+
+
+def write_bases(folder_stats: Counter,
+                mocs: list[str] | None = None) -> None:
     NAV.mkdir(parents=True, exist_ok=True)
     # 2026-12-13：「全部收藏」原过滤只认抖音，B站 接入后名不副实。
     # 2026-12-15 R210：平台视图迁移到 platform 字段口径（tag 兜底并存，
@@ -1144,6 +1425,14 @@ def write_bases(folder_stats: Counter) -> None:
                  '    - \'file.hasTag("收藏/微信")\'\n')
     gone_filter = 'filters:\n  and:\n    - \'status == "已离库"\'\n'
     wps_filter = 'filters:\n  and:\n    - \'platform == "wps"\'\n'
+
+    def _order_desc(primary: str, *rest: str) -> str:
+        """R309：Bases 主排序 DESC（最新在前），其余字段 ASC。"""
+        lines = [f"    order:\n      - property: {primary}\n        direction: DESC"]
+        for r in rest:
+            lines.append(f"      - property: {r}\n        direction: ASC")
+        return "\n".join(lines) + "\n"
+
     common = (
         "properties:\n"
         "  domain:\n    displayName: 领域\n"
@@ -1169,65 +1458,138 @@ def write_bases(folder_stats: Counter) -> None:
     (NAV / "全部收藏.base").write_text(
         filters + common + "views:\n"
         "  - type: table\n    name: 全部收藏\n"
-        "    order: [seq, domain, author, status, faith, collected, no]\n"
-        "    groupBy:\n      property: domain\n      direction: ASC\n",
+        + _order_desc("seq", "domain", "author", "status", "faith", "collected", "no")
+        + "    groupBy:\n      property: domain\n      direction: ASC\n",
         encoding="utf-8")
     (NAV / "待复核.base").write_text(
         filters + common + "views:\n"
         "  - type: table\n    name: 待复核\n"
         "    filters:\n      and:\n        - 'status == \"待复核\"'\n"
-        "    order: [seq, domain, author, faith, no]\n",
+        + _order_desc("seq", "domain", "author", "faith", "no"),
         encoding="utf-8")
     (NAV / "弃权待判断.base").write_text(
         filters + common + "views:\n"
         "  - type: table\n    name: 弃权待判断\n"
         "    filters:\n      and:\n        - 'status == \"弃权待判断\"'\n"
-        "    order: [seq, domain, author, faith, no]\n",
+        + _order_desc("seq", "domain", "author", "faith", "no"),
         encoding="utf-8")
     (NAV / "抖音收藏.base").write_text(
         douyin_filter + common + "views:\n"
         "  - type: table\n    name: 抖音收藏\n"
-        "    order: [seq, domain, author, status, faith, collected, no]\n"
-        "    groupBy:\n      property: domain\n      direction: ASC\n",
+        + _order_desc("seq", "domain", "author", "status", "faith", "collected", "no")
+        + "    groupBy:\n      property: domain\n      direction: ASC\n",
         encoding="utf-8")
     (NAV / "B站收藏.base").write_text(
         bili_filter + common + "views:\n"
         "  - type: table\n    name: B站收藏\n"
-        "    order: [seq, domain, author, status, faith, collected, no]\n"
-        "    groupBy:\n      property: domain\n      direction: ASC\n",
+        + _order_desc("seq", "domain", "author", "status", "faith", "collected", "no")
+        + "    groupBy:\n      property: domain\n      direction: ASC\n",
         encoding="utf-8")
     (NAV / "微信收藏.base").write_text(
         wx_filter + common + "views:\n"
         "  - type: table\n    name: 微信收藏\n"
-        "    order: [seq, domain, author, status, faith, collected, no]\n"
-        "    groupBy:\n      property: domain\n      direction: ASC\n",
+        + _order_desc("seq", "domain", "author", "status", "faith", "collected", "no")
+        + "    groupBy:\n      property: domain\n      direction: ASC\n",
         encoding="utf-8")
     # R210：离库存档全局视图（跨领域一屏列全，防"进了存档区就被遗忘"）
     (NAV / "离库存档.base").write_text(
         gone_filter + common + "views:\n"
         "  - type: table\n    name: 离库存档\n"
-        "    order: [失效日期, seq, domain, author, no]\n"
-        "    groupBy:\n      property: domain\n      direction: ASC\n",
+        + _order_desc("失效日期", "seq", "domain", "author", "no")
+        + "    groupBy:\n      property: domain\n      direction: ASC\n",
         encoding="utf-8")
     # G1/R227：WPS 工作资料专门视图——按系列/期间分组 + 待定空壳筛选
     (NAV / "工作资料.base").write_text(
         wps_filter + wps_common + "views:\n"
         "  - type: table\n    name: 按系列\n"
-        "    order: [no, 期间, 部门, 文件格式, 档案状态]\n"
-        "    groupBy:\n      property: 系列\n      direction: ASC\n"
+        + _order_desc("no", "期间", "部门", "文件格式", "档案状态")
+        + "    groupBy:\n      property: 系列\n      direction: ASC\n"
         "  - type: table\n    name: 按期间\n"
-        "    order: [系列, 部门, 档案类别, no]\n"
-        "    groupBy:\n      property: 期间\n      direction: DESC\n"
+        + _order_desc("no", "系列", "部门", "档案类别")
+        + "    groupBy:\n      property: 期间\n      direction: DESC\n"
         "  - type: table\n    name: 待定与空壳\n"
         "    filters:\n      or:\n"
         "        - '档案状态 == \"空壳\"'\n"
         "        - '档案状态 == \"解析失败\"'\n"
         "        - '档案状态 == \"疑似重复\"'\n"
-        "    order: [no, 系列, 档案状态]\n",
+        + _order_desc("no", "系列", "档案状态"),
         encoding="utf-8")
 
+    # A3/K1：最近新增动态视图（seq 只增不改，倒序即最近入库，口径诚实）
+    (NAV / "最近新增.base").write_text(
+        filters + common + "views:\n"
+        "  - type: table\n    name: 最近新增\n"
+        "    order:\n      - property: seq\n        direction: DESC\n",
+        encoding="utf-8")
+
+    # C7 分轨（2026-12-23 用户拍板）：个人随笔与壁纸/头像资产卡，不进生产库镜像。
+    (NAV / "我的随笔.base").write_text(
+        "filters:\n  and:\n"
+        "    - file.inFolder(\"01-随笔\")\n"
+        "    - 'file.ext == \"md\"'\n"
+        "properties:\n"
+        "  created:\n    displayName: 创建于\n"
+        "  status:\n    displayName: 状态\n"
+        "views:\n"
+        "  - type: table\n    name: 随笔列表\n"
+        + _order_desc("created", "file.name", "status")
+        + "  - type: cards\n    name: 随笔卡片\n"
+        "    cardSize: 200\n"
+        + _order_desc("created", "file.name"),
+        encoding="utf-8")
+    (NAV / "壁纸与头像.base").write_text(
+        "filters:\n  and:\n"
+        "    - or:\n"
+        "        - file.inFolder(\"99-附件/手机壁纸\")\n"
+        "        - file.inFolder(\"99-附件/头像\")\n"
+        "    - 'type == \"asset\"'\n"
+        "properties:\n"
+        "  asset_type:\n    displayName: 资产类型\n"
+        "  created:\n    displayName: 收藏于\n"
+        "  cover:\n    displayName: 封面\n"
+        "views:\n"
+        "  - type: cards\n    name: 壁纸墙\n"
+        "    image: note.cover\n"
+        "    imageAspectRatio: 0.55\n"
+        "    imageFit: contain\n"
+        "    cardSize: 200\n"
+        + _order_desc("created", "file.name")
+        + "  - type: table\n    name: 资产清单\n"
+        + _order_desc("created", "file.name", "asset_type", "source"),
+        encoding="utf-8")
+
+    # R305：抖音 asset/keep 图片资产化后，展示型图集（穿搭/商品/桌搭等）单独成墙，
+    # 避免把 59 张展示图塞进壁纸墙；与壁纸与头像.base 同构（Obsidian 官方 Bases cards）。
+    (NAV / "展示图集.base").write_text(
+        "filters:\n  and:\n"
+        "    - file.inFolder(\"99-附件/展示图集\")\n"
+        "    - 'type == \"asset\"'\n"
+        "properties:\n"
+        "  asset_type:\n    displayName: 资产类型\n"
+        "  created:\n    displayName: 收藏于\n"
+        "  cover:\n    displayName: 封面\n"
+        "views:\n"
+        "  - type: cards\n    name: 展示图集\n"
+        "    image: note.cover\n"
+        "    imageAspectRatio: 0.75\n"
+        "    imageFit: contain\n"
+        "    cardSize: 200\n"
+        + _order_desc("created", "file.name")
+        + "  - type: table\n    name: 清单\n"
+        + _order_desc("created", "file.name", "asset_type", "source"),
+        encoding="utf-8")
+
+    _moc_set = set(mocs or [])
     domains = "\n".join(
-        f"- {d}（{n} 条）" for d, n in sorted(folder_stats.items()))
+        f"- {d}（{n} 条）" + (f" → [[{d}·领域地图|领域地图]]" if d in _moc_set else "")
+        for d, n in sorted(folder_stats.items()))
+    moc_links = (" · ".join(f"[[{m}·领域地图|{m}]]" for m in (mocs or []))
+                 if mocs else "（暂无）")
+    # K6：只为真实存在的综合页加入口，防悬空双链
+    synth_dir = NAV / "MOC" / "综合"
+    synths = sorted(p.stem for p in synth_dir.glob("*.md")) if synth_dir.is_dir() else []
+    synth_line = ("- 决策速查（综合页）：" + " · ".join(f"[[{s}|{s}]]" for s in synths) + "\n"
+                  if synths else "")
     (NAV / "首页.md").write_text(
         "# 收藏知识库\n\n> [!tip] 从哪开始\n"
         f"生成于 {datetime.now():%Y-%m-%d %H:%M}　共 {sum(folder_stats.values())} 条\n\n"
@@ -1235,12 +1597,24 @@ def write_bases(folder_stats: Counter) -> None:
         "[[弃权待判断.base|弃权待判断]] · [[离库存档.base|离库存档]]\n"
         "- 按平台：[[抖音收藏.base|抖音]] · [[B站收藏.base|B站]] · [[微信收藏.base|微信]]\n"
         "- 工作资料（WPS 报表/合同）：[[工作资料.base|工作资料]]（04-工作资料/）\n"
+        "- 个人手写区：[[我的随笔.base|我的随笔]]（01-随笔/，不进生产库） · "
+        "[[随笔关键词索引|随笔关键词关联]]（只读建议，不改原文） · "
+        "[[壁纸与头像.base|壁纸墙]]（99-附件/手机壁纸/、头像/） · "
+        "[[展示图集.base|展示图集]]（99-附件/展示图集/）\n"
         "- 概念层：[[概念索引]]（04-概念/，≥2 条笔记共现才立页）\n"
-        "- 规则与口径速查：[[收录标准]] · [[领域定义]] · [[命名与编号]] · [[排版规范]]（99-规则/）\n"
+        "- 聚合分析：[[工具对比矩阵]]（跨条目工具用途与代表条目）\n"
+        + synth_line +
+        "- 规则与口径速查：[[收录标准]] · [[领域定义]] · [[命名与编号]] · [[排版规范]] · [[索引与日志协议]] · [[最新体检报告]]（99-规则/，定时体检）\n"
         "- 每条笔记顶部的「我的笔记」区不会被程序覆盖，放心手写。\n\n"
+        "## 动态视图\n"
+        "![[待复核.base]]\n\n"
+        "![[最近新增.base]]\n\n"
+        "![[壁纸与头像.base]]\n\n"
+        "![[我的随笔.base]]\n\n"
+        "## 领域地图（MOC）\n" + moc_links + "\n\n"
         "## 领域\n" + (domains or "- （暂无）") + "\n\n"
         "## 使用约定\n"
-        "- 文件夹只做粗分类（领域）；主题靠标签，关联靠 [[双链]]。\n"
+        "- 文件夹只做粗分类（领域）；主题靠标签，关联靠 `[[双链]]`。\n"
         "- 摘要由模型生成，有出入以「口播原文」为准。\n"
         "- 图片会下载到 `99-附件`，避免 CDN 到期后集体失效。\n",
         encoding="utf-8")
@@ -1281,12 +1655,47 @@ def write_obsidian_config() -> None:
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _enhance_tool_index_vault(text: str, concept_map: dict[str, str]) -> str:
+    """A1：vault 版工具清单给命中概念页的工具名加双链，并清掉空括号桶。
+
+    只改渲染到 vault 的副本；ima-export 原件保持纯文本（ima 不渲染 [[...]]）。
+    """
+    out = []
+    for line in text.splitlines():
+        if line.startswith("| ") and line.count("|") >= 5 and not line.startswith("| 工具 |") and not line.startswith("|---"):
+            cells = line.split("|")
+            name = cells[1].strip()
+            page = concept_map.get(concept_key(name))
+            if page:
+                cells[1] = f" [[{page}]] "
+            if len(cells) > 3:
+                cells[3] = cells[3].strip()
+                cells[3] = re.sub(r"（\d+）(?=[、\s|]|$)", "", cells[3])
+                cells[3] = re.sub(r"、{2,}", "、", cells[3]).strip().rstrip("、")
+                cells[3] = f" {cells[3]} "
+            # cells[4] 才是「视频里用来做什么」列；逐条清洗「。；」并限长
+            if len(cells) > 4:
+                parts = [_tidy_use_text(p, 75) for p in cells[4].split("；")]
+                cell = "；".join(p for p in parts if p and p != "—") or "—"
+                cells[4] = f" {cell} "
+            line = "|".join(cells)
+        out.append(line)
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
 def copy_briefings() -> None:
     BRIEF.mkdir(parents=True, exist_ok=True)
+    cmap = concept_names()
     for name in ["01-每日简报.md", "02-每周简报.md",
                  "03-知识库画像.md", "08-工具清单.md"]:
         src = ROOT / "ima-export" / name
-        if src.exists():
+        if not src.exists():
+            continue
+        if name == "08-工具清单.md":
+            text = _enhance_tool_index_vault(
+                src.read_text(encoding="utf-8"), cmap)
+            (BRIEF / name).write_text(text, encoding="utf-8")
+        else:
             shutil.copy2(src, BRIEF / name)
 
 
@@ -1577,8 +1986,41 @@ def aggregate_concepts(hits: list[dict]) -> dict[str, dict]:
     return agg
 
 
+def _def_bigrams(text: str) -> set[str]:
+    s = re.sub(r"\s+", "", text or "")
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+def _def_similarity(a: str, b: str) -> float:
+    x, y = _def_bigrams(a), _def_bigrams(b)
+    if not x or not y:
+        return 0.0
+    return len(x & y) / len(x | y)
+
+
+def consensus_definition(defs: list[str]) -> tuple[str, float]:
+    """A4/K2：从去重定义里选与其余表述平均重合度最高的一条（纯规则、零幻觉）。
+
+    返回 (代表表述, 平均相似度)；无定义返回 ("", 0.0)。
+    """
+    uniq = list(dict.fromkeys(d.strip() for d in defs if d and d.strip()))
+    if not uniq:
+        return "", 0.0
+    if len(uniq) == 1:
+        return uniq[0], 1.0
+    best, best_score = uniq[0], -1.0
+    for d in uniq:
+        sim = sum(_def_similarity(d, o) for o in uniq if o != d) / (len(uniq) - 1)
+        # 同分时倾向 12~120 字：太短像标签，太长像段落
+        bonus = 0.02 if 12 <= len(d) <= 120 else 0.0
+        if sim + bonus > best_score:
+            best, best_score = d, sim + bonus
+    return best, max(0.0, best_score - (0.02 if 12 <= len(best) <= 120 else 0.0))
+
+
 def render_concept_page(display: str, agg: dict,
-                        linked: set[str]) -> tuple[str, str]:
+                        linked: set[str],
+                        same_domain: list[str] | None = None) -> tuple[str, str]:
     """概念页渲染。返回 (文件名, 完整正文)；linked=有概念页的词集
     （相邻概念只双链有页的，防悬空诱导 Obsidian 建 0 字节文件）。"""
     safe = safe_name(display)
@@ -1606,6 +2048,18 @@ def render_concept_page(display: str, agg: dict,
         "「口播原文」为准。", "",
     ]
     if agg["defs"]:
+        lead_def, sim = consensus_definition(agg["defs"])
+        if lead_def:
+            body += ["## 一句话共识", "",
+                     f"{lead_def}",
+                     f"*摘自 {len(agg['defs'])} 条来源表述中重合度最高的一条"
+                     f"（相似度 {sim:.0%}），有出入以「口播原文」为准*", ""]
+        if len(agg["defs"]) >= 3 and sim < 0.02:
+            body += ["> [!warning] 定义存在分歧",
+                     "> 来源表述几乎无重合，下面是其中 3 条不同说法，请回溯原文判断："]
+            for d in list(dict.fromkeys(agg["defs"]))[:3]:
+                body.append(f"> - {d}")
+            body += [""]
         body += ["## 定义", ""]
         for d in agg["defs"][:6]:
             body.append(f"- {d}")
@@ -1623,11 +2077,16 @@ def render_concept_page(display: str, agg: dict,
         body.append(
             f"- …另有 {len(agg['entries']) - CONCEPT_LIST_MAX} 条，用全局搜索找")
     body += [""]
-    near = [(nk, n) for nk, n in agg["neighbors"].most_common(8)
+    near = [(nk, n) for nk, n in agg["neighbors"].most_common(10)
             if nk in linked]
     if near:
         body += ["## 相邻概念", "",
                  " · ".join(f"[[{nk}]] ×{n}" for nk, n in near), ""]
+    elif same_domain:
+        # K2：无同条共现邻居时，给同主领域的高频概念作入口（明确区分于共现）
+        body += ["## 同领域概念", "",
+                 "（同属主领域但未在同一条笔记共现，供扩展阅读）", "",
+                 " · ".join(f"[[{c}]]" for c in same_domain[:6]), ""]
     auto = "\n".join(body).strip() + "\n"
     # R291：与条目层同口径——frontmatter 进指纹，避免「只改属性不改正文」
     # 时概念页不重写、老属性留在盘上。
@@ -1685,10 +2144,28 @@ def build_concept_layer(entry_index: dict[str, dict]) -> dict:
     pages = {k: a for k, a in agg.items() if len(a["entries"]) >= CONCEPT_MIN}
     singletons = len(agg) - len(pages)
     linked = {a["display"] for a in pages.values()}
+    # A4/K2：相邻概念双向补齐。原聚合只按「同一条目共现」单向计，
+    # 78 张概念页里 39 张没有「相邻概念」——其中多数是被别的页提到、
+    # 自己却未列对方。对称补齐后仍只链 linked 内页，零悬空。
+    for k1, a1 in list(pages.items()):
+        for k2, weight in list(a1["neighbors"].items()):
+            a2 = pages.get(k2)
+            if a2 is not None:
+                a2["neighbors"][k1] = max(a2["neighbors"].get(k1, 0), weight)
+
+    # K2：按主领域建概念索引，给「无共现邻居」的页补同领域入口
+    by_dom: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    for key, a in pages.items():
+        dom = Counter(e["domain"] for e in a["entries"]).most_common(1)[0][0]
+        by_dom[dom].append((len(a["entries"]), a["display"]))
+    for dom in by_dom:
+        by_dom[dom].sort(reverse=True)
 
     written = skipped = 0
     for key, a in sorted(pages.items()):
-        fname, full = render_concept_page(a["display"], a, linked)
+        dom = Counter(e["domain"] for e in a["entries"]).most_common(1)[0][0]
+        same = [d for _n, d in by_dom[dom] if d != a["display"]][:6]
+        fname, full = render_concept_page(a["display"], a, linked, same)
         if not fname:
             continue
         path = CONCEPTS / fname
@@ -1757,6 +2234,8 @@ def main() -> int:
 
     write_obsidian_config()
     ensure_vault_layout()   # E7：所有写入目录一次建齐，含 00-导航/概念层/归档区
+    cmap = concept_names()  # A2：本轮概念页正链目标（取磁盘已有页，防悬空）
+    dcards = load_depth_cards()  # K5：深度卡片（无文件则空，零破坏性）
     write_rules()
     copy_briefings()
 
@@ -1833,6 +2312,10 @@ def main() -> int:
         # 而目录名走 tagify →「AI与效率」，同一概念两套写法会让
         # 属性面板的 domain 与所在目录对不上（实测 922 条）。
         domain = tagify(folder.title)
+        # R309（用户拍板）：Obsidian 侧把 4 篇 asset/keep「素材与图集」并入「生活与形象」，
+        # 消除 4 条长尾分类；ima 卷体系与生产库分类口径不动，原编号 31-xxxx 保留。
+        if domain == "素材与图集":
+            domain = "生活与形象"
         # G1/R227：WPS 工作档案独立落到 04-工作资料/<类别>/，不进收藏/待判断卷。
         # 四态口径不动：review/hold 的 WPS 仍是待复核，只是落点改成档案卷，
         # status 字段照常写「待复核」，Base 视图可筛出。
@@ -1844,7 +2327,8 @@ def main() -> int:
             base = PENDING if folder.slot in STATUS_SLOTS else COLLECT
             dest_dir = base / tagify(domain)
         fname, full, images = build_note(
-            row, extra, no, domain, link_index, faith_map.get(row["uid"], ""))
+            row, extra, no, domain, link_index, faith_map.get(row["uid"], ""),
+            cmap, dcards)
         fname = unique_filename(fname, no, used)
         path = dest_dir / fname
         # P1 补：本轮生成的正主路径。sweep 用它区分「正主」与
@@ -1940,7 +2424,7 @@ def main() -> int:
         dest_dir = GONE_DIR / tagify(domain)
         fname, full, images = build_note(
             row, extra, no, domain, gone_link_index,
-            faith_map.get(row["uid"], ""))
+            faith_map.get(row["uid"], ""), cmap, dcards)
         fname = unique_filename(fname, no, used)
         path = dest_dir / fname
         write_user_preserved(path, full)
@@ -2015,7 +2499,7 @@ def main() -> int:
     # 于是每次重建 vault 都会把下载脚本写回的 url_status / last_download_at
     # 冲掉。后果：download_obsidian_images.py 的链接替换环节按
     # `status.get(url) != "ok"` 过滤，status 空 → 永不替换；下次 build 又把
-    # 笔记写回 CDN 链接（本地文件已存在时它自己会写 ![[images/…]]，但
+    # 笔记写回 CDN 链接（本地文件已存在时它自己会写 ![[图片存档/…]]，但
     # asset/keep 等不在 all_urls 口径内的条目拿不到本地名 → 仍是外链）。
     # 现在**合并**保留旧状态字段，只刷新 generated_at/notes/all_urls。
     man_path = ATTACH / "image-manifest.json"
@@ -2036,7 +2520,12 @@ def main() -> int:
     man_path.write_text(
         json.dumps(manifest_out, ensure_ascii=False, indent=2),
         encoding="utf-8")
-    write_bases(stats)
+    # A3/K1/K3：领域 MOC 综述 + 工具对比矩阵（读 vault 实物，零口径分叉）
+    notes_digest = scan_vault_notes()
+    mocs = write_domain_mocs(notes_digest, cmap)
+    n_tools = write_tool_matrix(notes_digest, cmap)
+    print(f"领域地图 {len(mocs)} 张｜工具对比矩阵 {n_tools} 个工具")
+    write_bases(stats, mocs)
 
     # R267 知识总索引：补「导入总日志」（借鉴 douyin-to-obsidian 的
     # 知识总索引.md + 导入总日志.md 两件套）。

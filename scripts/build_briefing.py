@@ -41,8 +41,27 @@ OUT_DIR = ROOT / "ima-export"
 # 进卷口径单一来源（R270：内容时间线卷必须与其它卷用同一套进卷判定，
 # 不能自己写一套 —— 写两套必然漂移）。
 from core.store import in_volume_where  # noqa: E402
+from core.vault_links import (  # noqa: E402  A1 双链索引单一口径
+    concept_key, concept_names, strip_wikilinks, uid_to_no,
+)
 
 IN_VOLUME_WHERE = in_volume_where("i", include_asset=True)
+
+
+def _brief_item_line(r: sqlite3.Row, alias_map: dict[str, str]) -> str:
+    """简报新增条目：vault 有对应笔记时写 [[编号|短标题]]，可点进去。"""
+    title = (r["title"] or "")[:60]
+    author = r["author"] or "未知"
+    no = alias_map.get(r["uid"] or "")
+    if no:
+        return f"· [[{no}|{title}]]　—— {author}"
+    return f"· {title}　—— {author}"
+
+
+def _brief_tool_link(name: str, concept_map: dict[str, str]) -> str:
+    """工具名命中概念页时给双链，否则保持纯文本（防悬空链接）。"""
+    page = concept_map.get(concept_key(name))
+    return f"[[{page}]]" if page else name
 
 
 def _period_start(days: int) -> str:
@@ -153,12 +172,16 @@ def _topic_distribution(conn: sqlite3.Connection, uids: list[str]) -> list[tuple
     return sorted(counter.items(), key=lambda kv: -kv[1])
 
 
-def build_daily(conn: sqlite3.Connection) -> str:
+def build_daily(conn: sqlite3.Connection,
+                alias_map: dict[str, str] | None = None,
+                concept_map: dict[str, str] | None = None) -> str:
     since = _period_start(1)
     rows = _new_items(conn, since)
     uids = [r["uid"] for r in rows]
     topics = _topic_distribution(conn, uids)
     tools = _tools_of(conn, since, limit=8)
+    alias_map = uid_to_no() if alias_map is None else alias_map
+    concept_map = concept_names() if concept_map is None else concept_map
     now = datetime.now()
 
     base_day = _baseline_day(conn)
@@ -176,7 +199,7 @@ def build_daily(conn: sqlite3.Connection) -> str:
         lines.append("昨天没有新收藏进来。")
     else:
         for r in rows[:20]:
-            lines.append(f"· {r['title'][:60]}　—— {r['author'] or '未知'}")
+            lines.append(_brief_item_line(r, alias_map))
         if len(rows) > 20:
             lines.append(f"（另有 {len(rows) - 20} 条，见知识库）")
 
@@ -190,7 +213,7 @@ def build_daily(conn: sqlite3.Connection) -> str:
     lines += ["", "## 三、提到最多的工具", ""]
     if tools:
         for name, n in tools:
-            lines.append(f"· {name}　{n} 次")
+            lines.append(f"· {_brief_tool_link(name, concept_map)}　{n} 次")
     else:
         lines.append("（无）")
 
@@ -199,12 +222,16 @@ def build_daily(conn: sqlite3.Connection) -> str:
     return "\n".join(lines)
 
 
-def build_weekly(conn: sqlite3.Connection) -> str:
+def build_weekly(conn: sqlite3.Connection,
+                 alias_map: dict[str, str] | None = None,
+                 concept_map: dict[str, str] | None = None) -> str:
     since = _week_start()
     rows = _new_items(conn, since)
     uids = [r["uid"] for r in rows]
     topics = _topic_distribution(conn, uids)
     tools = _tools_of(conn, since, limit=15)
+    alias_map = uid_to_no() if alias_map is None else alias_map
+    concept_map = concept_names() if concept_map is None else concept_map
     now = datetime.now()
 
     base_day = _baseline_day(conn)
@@ -222,7 +249,7 @@ def build_weekly(conn: sqlite3.Connection) -> str:
         lines.append("本周没有新收藏。")
     else:
         for r in rows[:15]:
-            lines.append(f"· {r['title'][:60]}　—— {r['author'] or '未知'}")
+            lines.append(_brief_item_line(r, alias_map))
         if len(rows) > 15:
             lines.append(f"（另有 {len(rows) - 15} 条）")
 
@@ -233,7 +260,7 @@ def build_weekly(conn: sqlite3.Connection) -> str:
     lines += ["", "## 三、工具热度榜（本周）", ""]
     if tools:
         for i, (name, n) in enumerate(tools, 1):
-            lines.append(f"{i}. {name}　{n} 次")
+            lines.append(f"{i}. {_brief_tool_link(name, concept_map)}　{n} 次")
     else:
         lines.append("（无）")
 
@@ -419,11 +446,14 @@ def main() -> int:
     conn.row_factory = sqlite3.Row
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
+    # A1：一次扫 vault 建 uid→编号与概念页索引，简报新增条目与工具名可点进 vault
+    alias_map = uid_to_no()
+    concept_map = concept_names()
     targets = []
     if args.daily or args.all:
-        targets.append(("01-每日简报", build_daily(conn)))
+        targets.append(("01-每日简报", build_daily(conn, alias_map, concept_map)))
     if args.weekly or args.all:
-        targets.append(("02-每周简报", build_weekly(conn)))
+        targets.append(("02-每周简报", build_weekly(conn, alias_map, concept_map)))
     if args.full or args.all:
         targets.append(("03-知识库画像", build_full(conn)))
     # R270：内容时间线卷。默认**不**跟 --all 一起生成 ——
@@ -459,10 +489,21 @@ def main() -> int:
     target = "90 简报"
     folder_id = folders.get(target) or ima.ensure_folder(kb, target, folders)
     ok = failed = 0
+    import tempfile
     for path in written:
         try:
-            mid = ima.upload_markdown(
-                kb, path, folder_id=folder_id, title=path.stem, dedupe=False)
+            # A1：vault 用 [[双链]]，ima 不渲染双链 → 投递前还原纯文本
+            plain = strip_wikilinks(path.read_text(encoding="utf-8"))
+            with tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".md", encoding="utf-8", delete=False) as tf:
+                tf.write(plain)
+                tmp_path = Path(tf.name)
+            try:
+                mid = ima.upload_markdown(
+                    kb, tmp_path, folder_id=folder_id,
+                    title=path.stem, dedupe=False)
+            finally:
+                tmp_path.unlink(missing_ok=True)
             if mid:
                 ok += 1
                 print(f"  ✓ {path.name}")

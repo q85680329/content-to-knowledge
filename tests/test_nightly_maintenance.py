@@ -30,7 +30,7 @@ def test_build_steps_order_and_content():
     steps = nm.build_steps(backup_keep=10, rotate_apply=False,
                            enrich_limit=30, skip=set())
     names = [s["name"] for s in steps]
-    assert names == ["collect", "enrich_retry", "backup", "rotate", "selfcheck"]
+    assert names == ["collect", "enrich_retry", "backup", "rotate", "selfcheck", "vault_health"]
     # collect 一键收网必须带 --apply（收网是自动入库的编排目标）
     assert "--apply" in _by_name(steps, "collect")["cmd"]
     # enrich_retry 带 seed + limit
@@ -62,13 +62,13 @@ def test_rotate_defaults_to_dry_run():
 def test_skip_removes_steps():
     steps = nm.build_steps(backup_keep=10, rotate_apply=False,
                            enrich_limit=10, skip={"rotate", "backup"})
-    assert [s["name"] for s in steps] == ["collect", "enrich_retry", "selfcheck"]
+    assert [s["name"] for s in steps] == ["collect", "enrich_retry", "selfcheck", "vault_health"]
 
     # selfcheck 也可单独跳过（例如紧急排障、避免长耗时自检挡住备份）
     steps2 = nm.build_steps(backup_keep=10, rotate_apply=False,
                             enrich_limit=10, skip={"selfcheck"})
     assert "selfcheck" not in [s["name"] for s in steps2]
-    assert [s["name"] for s in steps2] == ["collect", "enrich_retry", "backup", "rotate"]
+    assert [s["name"] for s in steps2] == ["collect", "enrich_retry", "backup", "rotate", "vault_health"]
 
 
 def test_dry_run_executes_nothing(tmp_path):

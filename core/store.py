@@ -1650,6 +1650,21 @@ def is_human_approved(*notes: str | None) -> bool:
     return any(HUMAN_APPROVE_MARK in (n or "") for n in notes)
 
 
+# 非 ASR 文本（B站字幕 / 公众号正文 / 通用文章）入库时有意跳过幻觉检测
+# 的留痕标记（B19，2026-12-23）。四处采集入口统一写此短语：
+# bilibili_import.py:553 / ingest_generic.py:308 /
+# enrich_retry.py:212 / refresh_wxfav_bodies.py:105。
+# detect_text() 只按 platform 跳过文档平台，不认 halluc_note；因此历史
+# --rescan-clean 直接重审 clean 时会把这 20 条歌词/真实重复误升级 suspect
+# → 触发隔离建卷。此处提供单一口径，供重审入口复用。
+NON_ASR_SKIP_MARK = "跳过幻觉检测"
+
+
+def is_non_asr_skipped(*notes: str | None) -> bool:
+    """任一备注含非 ASR 跳过标记，即视为入库时有意不做 ASR 幻觉检测。"""
+    return any(NON_ASR_SKIP_MARK in (n or "") for n in notes)
+
+
 # 机器规则降级的留痕标记（R248，2026-12-18 用户拍板方向2）。
 # 与「人工通过」严格区分：这是「整条口播只有 ASR 求三连模板句、
 # 无实际口播内容」这一形态的规则性降级，不是人工终审。

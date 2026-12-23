@@ -47,7 +47,7 @@ def resolve_vault() -> Path:
 
 VAULT = resolve_vault()
 ATTACH = VAULT / "99-附件"
-IMAGES = ATTACH / "images"
+IMAGES = ATTACH / "图片存档"
 MANIFEST = ATTACH / "image-manifest.json"
 
 DEADLINE = 120          # 单图总时限（秒）
@@ -185,7 +185,7 @@ def main() -> int:
                 continue
             new_auto = re.sub(
                 r"!\[[^\]]*\]\(" + re.escape(url) + r"\)",
-                "![[" + f"images/{local_of(url)}" + "]]",
+                "![[" + f"图片存档/{local_of(url)}" + "]]",
                 new_auto)
         if new_auto != auto:
             # 不动 content_hash：build_obsidian.content_fingerprint() 会把

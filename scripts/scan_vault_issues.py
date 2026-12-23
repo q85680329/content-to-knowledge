@@ -21,14 +21,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import build_obsidian as bo  # noqa: E402
 
-NO_RE = re.compile(r'^no:\s*"(\d+-\d+)"', re.M)
-MEDIA_RE = re.compile(r'^media:\s*"([^"]*)"', re.M)
-FAITH_RE = re.compile(r'^faith:\s*"([^"]*)"', re.M)
-STATUS_RE = re.compile(r'^status:\s*"([^"]*)"', re.M)
-EVIDENCE_RE = re.compile(r'^evidence:\s*"([^"]*)"', re.M)
-COLLECTED_RE = re.compile(r'^collected:\s*"([^"]*)"', re.M)
+# R305（2026-12-23）：frontmatter 标量现在多为无引号写法（实测 no 无引号 3769 /
+# 带引号 27），正则须引号可选，否则 all_nos 漏收 → 孤立/悬空/形态统计全失真。
+NO_RE = re.compile(r'^no:\s*"?(\d+-\d+)"?\s*$', re.M)
+MEDIA_RE = re.compile(r'^media:\s*"?([^"\n]*)"?\s*$', re.M)
+FAITH_RE = re.compile(r'^faith:\s*"?([^"\n]*)"?\s*$', re.M)
+STATUS_RE = re.compile(r'^status:\s*"?([^"\n]*)"?\s*$', re.M)
+EVIDENCE_RE = re.compile(r'^evidence:\s*"?([^"\n]*)"?\s*$', re.M)
+COLLECTED_RE = re.compile(r'^collected:\s*"?([^"\n]*)"?\s*$', re.M)
 PLATFORM_RE = re.compile(r'^platform:\s*(\w+)', re.M)
-TITLE_RE = re.compile(r'^title:\s*"(.*)"', re.M)
+TITLE_RE = re.compile(r'^title:\s*"?(.*?)"?\s*$', re.M)
 LINK_RE = re.compile(r'\[\[(\d{2}-\d{4})\|')
 CDN_IMG_RE = re.compile(r'!\[[^\]]*\]\(https?://')
 H1_RE = re.compile(r'^# (.+)$', re.M)

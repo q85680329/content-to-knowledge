@@ -239,7 +239,7 @@ def main() -> int:
         record(
             "G8 附件 wiki 引用全命中",
             "PASS",
-            f"{len(hit_t)}/{len(targets)} 命中（附件在 vault 根级 99-附件/images，非 10-知识库 下）",
+            f"{len(hit_t)}/{len(targets)} 命中（附件在 vault 根级 99-附件/图片存档，非 10-知识库 下）",
         )
     else:
         miss_t = [t for t in targets if t not in hit_t]

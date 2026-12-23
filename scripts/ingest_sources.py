@@ -14,14 +14,14 @@
     {"kind":"wechat_fav","target":"文档/Moect/exports/收藏导出"},  # Moect 收藏导出目录
     {"kind":"web",      "target":"https://example.com/a"},
     {"kind":"note",     "text":"随手记的一小段知识"},        # 直接给文字
-    {"kind":"image",    "target":"截图/图1.png"}             # OCR 提字
+    {"kind":"image",    "target":"截图/图1.png"}             # OCR 提字（目录也支持）
   ]
 
   可选字段：title / author / bucket / url（覆盖）、fetch_bookmarks（书签逐条抓正文，
   默认 false，只存标题+URL）。
 
-  也支持"目录展开"：kind=wps 且 target 是目录时，递归解析目录里所有支持格式
-  （复用 ingest_wps 的 PARSERS）。占位文件自动跳过。
+  也支持"目录展开"：kind=wps / image 且 target 是目录时，递归解析目录里所有支持格式
+  （wps 复用 ingest_wps 的 PARSERS，image 逐张 RapidOCR 提字）。占位文件自动跳过。
 
 **铁律**：--dry-run 全程只预览不写、不联网；逐条错误隔离；同一来源重复导入幂等跳过；
 不碰 ima（投递仍为 0）；media_kind 统一 article。
@@ -63,6 +63,8 @@ OBSIDIAN_MD_EXTS = {".md", ".markdown", ".txt"}
 # wps 目录展开时复用 ingest_wps 解析器，按扩展名白名单过滤。
 WPS_DIR_EXTS = {".docx", ".xlsx", ".xls", ".pptx", ".pdf", ".html", ".htm",
                 ".ofd", ".doc", ".png", ".jpg", ".jpeg", ".zip", ".csv", ".rtf"}
+# image 目录展开的扩展名白名单（与 collect_inputs.IMAGE_EXTS 同集合）。
+IMAGE_DIR_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 
 
 def _args_for(args: argparse.Namespace, row: dict) -> argparse.Namespace:
@@ -135,6 +137,21 @@ def _docs_for_row(row: dict, parsers: dict | None) -> list[sa.SourceDoc]:
         return [sa.doc_from_text_file(path, "xhs", url=url_override)]
 
     if kind == "image":
+        # 手机百度网盘同步空间的「图片」目录直接作为 target 传入（collect_inputs 口径），
+        # 必须逐张展开，不能把目录当单图传给 doc_from_image。
+        if path.is_dir():
+            files = sorted(p for p in path.rglob("*")
+                           if p.is_file() and p.suffix.lower() in IMAGE_DIR_EXTS
+                           and not p.name.startswith("."))
+            if not files:
+                raise ValueError(f"目录里没有可解析的图片：{path}")
+            docs = []
+            for f in files:
+                try:
+                    docs.append(sa.doc_from_image(f))
+                except (ValueError, OSError) as exc:
+                    print(f"  [跳过图片] {f.name}：{exc}")
+            return docs
         return [sa.doc_from_image(path)]
 
     if kind == "wps":

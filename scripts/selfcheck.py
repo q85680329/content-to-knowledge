@@ -3122,6 +3122,367 @@ def check_r35_render(conn) -> None:
         "存 kbAppearance.homeMods）。",
     )
 
+    # Q297（B19，2026-12-23）：--rescan-clean 必须有非 ASR 跳过门禁。
+    # detect_text() 只按 platform 跳过文档平台，不认 halluc_note；B站字幕/
+    # 公众号正文等入库时有意跳过幻觉检测的 20 条一旦重审会被误升级 suspect
+    # → 隔离建卷（审查禁错清单 §7.14）。单一口径放 core.store.is_non_asr_skipped。
+    _q297_dh = (ROOT / "scripts" / "detect_hallucination.py").read_text(encoding="utf-8")
+    _q297_fn = _q297_dh.split("def rescan_clean(")[1].split("\ndef ")[0]
+    _q297_store = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+    check(
+        "Q297 --rescan-clean 非 ASR 跳过门禁（B19）",
+        (
+            "def is_non_asr_skipped(" in _q297_store
+            and "NON_ASR_SKIP_MARK = \"跳过幻觉检测\"" in _q297_store
+            and "store.is_non_asr_skipped(row[\"halluc_note\"])" in _q297_fn
+            and "skipped_non_asr" in _q297_fn
+        ),
+        "rescan_clean 缺非 ASR 跳过门禁会把 20 条歌词/真实重复/零宽字符"
+        "误升级 suspect → 隔离建卷；单一口径 core.store.is_non_asr_skipped。",
+    )
+
+    # Q298（R294，2026-12-23）：vault 布局/内容深度增强（A1~A5/K1~K4）与视觉插件
+    _r294_bo = (ROOT / "scripts" / "build_obsidian.py").read_text(encoding="utf-8")
+    _r294_bb = (ROOT / "scripts" / "build_briefing.py").read_text(encoding="utf-8")
+    _r294_vl = (ROOT / "core" / "vault_links.py").read_text(encoding="utf-8")
+    _r294_vault = Path(json.loads(
+        (ROOT / "config" / "config.json").read_text(encoding="utf-8")
+    ).get("inputs", {}).get("vault", "F:/Obsidian仓库"))
+    _r294_css = (_r294_vault / ".obsidian" / "snippets" / "kb-typography.css").read_text(
+        encoding="utf-8") if (_r294_vault / ".obsidian" / "snippets" / "kb-typography.css").exists() else ""
+    _r294_plugs = (_r294_vault / ".obsidian" / "community-plugins.json").read_text(
+        encoding="utf-8") if (_r294_vault / ".obsidian" / "community-plugins.json").exists() else ""
+    _r294_home = (_r294_vault / "10-知识库" / "00-导航" / "首页.md").read_text(
+        encoding="utf-8") if (_r294_vault / "10-知识库" / "00-导航" / "首页.md").exists() else ""
+    check(
+        "Q298 vault 深度布局 A1~A5/K1~K4 + 视觉插件（R294）",
+        (
+            all(k in _r294_vl for k in ("def uid_to_no", "def concept_names", "def strip_wikilinks"))
+            and "_brief_item_line" in _r294_bb
+            and all(k in _r294_bo for k in (
+                "def write_domain_mocs", "def write_tool_matrix",
+                "def consensus_definition", "def scene_of", "def load_depth_cards",
+                "def _enhance_tool_index_vault", "## 深度卡片", "> 依据："))
+            and 'data-link-type="concept"' in _r294_css
+            and 'data-heading="我的笔记"' in _r294_css
+            and "supercharged-links-obsidian" in _r294_plugs
+            and "obsidian-style-settings" in _r294_plugs
+            and "![[待复核.base]]" in _r294_home
+            and "![[最近新增.base]]" in _r294_home
+        ),
+        "A1~A5/K1~K4 是单一生成器链路产物；缺任一入口或视觉插件配置"
+        "都会让首页/MOC/概念页/双链退化。",
+    )
+
+    # Q299（R294）：K5/K6 内容深化的数字防幻觉门禁（不写生产库、不改四态）
+    _r294_dc = (ROOT / "scripts" / "build_depth_cards.py")
+    _r294_sy = (ROOT / "scripts" / "build_synthesis.py")
+    _r294_dc_src = _r294_dc.read_text(encoding="utf-8") if _r294_dc.exists() else ""
+    _r294_sy_src = _r294_sy.read_text(encoding="utf-8") if _r294_sy.exists() else ""
+    check(
+        "Q299 深度卡片/综合页数字防幻觉且不写生产库（R294）",
+        (
+            "def validate_card" in _r294_dc_src
+            and "src_nums = set(_NUM_RE.findall(source))" in _r294_dc_src
+            and "def validate(" in _r294_sy_src
+            and "src_nums = set(_NUM_RE.findall(source))" in _r294_sy_src
+            and 'f"file:{DB}?mode=ro"' in _r294_dc_src
+            and 'f"file:{DB}?mode=ro"' in _r294_sy_src
+            and 'OUT_DIR = vault_root() / "10-知识库"' in _r294_sy_src
+            and "POLICY_VERSION = " not in _r294_dc_src
+        ),
+        "K5/K6 只读生产库，产物独立落盘；数字必须出现在来源材料，"
+        "否则拒收，防止模型编造参数。",
+    )
+
+    # Q300（R296）：M1 AGENTS.md + M4 index/log 协议 + K7 快消销售场景校准
+    _r296_agents = (ROOT / "AGENTS.md")
+    _r296_agents_src = _r296_agents.read_text(encoding="utf-8") if _r296_agents.is_file() else ""
+    _r296_proto = (_r294_vault / "10-知识库" / "99-规则" / "索引与日志协议.md")
+    _r296_proto_src = _r296_proto.read_text(encoding="utf-8") if _r296_proto.is_file() else ""
+    check(
+        "Q300 AGENTS.md + 索引与日志协议 + K7 销售场景校准（R296）",
+        (
+            all(k in _r296_agents_src for k in (
+                "docs/未闭环与计划总表.md", "docs/审查禁错清单.md",
+                "config.json -> inputs.vault", "ima.auto_deliver=False"))
+            and all(k in _r296_proto_src for k in (
+                "首页.md", "概念索引.md", "导入总日志.md", "AI 查询协议"))
+            and "[[索引与日志协议]]" in _r294_home
+            and "[[索引与日志协议]]" in _r294_bo
+            and '"渠道动销"' in _r294_bo
+            and '"客户沟通"' in _r294_bo
+            and "规则初版，供筛选" not in _r294_bo
+        ),
+        "M1/M4 统一读序与写权入口，K7 按快消销售词表校准；"
+        "缺任一入口或回退到初版词表即报红。",
+    )
+
+    # Q301（R296）：全库 md 排版体系 v3 + 大表格清洗 + 视觉插件补齐
+    _r296_matrix = (_r294_vault / "10-知识库" / "00-导航" / "工具对比矩阵.md")
+    _r296_matrix_src = _r296_matrix.read_text(encoding="utf-8") if _r296_matrix.is_file() else ""
+    _r296_pdir = _r294_vault / ".obsidian" / "plugins"
+    _r296_pg = _r296_pdir / "table-pagination" / "data.json"
+    _r296_pg_threshold = (json.loads(_r296_pg.read_text(encoding="utf-8")).get("rowThreshold")
+                          if _r296_pg.is_file() else None)
+    check(
+        "Q301 全库 md 排版体系 v3 + 大表格清洗 + 视觉插件（R296）",
+        (
+            "R296 全库排版体系" in _r294_css
+            and "position: sticky;" in _r294_css
+            and all(k in _r294_css for k in (
+                "table-layout: fixed;", "p:has(> a.internal-link)",
+                'h2[data-heading="深度卡片"]', "@media print"))
+            and all(k in _r294_bo for k in (
+                "def _tidy_use_text(", "def _short_cell_title(",
+                "if page and page != name"))
+            and "。；" not in _r296_matrix_src
+            and all(k in _r294_plugs for k in (
+                "pretty-properties", "obsidian-contextual-typography",
+                "obsidian-icon-folder"))
+            and all((_r296_pdir / d / "main.js").is_file() for d in (
+                "pretty-properties", "obsidian-contextual-typography",
+                "obsidian-icon-folder"))
+            and _r296_pg_threshold == 45
+        ),
+        "全库排版按页面类型分层；大表格固定列宽+粘性表头+分页阈值，"
+        "生成器清洗脏标点与冗余双链；插件主脚本缺失即报红。",
+    )
+
+    # Q302（R296）：Style Settings 中文面板、全量汉化与中文说明
+    _r296_zh_doc = (_r294_vault / "10-知识库" / "99-规则" / "Style Settings 中文说明.md")
+    _r296_zh_doc_src = _r296_zh_doc.read_text(encoding="utf-8") if _r296_zh_doc.is_file() else ""
+    _r296_zh_js = (_r294_vault / ".obsidian" / "plugins" / "obsidian-style-settings" / "main.js")
+    _r296_zh_js_src = _r296_zh_js.read_text(encoding="utf-8") if _r296_zh_js.is_file() else ""
+    _r296_zh_cup = (_r294_vault / ".obsidian" / "themes" / "Cupertino" / "theme.css")
+    _r296_zh_cup_src = _r296_zh_cup.read_text(encoding="utf-8") if _r296_zh_cup.is_file() else ""
+    _r296_zh_nav = (_r294_vault / ".obsidian" / "plugins" / "notebook-navigator" / "styles.css")
+    _r296_zh_nav_src = _r296_zh_nav.read_text(encoding="utf-8") if _r296_zh_nav.is_file() else ""
+    check(
+        "Q302 Style Settings 中文面板与全量汉化（R296）",
+        (
+            "name: 知识库排版（中文）" in _r294_css
+            and "--kb-body-width" in _r294_css
+            and "--kb-wide-width" in _r294_css
+            and "class-select" in _r294_css
+            and all(k in _r296_zh_doc_src for k in (
+                "简体中文", "正文行宽", "大表格页行宽", "Cupertino", "Notebook Navigator"))
+            and all(k in _r296_zh_js_src for k in (
+                "搜索样式设置…", "全部恢复默认", "导出设置范围："))
+            and "title: 液态玻璃强度" in _r296_zh_cup_src
+            and "title: 前景色" in _r296_zh_nav_src
+            and "title: 工具栏按钮图标色（激活）" in _r296_zh_nav_src
+            and (ROOT / "scripts" / "zh_style_settings.py").is_file()
+        ),
+        "自有 CSS 提供 5 项中文控件；插件 UI 与主题/插件 194 项设置标题全量汉化，"
+        "脚本可幂等重跑与回滚；说明文档给出中英对照。",
+    )
+
+    # Q303（R296）：第三方插件显示名与无中文插件设置面板汉化
+    _r296_zh_manifest = json.loads(
+        (_r294_vault / ".obsidian" / "plugins" / "obsidian-style-settings" / "manifest.json")
+        .read_text(encoding="utf-8")) if (_r294_vault / ".obsidian" / "plugins"
+                                        / "obsidian-style-settings" / "manifest.json").is_file() else {}
+    _r296_zh_icon = (_r294_vault / ".obsidian" / "plugins" / "obsidian-icon-folder" / "main.js")
+    _r296_zh_icon_src = _r296_zh_icon.read_text(encoding="utf-8") if _r296_zh_icon.is_file() else ""
+    _r296_zh_pg = (_r294_vault / ".obsidian" / "plugins" / "table-pagination" / "main.js")
+    _r296_zh_pg_src = _r296_zh_pg.read_text(encoding="utf-8") if _r296_zh_pg.is_file() else ""
+    _r296_zh_mica = (_r294_vault / ".obsidian" / "plugins" / "pseudo-mica" / "main.js")
+    _r296_zh_mica_src = _r296_zh_mica.read_text(encoding="utf-8") if _r296_zh_mica.is_file() else ""
+    _r296_zh_pp = (_r294_vault / ".obsidian" / "plugins" / "pretty-properties" / "main.js")
+    _r296_zh_pp_src = _r296_zh_pp.read_text(encoding="utf-8") if _r296_zh_pp.is_file() else ""
+    _r296_zh_nn_css = (_r294_vault / ".obsidian" / "plugins" / "notebook-navigator" / "styles.css")
+    _r296_zh_nn_css_src = _r296_zh_nn_css.read_text(encoding="utf-8") if _r296_zh_nn_css.is_file() else ""
+    _r296_zh_ingot = (_r294_vault / ".obsidian" / "plugins" / "ingot" / "main.js")
+    _r296_zh_ingot_src = _r296_zh_ingot.read_text(encoding="utf-8") if _r296_zh_ingot.is_file() else ""
+    check(
+        "Q303 第三方插件显示名与设置面板汉化（R296）",
+        (
+            _r296_zh_manifest.get("name") == "样式设置"
+            and all(k in _r296_zh_icon_src for k in ("添加图标规则", "属性区图标字段名", "表情符号样式"))
+            and "每页行数" in _r296_zh_pg_src
+            and "触发分页阈值" in _r296_zh_pg_src
+            and "更换窗口材质" in _r296_zh_mica_src
+            and "zh:KB_ZH_PP" in _r296_zh_pp_src
+            and "label: 下划线" in _r296_zh_nn_css_src
+            and all(k in _r296_zh_ingot_src for k in ("数据验证", "移除此层级", "格式规则"))
+            and (ROOT / "scripts" / "zh_plugins_ui.py").is_file()
+            and (ROOT / "scripts" / "data" / "plugins_ui_zh.py").is_file()
+            and (ROOT / "scripts" / "data" / "pretty_properties_zh.py").is_file()
+            and (ROOT / "scripts" / "data" / "ingot_ui_zh.py").is_file()
+        ),
+        "12 个插件 manifest.name 全中文；补齐 Pretty Properties 282 键 zh 字典、"
+        "Notebook Navigator CSS 选项、Ingot UI 文案，并汉化 3 个原无中文插件；"
+        "不动枚举值与配置键，支持 --revert。",
+    )
+
+    # Q304（C7 分轨）：Obsync 随笔/壁纸资产卡与 Bases 入口（2026-12-23 用户拍板）
+    _c7_vault = Path(r"F:\Obsidian仓库")
+    _c7_journal = _c7_vault / "01-随笔" / "2026-12-23 - 在失败中找出问题.md"
+    _c7_wp_card = _c7_vault / "99-附件" / "手机壁纸" / "wp-2026-12-23-9_1756719305.md"
+    _c7_wp_img = _c7_vault / "99-附件" / "图片存档" / "wp-2026-12-23-9_1756719305.jpg"
+    _c7_journal_src = _c7_journal.read_text(encoding="utf-8") if _c7_journal.is_file() else ""
+    _c7_wp_src = _c7_wp_card.read_text(encoding="utf-8") if _c7_wp_card.is_file() else ""
+    _c7_note_base = (_c7_vault / "10-知识库" / "00-导航" / "我的随笔.base")
+    _c7_asset_base = (_c7_vault / "10-知识库" / "00-导航" / "壁纸与头像.base")
+    _c7_note_base_src = _c7_note_base.read_text(encoding="utf-8") if _c7_note_base.is_file() else ""
+    _c7_asset_base_src = _c7_asset_base.read_text(encoding="utf-8") if _c7_asset_base.is_file() else ""
+    _c7_home = (_c7_vault / "10-知识库" / "00-导航" / "首页.md")
+    _c7_home_src = _c7_home.read_text(encoding="utf-8") if _c7_home.is_file() else ""
+    _c7_split_src = (ROOT / "scripts" / "obsync_split_pull.py")
+    _c7_split = _c7_split_src.read_text(encoding="utf-8") if _c7_split_src.is_file() else ""
+    check(
+        "Q304 Obsync 分轨：随笔手写区 + 壁纸资产卡 + Bases 入口（C7）",
+        (
+            all(k in _c7_journal_src for k in ("type: fleeting", "## 原文", "## 我的补充", "## 关联"))
+            and all(k in _c7_wp_src for k in ("type: asset", "asset_type: wallpaper",
+                                              "cover: \"[[99-附件/图片存档/wp-2026-12-23-9_1756719305.jpg]]\"",
+                                              "![[99-附件/图片存档/wp-2026-12-23-9_1756719305.jpg]]"))
+            and _c7_wp_img.is_file() and _c7_wp_img.stat().st_size > 10000
+            and not any(p.is_file() and p.suffix.lower() != ".md"
+                        for p in (_c7_vault / "99-附件" / "手机壁纸").iterdir())
+            and 'img_dir = ATTACH / "图片存档"' in _c7_split
+            and 'file.inFolder("01-随笔")' in _c7_note_base_src
+            and 'file.inFolder("99-附件/手机壁纸")' in _c7_asset_base_src
+            and "image: note.cover" in _c7_asset_base_src
+            and "![[我的随笔.base]]" in _c7_home_src
+            and "![[壁纸与头像.base]]" in _c7_home_src
+            and "def classify_article" in _c7_split and "/s/memo-" in _c7_split
+        ),
+        "随笔落 01-随笔 手写区（不进生产库）；壁纸 base64 解码本体统一落 99-附件/图片存档、"
+        "资产卡落 99-附件/手机壁纸（与抖音通道一致）；两个 Bases 视图与首页入口由生成器固化；先落盘校验再 ack。",
+    )
+
+    # Q305（R305，2026-12-23）：抖音 asset/keep 图片资产化方案① + M5 vault 定时体检
+    _r305_vault = Path(r"F:\Obsidian仓库")
+    _r305_asset = ROOT / "scripts" / "assetize_display_images.py"
+    _r305_health = ROOT / "scripts" / "vault_health_report.py"
+    _r305_scan = (ROOT / "scripts" / "scan_vault_issues.py").read_text(encoding="utf-8")
+    _r305_nightly = (ROOT / "scripts" / "nightly_maintenance.py").read_text(encoding="utf-8")
+    _r305_home = (_r305_vault / "10-知识库" / "00-导航" / "首页.md").read_text(encoding="utf-8")
+    _r305_disp_base = (_r305_vault / "10-知识库" / "00-导航" / "展示图集.base").read_text(encoding="utf-8")
+    _r305_report = _r305_vault / "10-知识库" / "99-规则" / "体检报告" / "最新体检报告.md"
+    _r305_cards = {
+        k: list((_r305_vault / "99-附件" / k).glob("*.md"))
+        for k in ("手机壁纸", "头像", "展示图集")
+    }
+    check(
+        "Q305 图片资产化方案① + M5 vault 定时体检（2026-12-23）",
+        (
+            _r305_asset.is_file()
+            and _r305_health.is_file()
+            and all(_r305_cards[k] for k in _r305_cards)
+            and all('type: asset' in p.read_text(encoding="utf-8")[:200]
+                    for k in _r305_cards for p in _r305_cards[k][:3])
+            and 'file.inFolder("99-附件/展示图集")' in _r305_disp_base
+            and "image: note.cover" in _r305_disp_base
+            and "[[展示图集.base|展示图集]]" in _r305_home
+            and "[[最新体检报告]]" in _r305_home
+            and _r305_report.is_file()
+            and "孤立页" in _r305_report.read_text(encoding="utf-8")
+            and '"vault_health"' in _r305_nightly
+            and "vault_health_report.py" in _r305_nightly
+            and 'r\'^no:\\s*"?(\\d+-\\d+)"?\\s*$\'' in _r305_scan
+        ),
+        "83 条 asset/keep 图片经视觉语义分类为壁纸/头像/展示三路资产卡，"
+        "四态与生产库零改动；M5 体检报告挂夜间维护定时刷新；"
+        "scan_vault_issues 的 NO_RE 支持无引号 frontmatter（3769/3796 条），"
+        "修复孤立/悬空统计失真。",
+    )
+
+    # Q306（R306，2026-12-23）：表格结构只读守卫（复用 compact-layout 检查口径）
+    # + 输出层标点保护清单（复用 wechat-converter 保护范围，不改源 md）
+    _r306_mod = ROOT / "scripts" / "check_vault_tables.py"
+    _r306_tidy = (ROOT / "scripts" / "build_obsidian.py").read_text(encoding="utf-8")
+    _r306_links = (ROOT / "core" / "vault_links.py").read_text(encoding="utf-8")
+    _r306_norm = (_r305_vault / "10-知识库" / "99-规则" / "排版规范.md").read_text(encoding="utf-8")
+    _r306_proto = (_r305_vault / "10-知识库" / "99-规则" / "索引与日志协议.md").read_text(encoding="utf-8")
+    _r306_health = _r305_report.read_text(encoding="utf-8")
+    _r306_json = ROOT / "output" / "vault-health-latest.json"
+    try:
+        _r306_summary = json.loads(_r306_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _r306_summary = {}
+    if str(ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(ROOT / "scripts"))
+    import check_vault_tables as _cvt
+    _r306_scan = _cvt.scan_vault()
+    from core.vault_links import protect_technical_spans, restore_technical_spans
+    _r306_sample = "用 foo(3.14, 2.71) 调 `a|b` 见 https://a.cn；。；"
+    _r306_masked, _r306_spans = protect_technical_spans(_r306_sample)
+    _r306_ok = restore_technical_spans(_r306_masked, _r306_spans)
+    check(
+        "Q306 表格结构守卫 + 输出层技术片段保护（R306，2026-12-23）",
+        (
+            _r306_mod.is_file()
+            and not _r306_scan["issues"]
+            and _r306_scan["tables"] > 1000
+            and _r306_summary.get("table_issues") == 0
+            and "五项核心指标" in _r306_health
+            and "表格结构（R306）" in _r306_health
+            and "def protect_technical_spans" in _r306_links
+            and "protect_technical_spans(t)" in _r306_tidy
+            and "每项一行" in _r306_norm and "数值单独成列" in _r306_norm
+            and "输出层" in _r306_proto
+            and "foo(3.14, 2.71)" in _r306_ok
+            and "`a|b`" in _r306_ok
+            and "https://a.cn" in _r306_ok
+        ),
+        f"全库 {_r306_scan['files']} 篇 md / {_r306_scan['tables']} 张表格结构 0 问题；"
+        "M5 体检与 Q306 共用 check_vault_tables 单一口径；"
+        "输出层标点清洗保护代码/URL/数学/函数调用/浮点数，不改源 md。",
+    )
+
+    # Q307（R305 修订，2026-12-23）：99-附件 子目录中文化 + 资产分类纠偏
+    _zh_names = ("图片存档", "手机壁纸", "头像", "展示图集")
+    _en_names = ("images", "wallpapers", "avatars", "display")
+    _attach = _r305_vault / "99-附件"
+    _zh_dirs_ok = all((_attach / z).is_dir() for z in _zh_names) \
+        and not any((_attach / e).is_dir() for e in _en_names)
+    _zh_card = _attach / "展示图集" / "7712015082130391272.md"
+    _zh_card_src = _zh_card.read_text(encoding="utf-8") if _zh_card.is_file() else ""
+    _zh_sample_notes = [p for p in (_r305_vault / "10-知识库" / "01-收藏").rglob("*.md")][:50]
+    _zh_note_srcs = [p.read_text(encoding="utf-8") for p in _zh_sample_notes]
+    _zh_note_ok = any("![[图片存档/" in s for s in _zh_note_srcs) \
+        and not any("![[images/" in s for s in _zh_note_srcs)
+    _zh_gen = (ROOT / "scripts" / "build_obsidian.py").read_text(encoding="utf-8")
+    _zh_dl = (ROOT / "scripts" / "download_obsidian_images.py").read_text(encoding="utf-8")
+    _zh_asset = (ROOT / "scripts" / "assetize_display_images.py").read_text(encoding="utf-8")
+    _zh_cache = ROOT / "config" / "state" / "display_asset_classification.json"
+    try:
+        _zh_data = json.loads(_zh_cache.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _zh_data = {}
+    _zh_reclass = sum(1 for v in _zh_data.values() if isinstance(v, dict) and "reclassified_by" in v)
+    _zh_wp_cards = list((_attach / "手机壁纸").glob("*.md"))
+    _zh_wp_titles_ok = all(
+        "# 手机壁纸 · " in (t := p.read_text(encoding="utf-8"))
+        and ("画面：" in t or "uid: douyin:" not in t)  # Obsync 独立卡无「画面：」行
+        and not any(k in (t.split("来源标题：")[-1].splitlines()[0] if "来源标题：" in t else "")
+                    for k in ("PPT", "食谱", "咒语", "联名", "书籍"))
+        for p in _zh_wp_cards
+    )
+    check(
+        "Q307 附件子目录中文化 + 资产分类纠偏（R305 修订，2026-12-23）",
+        (
+            _zh_dirs_ok
+            and _zh_note_ok
+            and 'ATTACH / "图片存档"' in _zh_gen
+            and 'IMAGES = ATTACH / "图片存档"' in _zh_dl
+            and "def apply_rule_override" in _zh_asset
+            and "99-附件/图片存档/" in _zh_asset
+            and "asset_type: display" in _zh_card_src
+            and "# 展示图集 · 写实风格男性侧脸肖像艺术画" in _zh_card_src
+            and "来源标题：AI做PPT大结局" in _zh_card_src
+            and _zh_reclass >= 5
+            and _zh_data.get("douyin:7712015082130391272", {}).get("asset_type") == "display"
+            and _zh_wp_titles_ok
+        ),
+        "99-附件 四个子目录全中文，3236 份笔记/资产卡/Bases 引用同步；"
+        "视觉分类加标题规则纠偏，Realism-PPT 等 5 条教程/海报图移出壁纸，"
+        "资产卡 H1 改画面主体、原条目标题降为来源标题；四态与生产库零改动。",
+    )
+
     check(
         "Q294 结构精简：长尾三组并入生活与形象，四表键集一致（2026-12-21）",
         bool(_keys_ok293)
@@ -4419,7 +4780,7 @@ def check_r35_render(conn) -> None:
         and "fname = unique_filename(fname, no, used)" in _bo206
         and "link_index[no] = no" in _bo206          # 双链目标 = alias 编号
         and "planned: list[tuple] = []" in _bo206    # 小样只索引实际写入条目
-        and _bo206.count("order: [seq,") == 6        # Bases 六视图按序号列打头
+        and _bo206.count('_order_desc("seq",') == 6  # R309：六视图以 seq DESC 打头
         and "file.name, domain" not in _bo206,
         "R206 前 vault 文件名是「编号+截断标题」（69% 标题自带 #标签，树里不可读），"
         "双链按全量条目建索引导致小样模式产生悬空链接（用户 vault 根目录被 Obsidian "

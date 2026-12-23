@@ -304,9 +304,17 @@ def rescan_clean(conn: sqlite3.Connection, limit: int = 0) -> dict[str, int]:
     rows = conn.execute(sql).fetchall()
     upgraded = 0
     skipped_human = 0
+    skipped_non_asr = 0
     for row in rows:
         result = detect_text(row["text"] or "", row["platform"])
         if result.status != "suspect":
+            continue
+        # 【B19 修】入库时有意跳过幻觉检测的非 ASR 文本（B站字幕/公众号正文/
+        # 通用文章）不得被 --rescan-clean 误升级——detect_text 只按 platform
+        # 跳过文档平台，不认 halluc_note。实测 20 条歌词/真实重复/零宽字符
+        # 会被误判 suspect → 隔离建卷（详见审查禁错清单 §7.14）。
+        if store.is_non_asr_skipped(row["halluc_note"]):
+            skipped_non_asr += 1
             continue
         # 【R260 修】人工终审条目不得被规则升级冲销（与 rescan_hallucination.py
         # 同口径）。实测 douyin:7591462072031812954 是 clean + note='复核通过'
@@ -331,8 +339,9 @@ def rescan_clean(conn: sqlite3.Connection, limit: int = 0) -> dict[str, int]:
         conn.commit()   # 纯规则、无 LLM；短事务即可
     conn.commit()
     print(f"clean 重审 {len(rows)} 条：升级 suspect {upgraded} 条（规则版本变化），"
-          f"人工终审跳过 {skipped_human} 条")
-    return {"checked": len(rows), "upgraded": upgraded, "skipped_human": skipped_human}
+          f"人工终审跳过 {skipped_human} 条，非 ASR 跳过 {skipped_non_asr} 条")
+    return {"checked": len(rows), "upgraded": upgraded,
+            "skipped_human": skipped_human, "skipped_non_asr": skipped_non_asr}
 
 
 def main() -> int:

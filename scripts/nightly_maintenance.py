@@ -110,6 +110,11 @@ def build_steps(*, backup_keep: int, rotate_apply: bool, enrich_limit: int,
         # 唯一的自动触发路径，绝不能在这里误传 --fast 让它退化成快模式。
         steps.append({"name": "selfcheck", "title": "全量自检（A~W 口径守卫）",
                       "cmd": [PYTHON, str(ROOT / "scripts" / "selfcheck.py")]})
+    if "vault_health" not in skip:
+        # M5（2026-12-23）：vault 只读体检报告（孤立页/重复概念/定义缺失/来源问题），
+        # 随夜间维护定时刷新 99-规则/体检报告/最新体检报告.md，不改任何笔记。
+        steps.append({"name": "vault_health", "title": "vault 体检报告（M5 只读）",
+                      "cmd": [PYTHON, str(ROOT / "scripts" / "vault_health_report.py")]})
     return steps
 
 
@@ -187,7 +192,7 @@ def print_schtasks() -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="R198 夜间维护编排（收网→重试→备份→轮转→全量自检）")
+    ap = argparse.ArgumentParser(description="R198 夜间维护编排（收网→重试→备份→轮转→全量自检→vault体检）")
     ap.add_argument("--dry-run", action="store_true",
                     help="只打印计划并生成报告框架，不执行任何步骤")
     ap.add_argument("--backup-keep", type=int, default=10,
@@ -197,7 +202,7 @@ def main() -> int:
     ap.add_argument("--enrich-limit", type=int, default=30,
                     help="待补队列本轮最多重试条数")
     ap.add_argument("--skip", nargs="*", default=[],
-                    choices=["collect", "enrich_retry", "backup", "rotate", "selfcheck"],
+                    choices=["collect", "enrich_retry", "backup", "rotate", "selfcheck", "vault_health"],
                     help="跳过指定步骤")
     ap.add_argument("--install-task", action="store_true",
                     help="打印 Windows 任务计划程序注册命令（不改系统）")

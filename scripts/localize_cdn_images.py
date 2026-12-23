@@ -92,7 +92,7 @@ def main() -> int:
                 continue
             new_auto = re.sub(
                 r"!\[[^\]]*\]\(" + re.escape(u) + r"\)",
-                "![[" + f"images/{local_of(u)}" + "]]",
+                "![[" + f"图片存档/{local_of(u)}" + "]]",
                 new_auto)
         if new_auto != auto:
             head, rest = full.split(AUTO_BEGIN, 1)
