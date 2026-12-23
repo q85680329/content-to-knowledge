@@ -3419,6 +3419,319 @@
     .home-quick, .home-pipe .pipe { background: var(--surface); }
   }
 
+  /* ══ R312（2026-12-23）：主页视觉设计深度重构「墨石焦点 × 纸白台面」══
+     与 R311 的区别：R311 是降噪与间距秩序化，视觉语言仍是均质白卡；
+     R312 重建视觉设计本身——构图、材质层次、版式节奏、色彩对比、图形语言。
+
+     公开可验证依据（不编造项目与功能）：
+       · Stripe Dashboard / Linear 公开界面：一块哑光深色数据焦点板 +
+         大面积浅色工作区，靠「明度对比」而非发光/渐变建立唯一焦点；
+       · Vercel Geist（vercel.com/design.md）：4px 网格、单强调色、
+         字重与留白承担结构、tabular-nums、弱叠层阴影；
+       · Material Design 3《Data visualization → Dashboards》：按「要回答的
+         问题」构图，位置与尺寸建立信息层级；
+       · 编辑式排版（Editorial / Swiss grid）：编号系统 + 延伸细线 + 阶梯字号；
+       · 项目既有 R293 浅色高调底与 R311 三步节奏，继续沿用不回潮。
+
+     视觉纪律：禁用 R292 高饱和蓝紫底与发光描边；焦点板是中性哑光墨石、
+     无彩光无玻璃；数据面零 backdrop-filter（R268）；语义色只给状态；
+     零外链字体/CDN；DOM id / data-home-mod / HOME_MOD_KEYS / JS 零改动。 */
+  :root {
+    /* 局部焦点板专用令牌（中性墨石，非全局 --bg，不触碰 Q292/Q293） */
+    --r312-ink:          #161C26;
+    --r312-ink-2:        #1E2735;
+    --r312-ink-line:     rgba(255, 255, 255, 0.11);
+    --r312-ink-fg:       #F6F8FC;
+    --r312-ink-dim:      #BCC6D6;
+    --r312-ink-muted:    #93A0B4;
+    --r312-ink-amber:    #F2C572;
+    --r312-ink-ok:       #6EE0AC;
+    --r312-ink-danger:   #F59AA5;
+    /* 纸白台面：实心卡片，与半透明玻璃顶栏区分出材质层次 */
+    --r312-paper:        #FFFFFF;
+    --r312-hair:         rgba(15, 23, 42, 0.08);
+    --r312-shadow-a:     0 1px 2px rgba(15, 23, 42, 0.05);
+    --r312-shadow-b:     0 12px 28px -16px rgba(15, 23, 42, 0.20);
+    --r312-r:            12px;
+    --r312-num:          clamp(52px, 5.0vw, 68px);
+    --r312-block:        26px;
+  }
+  .theme-dark {
+    --r312-ink:          #11151D;
+    --r312-ink-2:        #171D28;
+    --r312-paper:        rgba(255, 255, 255, 0.055);
+    --r312-hair:         rgba(255, 255, 255, 0.09);
+    --r312-shadow-a:     0 1px 2px rgba(0, 0, 0, 0.35);
+    --r312-shadow-b:     0 12px 28px -14px rgba(0, 0, 0, 0.55);
+  }
+
+  /* ── ① 版面骨架：主栏 1.42 : 侧栏 1，板块呼吸统一 26px ──────────────── */
+  body[data-tab="today"] { counter-reset: r312sec; }
+  #view-today.home-grid {
+    grid-template-columns: minmax(0, 1.42fr) minmax(0, 1fr);
+    grid-template-areas: "hero hero" "quick quick" "main side" "pipe pipe";
+    gap: var(--r312-block);
+    margin-top: var(--sp-5);
+  }
+  #view-today .home-col,
+  #view-today .home-col .home-mod { gap: var(--r312-block); }
+
+  /* ── ② 分区标题：编辑式编号系统 + 延伸细线（不新增任何文案）────────── */
+  #view-today .home-sec {
+    counter-increment: r312sec;
+    display: flex; align-items: center; gap: 10px;
+    font-size: 13px; font-weight: 700; letter-spacing: .2px;
+    text-transform: none; color: var(--fg);
+    padding: 0 0 10px; margin: 0;
+    border-bottom: 1px solid var(--r312-hair);
+  }
+  #view-today .home-sec::before {
+    content: counter(r312sec, decimal-leading-zero);
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 26px; height: 22px; flex: none;
+    border-radius: 5px;
+    background: var(--accent); color: #fff;
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    letter-spacing: 0; opacity: .92;
+  }
+  .theme-dark #view-today .home-sec::before { color: var(--r312-ink); }
+  /* 侧栏＝回顾区：序号降为石墨灰，与主栏执行区的强调蓝区分 */
+  #view-today .home-col-side .home-sec::before {
+    background: var(--surface-3); color: var(--fg-dim);
+    border: 1px solid var(--r312-hair); opacity: 1;
+  }
+  #view-today .home-sec .right {
+    margin-left: auto; font-size: 11.5px; font-weight: 500;
+    letter-spacing: 0; text-transform: none; color: var(--muted);
+  }
+  #view-today .home-hint { font-size: 12px; color: var(--muted); line-height: 1.65; }
+
+  /* ── ③ 墨石焦点板：哑光实底 + 极淡坐标网格 + 顶部强调线 ──────────────
+     全屏第一眼只亮这一块；两个大数字用明度与字重拉开，不靠光效。 */
+  #view-today .home-hero {
+    position: relative; overflow: hidden;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr);
+    gap: 0; padding: 0;
+    background:
+      repeating-linear-gradient(0deg, rgba(255,255,255,.022) 0 1px, transparent 1px 32px),
+      repeating-linear-gradient(90deg, rgba(255,255,255,.022) 0 1px, transparent 1px 32px),
+      linear-gradient(135deg, var(--r312-ink) 0%, var(--r312-ink-2) 100%);
+    border: 1px solid var(--r312-hair);
+    border-radius: 16px;
+    box-shadow: var(--r312-shadow-a), var(--r312-shadow-b);
+    color: var(--r312-ink-fg);
+  }
+  #view-today .home-hero::before {
+    content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px;
+    background: linear-gradient(90deg, var(--accent) 0 148px,
+      color-mix(in srgb, var(--accent) 22%, transparent) 148px 100%);
+    opacity: .95;
+  }
+  #view-today .home-hero::after {
+    content: ""; position: absolute; right: 24px; bottom: 18px;
+    width: 96px; height: 10px; opacity: .26; pointer-events: none;
+    background: repeating-linear-gradient(90deg,
+      rgba(255,255,255,.75) 0 1px, transparent 1px 8px);
+  }
+  #view-today .hero-lib,
+  #view-today .hero-todo {
+    position: relative; z-index: 1;
+    padding: 28px 30px 26px; min-width: 0;
+  }
+  #view-today .hero-todo {
+    border-left: 1px solid var(--r312-ink-line);
+    background: linear-gradient(180deg, rgba(255,255,255,.028), transparent 65%);
+  }
+  #view-today .home-hero .focus-label,
+  #view-today .home-hero .hero-todo-label {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 11px; font-weight: 650; letter-spacing: 1.4px;
+    text-transform: none; color: var(--r312-ink-muted);
+  }
+  #view-today .home-hero .focus-label::before,
+  #view-today .home-hero .hero-todo-label::before {
+    content: ""; width: 6px; height: 6px; border-radius: 50%; flex: none;
+    background: var(--accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+  }
+  #view-today .home-hero .focus-value,
+  #view-today .home-hero .hero-todo-num {
+    font-size: var(--r312-num); font-weight: 600;
+    line-height: 1; letter-spacing: -3px;
+    font-variant-numeric: tabular-nums;
+    color: var(--r312-ink-fg);
+    margin: 16px 0 7px;
+  }
+  #view-today .home-hero .hero-todo-num:not(.zero) { color: var(--r312-ink-amber); }
+  #view-today .home-hero .hero-todo-num.zero { color: var(--r312-ink-muted); }
+  #view-today .home-hero .focus-sub,
+  #view-today .home-hero .hero-todo-sub { font-size: 12.5px; color: var(--r312-ink-dim); }
+  #view-today .home-hero .focus-trend { margin-top: 18px; }
+  #view-today .home-hero .focus-trend svg { height: 52px; }
+  #view-today .home-hero .focus-trend-cap,
+  #view-today .home-hero .focus-stat-k,
+  #view-today .home-hero .focus-stat-s,
+  #view-today .home-hero .tier-legend { color: var(--r312-ink-muted); }
+  #view-today .home-hero .focus-stat-v { color: var(--r312-ink-fg); }
+  #view-today .home-hero .focus-stat-v.warn   { color: var(--r312-ink-amber); }
+  #view-today .home-hero .focus-stat-v.danger { color: var(--r312-ink-danger); }
+  #view-today .home-hero .focus-stat-v.ok     { color: var(--r312-ink-ok); }
+  #view-today .home-hero .focus-side { margin-top: 18px; }
+  #view-today .home-hero .platbar { gap: 8px; margin-top: 20px; }
+  #view-today .home-hero .plat {
+    background: rgba(255,255,255,.07);
+    border: 1px solid var(--r312-ink-line);
+    color: var(--r312-ink-dim);
+  }
+  #view-today .home-hero .hero-tiers { margin-top: 18px; }
+  #view-today .home-hero .tier-bar {
+    height: 8px; margin-top: 12px; border-radius: 999px; overflow: hidden;
+    background: rgba(255,255,255,.09);
+  }
+  #view-today .home-hero .tier-bar span { border-radius: 0; }
+  #view-today .home-hero .tier-bar span.pending { background: rgba(255,255,255,.22); }
+
+  /* ── ④ 命令条：纸白工具带，唯一实心主按钮 + 数字徽标 ───────────────── */
+  #view-today .home-quick {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 8px 10px;
+    background: var(--r312-paper);
+    border: 1px solid var(--r312-hair);
+    border-radius: var(--r312-r);
+    box-shadow: var(--r312-shadow-a);
+  }
+  #view-today .home-quick .actions .btn,
+  #view-today .home-quick .qtile {
+    min-height: 36px; padding: 0 14px;
+    font-size: 12.5px; font-weight: 600;
+    border-radius: 8px;
+    background: transparent; border: 1px solid transparent;
+    box-shadow: none; transform: none;
+  }
+  #view-today .home-quick .actions .btn:hover,
+  #view-today .home-quick .qtile:hover {
+    background: var(--surface-3); border-color: var(--r312-hair);
+    box-shadow: none; transform: none;
+  }
+  #view-today .home-quick .actions .btn.primary {
+    background: var(--accent); color: #fff; border-color: transparent;
+    box-shadow: 0 2px 8px -2px color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  #view-today .home-quick .actions .btn.primary:hover { filter: brightness(.93); }
+  .theme-dark #view-today .home-quick .actions .btn.primary { color: var(--r312-ink); }
+  #view-today .home-quick .actions .btn.danger { color: var(--danger); }
+  #view-today .home-quick .qtile .n {
+    font-family: var(--mono); font-size: 11.5px;
+    padding: 1px 6px; border-radius: 5px;
+    background: var(--surface-3); color: var(--fg);
+  }
+  #view-today .quick-sep { width: 1px; height: 20px; background: var(--r312-hair); margin: 0 6px; }
+
+  /* ── ⑤ 纸白卡片台面：实心面 + 发丝边 + 双层柔影，层级靠阴影不靠描边 ── */
+  #view-today .home-col .card {
+    padding: 18px 20px;
+    background: var(--r312-paper);
+    border: 1px solid var(--r312-hair);
+    border-radius: var(--r312-r);
+    box-shadow: var(--r312-shadow-a), var(--r312-shadow-b);
+  }
+  #view-today .home-col .card:hover {
+    border-color: var(--border-2); box-shadow: var(--r312-shadow-a), var(--r312-shadow-b);
+    transform: none;
+  }
+  #view-today .home-col .card-h {
+    padding-bottom: 10px; margin-bottom: 12px;
+    border-bottom: 1px solid var(--r312-hair);
+  }
+  #view-today .home-col .card-h h2 { font-size: 14px; font-weight: 650; }
+
+  /* 待办档位卡：左 4px 语义粗条 + 34px 大数字 + 2×2 对称版面 */
+  #view-today .td-grid {
+    gap: 12px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  @media (max-width: 720px) {
+    #view-today .td-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+  #view-today .td-band {
+    position: relative; overflow: hidden;
+    padding: 16px 18px 16px 22px;
+    background: var(--r312-paper);
+    border: 1px solid var(--r312-hair);
+    border-radius: var(--r312-r);
+    box-shadow: var(--r312-shadow-a);
+    transform: none;
+  }
+  #view-today .td-band::before { width: 4px; border-radius: 0; left: 0; top: 0; bottom: 0; }
+  #view-today .td-band:hover {
+    background: var(--r312-paper); border-color: var(--border-2);
+    box-shadow: var(--r312-shadow-a), var(--r312-shadow-b); transform: none;
+  }
+  #view-today .td-band .td-head { align-items: center; }
+  #view-today .td-band .td-n { font-size: 34px; font-weight: 650; letter-spacing: -1.5px; }
+  #view-today .td-band .td-t { font-size: 13.5px; font-weight: 600; }
+  #view-today .td-band .td-go {
+    align-self: flex-end;
+    padding: 4px 10px; border-radius: 6px;
+    background: var(--surface-3); border: 1px solid var(--r312-hair);
+    color: var(--fg-dim); font-size: 11.5px; font-weight: 600; cursor: pointer;
+    transition: color .15s ease, border-color .15s ease, background .15s ease;
+  }
+  #view-today .td-band .td-go:hover {
+    background: var(--surface); border-color: var(--border-2); color: var(--accent);
+  }
+
+  /* 最近入库：三列时间轴，圆点 + 标题 + 右对齐时间，hover 左侧强调刻度 */
+  #view-today .recent-row {
+    display: grid;
+    grid-template-columns: 8px minmax(0, 1fr) auto;
+    grid-template-areas: "dot title when" "dot meta meta";
+    gap: 3px 9px;
+    padding: 10px 6px 10px 4px;
+    border-bottom: 1px solid var(--r312-hair);
+    position: relative;
+  }
+  #view-today .recent-row::before {
+    content: ""; position: absolute; left: -1px; top: 8px; bottom: 8px;
+    width: 2px; border-radius: 2px; background: var(--accent);
+    opacity: 0; transition: opacity .15s ease;
+  }
+  #view-today .recent-row:hover::before { opacity: .8; }
+  #view-today .recent-row:last-child { border-bottom: none; }
+  #view-today .recent-row .pdot2 { grid-area: dot; align-self: center; margin: 0 auto; }
+  #view-today .recent-row .recent-t { grid-area: title; }
+  #view-today .recent-row .recent-when { grid-area: when; }
+  #view-today .recent-row .recent-meta { grid-area: meta; }
+
+  /* 流水线轨道：纸白横带，与上方板块形成材质一致的收尾 */
+  #view-today .home-pipe { margin-top: 0; }
+  #view-today .home-pipe .pipe {
+    padding: 14px 18px;
+    background: var(--r312-paper);
+    border: 1px solid var(--r312-hair);
+    border-radius: var(--r312-r);
+    box-shadow: var(--r312-shadow-a);
+  }
+
+  /* ── ⑥ 响应式与无障碍降级 ───────────────────────────────────────────── */
+  @media (max-width: 1140px) {
+    #view-today.home-grid { grid-template-columns: minmax(0, 1fr); }
+    #view-today .home-hero { grid-template-columns: minmax(0, 1fr); }
+    #view-today .hero-todo {
+      border-left: none; border-top: 1px solid var(--r312-ink-line);
+    }
+  }
+  @media (max-width: 720px) {
+    #view-today.home-grid { gap: var(--sp-4); }
+    #view-today .hero-lib, #view-today .hero-todo { padding: 20px; }
+    #view-today .home-col .card, #view-today .td-band { padding: 14px 16px; }
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    #view-today .home-hero { background: var(--r312-ink); }
+    #view-today .home-quick, #view-today .home-col .card,
+    #view-today .td-band, #view-today .home-pipe .pipe { background: var(--r312-paper); }
+  }
+
 </style>
 </head>
 <body>
