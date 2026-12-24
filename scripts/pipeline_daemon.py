@@ -981,7 +981,7 @@ def write_progress_report(round_no: int) -> None:
                 ["待重写", f"{to_rewrite} 条", "摘要被判可疑，用纠错后正文重写"],
                 ["待图片OCR", f"{count_pending_images()} 条", "图集文字"],
                 ["待关键帧", f"{count_pending_keyframes()} 条", "视频画面补信息"],
-                ["待忠实度抽检", f"{count_pending_faith()} 条", "10% 抽样校验"],
+                ["待忠实度抽检", f"{count_pending_faith()} 条", "全量校验（单轮上限 200）"],
             ],
         )
 
@@ -1560,12 +1560,12 @@ def run(args: argparse.Namespace) -> int:
                 # 次数到 MAX_REWRITE 后才退出队列（转人工），所以不会无限空转。
                 log("摘要/重写本轮无进展")
 
-        # 摘要忠实度抽检：按 --rate 默认 0.1 抽样验证摘要没有编造原文没有的内容。
+        # 摘要忠实度抽检：全量（--rate 1）验证摘要没有编造原文没有的内容。
         # suspect 由 build_kb 挪进待复核卷，不混主卷。跟着摘要阶段跑。
-        # --limit 200：单轮上限（不是全量开关）；积压 2264 条曾是最大轮数瓶颈（2026-12-04 提速设计）。
+        # R322：显式传 --rate 1 钉住全量口径，防默认值回潮；--limit 200 仅单轮上限。
         to_faith = count_pending_faith()
         if to_faith > 0 and not ollama_alert:
-            rc = call("faithfulness_check.py", "--limit", "200")
+            rc = call("faithfulness_check.py", "--rate", "1", "--limit", "200")
             any_call_ok = any_call_ok or rc == 0
             after = count_pending_faith()
             if after < to_faith:

@@ -1,14 +1,12 @@
 #!/usr/bin/env python
 """摘要忠实度检查：验证摘要没有写出原文里没有的内容。
 
-R320（2026-12-24 口径核实）：Q66（2026-12-05）文档曾称「已统一为全量」，
-但现码 `--rate` 默认 0.1 仍在，实际**不是全量**：
-- 手动跑默认 10% 抽样、单次上限 20（`--rate 0.1 --limit 20`）；
-- 守护调用 `faithfulness_check.py --limit 200` 不传 `--rate`，即按待检量的
-  10% 抽样、单轮上限 200（待检 ≤2000 时就是 10%）；
-- `pick()` 自身不按比例筛，只按给定 n 取 pending；要真全量须显式
-  `--rate 1 --limit 0`。
-把守护改为全量属质检覆盖率口径变更，须用户拍板后才动。
+R322（2026-12-24 用户拍板「真正改全量」）：补齐 Q66（2026-12-05）当年
+只改文档未改代码的缺口——`--rate` 默认值由 0.1 升为 1.0，守护显式传
+`--rate 1 --limit 200`。`n = min(args.limit, max(5, ceil(total * args.rate)))`
+在 rate=1 时等于「全量待检、单轮上限 limit」，逐条消化直至 pending 归零。
+`pick()` 自身不按比例筛，只按给定 n 取 pending；要恢复抽样模式须显式
+`--rate 0.1`。
 
 为什么需要
 ----------
@@ -18,7 +16,7 @@ LLM 总结的失败模式是编造：原文没提的工具名、没给的参数�
 
 做法
 ----
-每轮按剩余未检量的 10% 抽样（可 --rate 调），把「摘要 + 多源证据包
+每轮全量处理待检摘要（单轮上限 `--limit`；可 `--rate <1` 退回抽样），把「摘要 + 多源证据包
 （原文上限 SOURCE_LIMIT=12000 字）」给 qwen3.5:9b 判定：摘要的每个信息点
 是否都能在原文找到依据。输出结构化违规列表，写 summaries.faith_status
 （''/ok/suspect）。suspect 条目由 build_kb 挪进待复核卷，不混入主卷。
@@ -1092,7 +1090,7 @@ def cleanup_no_body_suspect(conn: sqlite3.Connection, *, apply: bool) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="摘要忠实度检查（全量）")
-    parser.add_argument("--rate", type=float, default=0.1, help="抽样比例（默认 0.1）")
+    parser.add_argument("--rate", type=float, default=1.0, help="覆盖率（默认 1.0＝全量；<1 为抽样比例）")
     parser.add_argument("--limit", type=int, default=20,
                         help="抽样模式单次上限；--rejudge-rules 模式下 0=全量（默认 20 是抽样口径）")
     parser.add_argument("--rejudge-rules", action="store_true",
@@ -1136,7 +1134,7 @@ def main() -> int:
         print("没有待检查的摘要", flush=True)
         conn.close()
         return 0
-    # 至少抽 5 条：待检量大时 10% 太多，但 0 条会让守护空转判定失真
+    # 至少处理 5 条：待检量很少时不因 limit 过小而空转，全量由 rate=1 保证
     n = min(args.limit, max(5, math.ceil(total * args.rate)))
     rows = pick(conn, n)
     print(f"待检查 {total} 条，本轮处理 {len(rows)} 条（全量，不抽样）", flush=True)

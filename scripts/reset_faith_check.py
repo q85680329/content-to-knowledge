@@ -14,7 +14,7 @@ faithfulness_check.py 的校验口径原来有两个错：
 
 本脚本做的事：
 1. 把所有 faith_status 置为 ''（待检），保留原 note 到 faith_note_history；
-2. 由守护每轮自动抽检 10%，逐步重新判定；
+2. 由守护每轮全量重检（单轮上限 200，R322 起 `--rate 1`），逐步重新判定；
 3. 提供 --reset-all 一次性全量重检（慢，但能立刻拿到准确结果）。
 
 安全约束：
@@ -90,7 +90,7 @@ def main() -> int:
     print(f"摘要总数 {total} 条；当前 faith_status 分布：{by_status}")
     print(f"按修正后口径，真正待检 {pending_now} 条")
     print("将把全部 ok 摘要的 faith_status 置为待检（含把 suspect 放回队列），"
-          "由守护每轮抽检 10% 重新判定。")
+          "由守护每轮全量重检（单轮上限 200）重新判定。")
 
     if not args.apply:
         print("\nDRY-RUN（未写库）。加 --apply 执行。")
@@ -118,14 +118,16 @@ def main() -> int:
         rounds = 0
         while True:
             proc = subprocess.run(
-                [str(PY), str(ROOT / "scripts" / "faithfulness_check.py"), "--limit", "200"],
+                [str(PY), str(ROOT / "scripts" / "faithfulness_check.py"),
+                 "--rate", "1", "--limit", "200"],
                 cwd=str(ROOT), capture_output=True, timeout=1800,
             )
             rounds += 1
             out = (proc.stdout or b"").decode("utf-8", errors="ignore")
-            tail = [ln for ln in out.splitlines() if "没有待抽检" in ln or "完成：" in ln]
+            # 终止串必须与 faithfulness_check.py 实际输出一致（旧终止串已废弃）。
+            tail = [ln for ln in out.splitlines() if "没有待检查的摘要" in ln or "完成：" in ln]
             print(f"  第 {rounds} 轮：{tail[-1] if tail else out.strip().splitlines()[-1:]}")
-            if "没有待抽检" in out:
+            if "没有待检查的摘要" in out:
                 break
             if rounds > 40:
                 print("达到轮次上限，剩余部分留给守护继续抽检。")
