@@ -591,7 +591,7 @@ def count_pending_llm_retry() -> int:
 
 
 def count_pending_topics() -> int:
-    """待归属的条目（保留但还没落进任何主题）。
+    """真正还能被归属的条目（进卷 + 未归属 + 有可判信号）。
 
     自生长闭环的入口：新增条目落库后，这里会变成非零，守护就会
     跑一轮 topic_grow 把它归进主题，主题一变，综述卷跟着重写。
@@ -601,15 +601,21 @@ def count_pending_topics() -> int:
     原口径 keep_status in ('','keep') 是采集期快照：新收藏入库后 keep_status
     已置 keep 但 decision 尚未打标时会被计入，assign 却按 in_volume_where
     不处理它 → pending 永不归零 → 收工分支反复跑 assign 白烧 LLM。
+
+    【R320 2026-12-24】进一步对齐 R282 信号门禁：改用
+    topic_grow.pending_assignable_count()，与 assign() 的基线命中 +
+    has_assignable_signal 判据同源。此前本函数只按「进卷 + 未归属」计数，
+    3 条 wechatfav 无文本信号条目被 R282 阻断送 LLM 后永远停在 3，
+    守护每 5 分钟刷「3 批无进展」。
     """
     if not DB.exists():
         return 0
     conn = _ro_conn()
     try:
-        return int(conn.execute(
-            "select count(*) from items i where " + store.in_volume_where('i')
-            + " and not exists (select 1 from topic_entries e where e.uid = i.uid)"
-        ).fetchone()[0])
+        # 延迟导入：topic_grow 顶层有 sys.stdout.reconfigure，pythonw 无窗口
+        # 启动时 sys.stdout 为 None，不能在守护顶层导入。
+        from topic_grow import pending_assignable_count
+        return int(pending_assignable_count(conn))
     except sqlite3.OperationalError:
         return 0          # 还没迁移到 schema v4，没有 topic_entries 表
     finally:
@@ -1554,9 +1560,9 @@ def run(args: argparse.Namespace) -> int:
                 # 次数到 MAX_REWRITE 后才退出队列（转人工），所以不会无限空转。
                 log("摘要/重写本轮无进展")
 
-        # 摘要忠实度抽检：10% 抽样验证摘要没有编造原文没有的内容。
+        # 摘要忠实度抽检：按 --rate 默认 0.1 抽样验证摘要没有编造原文没有的内容。
         # suspect 由 build_kb 挪进待复核卷，不混主卷。跟着摘要阶段跑。
-        # --limit 200：单条 ~1.5s，积压 2264 条曾是最大轮数瓶颈（2026-12-04 提速设计）。
+        # --limit 200：单轮上限（不是全量开关）；积压 2264 条曾是最大轮数瓶颈（2026-12-04 提速设计）。
         to_faith = count_pending_faith()
         if to_faith > 0 and not ollama_alert:
             rc = call("faithfulness_check.py", "--limit", "200")

@@ -298,6 +298,26 @@ def has_assignable_signal(item: dict) -> bool:
     return any(_text_has_signal(item.get(k)) for k in ("title", "tags", "summary", "ocr"))
 
 
+def pending_assignable_count(conn: sqlite3.Connection) -> int:
+    """真正还能被归属的条目数——与 assign() 同源的待办口径（R320）。
+
+    条件与 assign() 逐条一致：进卷（load_items）+ 未归属 +（基线可命中
+    或 has_assignable_signal）。排除 R282 无文本信号条目，它们既不会被基线
+    命中、送 LLM 也必定空返；计入待办只会让守护每 5 分钟刷「N 批无进展」。
+    算数与判据均来自本模块，守护只调用此函数，不再另写第二遍过滤条件。
+    """
+    assigned = {r["uid"] for r in conn.execute("select uid from topic_entries")}
+    topics = load_topics(conn)
+    count = 0
+    for item in load_items(conn):
+        if item["uid"] in assigned:
+            continue
+        topic, conf = baseline_topic(item, topics)
+        if (topic and conf >= 0.5) or has_assignable_signal(item):
+            count += 1
+    return count
+
+
 def assign(conn: sqlite3.Connection, *, limit: int = 0, use_llm: bool = True,
            force: bool = False) -> dict:
     topics = load_topics(conn)
