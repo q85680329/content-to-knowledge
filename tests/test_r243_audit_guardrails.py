@@ -193,26 +193,19 @@ def test_three_link_target_kinds_are_distinguishable(ag):
 
 
 def test_attachment_wiki_refs_hit_physical_files(ag):
-    """附件用 wiki 语法 ![[...]] 引用，必须命中 vault 根级 99-附件 实物。"""
+    """图片附件用 wiki 语法 ![[...]] 引用，必须命中 vault 根级 99-附件 实物。
+
+    R313：口径唯一来源 = ag.g8_attachment_refs()；不再在测试里重写一份正则，
+    否则教程正文的示例文档名（预算.xlsx / 文档.docx）会被误判为缺失附件。
+    """
     vault = ag.vault_path()
     att_root = vault / "99-附件"
     assert att_root.exists(), f"附件目录不存在：{att_root}（注意在 vault 根级，不在 10-知识库 下）"
 
-    files_rel = {
-        str(p.relative_to(att_root)).replace("\\", "/") for p in att_root.rglob("*") if p.is_file()
-    }
-    files_base = {Path(f).name for f in files_rel}
-
     notes = list((vault / "10-知识库" / "01-收藏").rglob("*.md"))
-    emb = re.compile(r"!\[\[([^\]|#]+)")
-    targets = set()
-    for p in notes:
-        for m in emb.finditer(p.read_text(encoding="utf-8", errors="ignore")):
-            targets.add(m.group(1).strip())
-
-    assert targets, "没有解析出任何附件 wiki 引用"
-    miss = [t for t in targets if t not in files_rel and t.split("/")[-1] not in files_base]
-    assert not miss, f"附件引用未命中 {len(miss)} 个：{miss[:5]}"
+    hit, miss, targets = ag.g8_attachment_refs(notes, att_root)
+    assert targets, "没有解析出任何图片附件 wiki 引用"
+    assert not miss, f"图片附件引用未命中 {len(miss)} 个：{miss[:5]}"
 
 
 # ---------------------------------------------------------------- 4. 截断口径

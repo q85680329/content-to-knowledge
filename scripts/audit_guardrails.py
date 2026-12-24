@@ -55,6 +55,40 @@ def record(check: str, status: str, detail: str) -> None:
     print(f"[{status:4s}] {check}\n         {detail}")
 
 
+def g8_attachment_refs(notes: list[Path], att_root: Path) -> tuple[list[str], list[str], set[str]]:
+    """G8：只统计指向图片附件的 ![[...]]，排除示例文本与 .base 视图。
+
+    R313：原实现把全部 ![[...]] 纳入分母，教程正文里的示例文档名
+    （预算.xlsx / 文档.docx / Claude Code）与 .base 视图、省略号占位
+    被误判成缺失附件。本函数仅纳入真实图片扩展名或 99-附件 相对路径；
+    删图或写错图片路径仍会进 miss，负向检测能力不降。
+    返回 (命中列表, 未命中列表, 全部分母)。
+    """
+    emb_re = re.compile(r"!\[\[([^\]|#]+)")
+    img_ext = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".bmp")
+    att_prefix = ("99-附件/", "图片存档/", "手机壁纸/", "头像/", "展示图集/")
+    if att_root.exists():
+        att_files = {p.name for p in att_root.rglob("*") if p.is_file()}
+        att_rel = {
+            str(p.relative_to(att_root)).replace("\\", "/")
+            for p in att_root.rglob("*") if p.is_file()
+        }
+    else:
+        att_files, att_rel = set(), set()
+    targets: set[str] = set()
+    for p in notes:
+        for m in emb_re.finditer(p.read_text(encoding="utf-8", errors="ignore")):
+            t = m.group(1).strip()
+            low = t.lower()
+            if low.endswith(".base") or "…" in t or "..." in t:
+                continue
+            if low.endswith(img_ext) or low.startswith(att_prefix):
+                targets.add(t)
+    hit = [t for t in targets if t in att_rel or t.split("/")[-1] in att_files]
+    miss = [t for t in targets if t not in hit]
+    return hit, miss, targets
+
+
 def read_head(path: Path, n: int = 2000) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="ignore")[:n]
@@ -219,30 +253,16 @@ def main() -> int:
             f"先确认目标是否属第三类：笔记 alias / 概念页标题 / 其他",
         )
 
-    # ---------- G8 附件 wiki 引用命中率 ----------
-    att_root = vault / "99-附件"
-    att_files = set()
-    if att_root.exists():
-        att_files = {p.name for p in att_root.rglob("*") if p.is_file()}
-        att_rel = {
-            str(p.relative_to(att_root)).replace("\\", "/") for p in att_root.rglob("*") if p.is_file()
-        }
-    else:
-        att_rel = set()
-    targets = set()
-    for p in notes:
-        for m in emb_re.finditer(p.read_text(encoding="utf-8", errors="ignore")):
-            targets.add(m.group(1).strip())
-    hit_t = [t for t in targets if t in att_rel or t.split("/")[-1] in att_files]
+    # ---------- G8 附件 wiki 引用命中率（R313 口径：仅图片附件） ----------
+    hit_t, miss_t, targets = g8_attachment_refs(notes, vault / "99-附件")
     rate = len(hit_t) / len(targets) if targets else 1.0
     if rate >= 0.999:
         record(
             "G8 附件 wiki 引用全命中",
             "PASS",
-            f"{len(hit_t)}/{len(targets)} 命中（附件在 vault 根级 99-附件/图片存档，非 10-知识库 下）",
+            f"{len(hit_t)}/{len(targets)} 命中（仅图片附件；附件在 vault 根级 99-附件/图片存档，非 10-知识库 下）",
         )
     else:
-        miss_t = [t for t in targets if t not in hit_t]
         record("G8 附件 wiki 引用全命中", "FAIL", f"命中 {len(hit_t)}/{len(targets)}；样例 {miss_t[:3]}")
 
     # ---------- G9 gone 机制是否空转 ----------
