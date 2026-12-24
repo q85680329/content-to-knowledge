@@ -71,7 +71,7 @@ def quality_threshold() -> int:
         return 5
     return value if 0 <= value <= 10 else 5
 
-PROMPT = """判断这条抖音收藏是否值得进入个人知识库（用户是 AI/编程/音乐/数码爱好者，收藏用于学习参考）。
+PROMPT = """判断这条抖音收藏是否值得进入个人知识库（用户是快消品销售，收藏用于工作参考：渠道/经销商/动销/行业观察/报表方法，也含个人效率与生活实用知识）。
 
 标题：{title}
 作者：{author}

@@ -37,6 +37,15 @@ def test_quality_threshold_boundary():
     assert decide(None, {"type": "knowledge", "score": 4, "reason": "差一点"})[0] == "drop"
 
 
+def test_quality_prompt_user_profile():
+    """R323：价值画像锚定快消品销售，旧「AI/编程/音乐/数码爱好者」不得回潮。"""
+    from quality_filter import PROMPT
+
+    assert "快消品销售" in PROMPT
+    assert "AI/编程/音乐/数码爱好者" not in PROMPT
+    assert "宁可漏杀" not in PROMPT  # 原则在实现层（decide），不靠提示词
+
+
 def test_quality_refusal_not_killed():
     """模型拒答时给的 0 分是「没判断」，不是「没价值」。"""
     from quality_filter import decide, is_refusal
