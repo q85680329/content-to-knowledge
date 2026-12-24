@@ -381,6 +381,12 @@ def classify_flags(flags: list[str], text: str = "") -> tuple[list[str], list[st
         excluded/drop 的 suspect 由重判脚本显式保护，不在此函数按四态分叉）
       · 其余（单字重复/短语循环/同一句连说/请保留原名/外文伪词流/数字漂移/
         采样投票）→ critical
+
+    【R323 职责澄清】本函数的 critical 表示「疑点等级：需留痕」，
+    **不是**「进 29-待复核卷」的闸门。隔离与否由 `drift_only_note()`
+    单点判定（数字漂移/采样投票属软标记，正文可用、留主卷打提示）。
+    两层职责分开，Q220 守卫锁定本函数对数字漂移仍判 critical，
+    不得在未经用户拍板的情况下把 SOFT_PREFIXES 并入 _ADVISORY_FLAG_RES。
     """
     critical: list[str] = []
     advisory: list[str] = []
