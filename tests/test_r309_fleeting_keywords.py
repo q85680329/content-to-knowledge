@@ -28,6 +28,7 @@ def test_dealer_index_links_sales_report():
     assert "### 经销商" in text
     assert "经销商五大痛点③：渠道不稳定" in text
     assert "销售进度表" in text
+    assert "10-知识库/00-导航/销售进度表-说明" in text
     assert "不自动改写随笔" in text
     assert "<!-- AUTO: END -->" in text
 
@@ -43,9 +44,11 @@ def test_bases_all_primary_orders_desc():
 def test_sales_workbook_relocated_with_index():
     d = bfki.VAULT / "10-知识库" / "04-工作资料" / "01-报表台账"
     assert (d / "销售进度表.xlsx").is_file()
-    idx = (d / "销售进度表.md").read_text(encoding="utf-8")
+    assert not (d / "销售进度表.md").exists()
+    idx = (bfki.VAULT / "10-知识库" / "00-导航" / "销售进度表-说明.md").read_text(
+        encoding="utf-8")
     assert "platform: wps" in idx and "档案类别: 报表台账" in idx
-    assert "[[销售进度表.xlsx]]" in idx
+    assert "[[10-知识库/04-工作资料/01-报表台账/销售进度表.xlsx]]" in idx
     assert not (bfki.VAULT / "00-收件箱" / "销售进度表.xlsx").exists()
 
 
