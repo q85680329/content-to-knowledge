@@ -1028,6 +1028,12 @@
     margin-top: 8px; flex-wrap: wrap; }
   .trend-legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px;
     vertical-align: middle; margin-right: 4px; }
+  /* R325：26 周活跃热力图（体检页低频回顾，不占 R312 主页焦点） */
+  .heatmap-svg { display: block; width: 100%; height: auto; }
+  .heatmap-legend { display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+    font-size: 11.5px; color: var(--muted); margin-top: 8px; }
+  .heatmap-legend i { display: inline-block; width: 12px; height: 12px; border-radius: 2px;
+    vertical-align: middle; margin-right: 4px; border: 1px solid var(--border); }
   /* 键盘跳转链接（R36 / a11y）：平时移出视口，Tab 聚焦时才显现，
      让键盘用户跳过顶栏动作直接到页签导航。不用 display:none（那样聚焦不到）。 */
   .skip-link {
@@ -4099,6 +4105,8 @@
     <div class="card" id="llmBox"><div class="empty">—</div></div>
     <div class="sec-title">近 30 天趋势</div>
     <div class="card" id="trendBox"><div class="empty">—</div></div>
+    <div class="sec-title">26 周活跃热力图 <span class="hint">口径：近 182 天每日新入库条目，按周（周一为始）排成 26 列 × 7 行；复用 /api/trend?days=182，零新接口</span></div>
+    <div class="card" id="heatmapBox"><div class="empty">—</div></div>
   </section>
 
   <!-- 运维（2026-12-10 扩展）：心跳 / 计划任务 / 备份 / 离库存档 -->
@@ -6648,6 +6656,58 @@ function trendSVG(rows) {
     </div>`;
 }
 
+/* R325：26 周活跃热力图（26 列=周，7 行=周一~周日，格=当日新入库条目）。
+   纯前端按日聚合，直接复用 /api/trend?days=182 的 new_items，零新接口、零写库。 */
+function heatmapSVG(rows) {
+  const byDay = {};
+  (rows || []).forEach(r => { if (r && r.day) byDay[r.day] = Number(r.new_items) || 0; });
+  const days = Object.keys(byDay).sort();
+  if (!days.length) return '<div class="empty">暂无趋势数据</div>';
+  const end = new Date(days[days.length - 1] + 'T00:00:00Z');
+  const monday = d => {
+    const x = new Date(d.getTime());
+    x.setUTCDate(x.getUTCDate() - ((x.getUTCDay() + 6) % 7));
+    return x;
+  };
+  const start = monday(end);
+  start.setUTCDate(start.getUTCDate() - 25 * 7);
+  const CELL = 20, GAP = 4, LEFT = 32, TOP = 20, W = LEFT + 26 * (CELL + GAP), H = TOP + 7 * (CELL + GAP);
+  const key = d => d.toISOString().slice(0, 10);
+  const tone = v => v <= 0 ? 'var(--bg)' : v === 1 ? 'color-mix(in srgb, var(--accent) 18%, var(--bg))'
+    : v <= 3 ? 'color-mix(in srgb, var(--accent) 38%, var(--bg))'
+    : v <= 7 ? 'color-mix(in srgb, var(--accent) 65%, var(--bg))'
+    : 'color-mix(in srgb, var(--accent) 92%, var(--bg))';
+  let cells = '', total = 0, active = 0;
+  for (let w = 0; w < 26; w++) {
+    const wk = new Date(start.getTime());
+    wk.setUTCDate(wk.getUTCDate() + w * 7);
+    if (w % 2 === 0) {
+      cells += `<text x="${LEFT + w * (CELL + GAP) + CELL / 2}" y="12" font-size="8.5"
+        fill="var(--muted)" text-anchor="middle">${wk.toISOString().slice(5, 10)}</text>`;
+    }
+    for (let d = 0; d < 7; d++) {
+      const cur = new Date(wk.getTime());
+      cur.setUTCDate(cur.getUTCDate() + d);
+      const k = key(cur), v = byDay[k] || 0;
+      total += v; if (v > 0) active++;
+      cells += `<rect x="${LEFT + w * (CELL + GAP)}" y="${TOP + d * (CELL + GAP)}"
+        width="${CELL}" height="${CELL}" rx="3" fill="${tone(v)}" stroke="var(--border)" stroke-width="0.6">
+        <title>${k}：新入库 ${v} 条</title></rect>`;
+    }
+  }
+  const wkLabel = ['一', '', '三', '', '五', '', '日'];
+  const yLabels = wkLabel.map((s, i) => s ? `<text x="0" y="${TOP + i * (CELL + GAP) + 14}"
+    font-size="9" fill="var(--muted)">${s}</text>` : '').join('');
+  return `<svg class="heatmap-svg" viewBox="0 0 ${W} ${H}" role="img"
+    aria-label="近 26 周每日新入库条目热力图">${yLabels}${cells}</svg>
+    <div class="heatmap-legend">
+      <span>少</span>
+      ${[0, 1, 2, 5, 8].map(v => `<i style="background:${tone(v)}"></i>`).join('')}
+      <span>多</span>
+      <span>26 周合计 ${num(total)} 条 · 活跃 ${num(active)} 天</span>
+    </div>`;
+}
+
 async function loadHealth() {
   // selfcheck
   const sc = $('#scBox');
@@ -6688,12 +6748,18 @@ async function loadHealth() {
   } catch (e) {
     $('#llmBox').innerHTML = `<div class="empty">用量读取失败：${esc(e.message)}</div>`;
   }
-  // trend
+  // trend + R325 26 周热力图（同接口不同 days，串行避免两个请求抢占读数）
   try {
     const j = await getJSON('/api/trend?days=30', 15000);
     $('#trendBox').innerHTML = trendSVG(j.rows || []);
   } catch (e) {
     $('#trendBox').innerHTML = `<div class="empty">趋势读取失败：${esc(e.message)}</div>`;
+  }
+  try {
+    const h = await getJSON('/api/trend?days=182', 15000);
+    $('#heatmapBox').innerHTML = heatmapSVG(h.rows || []);
+  } catch (e) {
+    $('#heatmapBox').innerHTML = `<div class="empty">热力图读取失败：${esc(e.message)}</div>`;
   }
 }
 

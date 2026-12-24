@@ -1296,8 +1296,12 @@ def selfcheck_page() -> dict:
 
 
 def trend_page(days: int = 30) -> dict:
-    """近 N 天三条曲线：人工裁定 / events / 新入库条目（按天计数）。"""
-    days = min(90, max(7, days))
+    """近 N 天三条曲线：人工裁定 / events / 新入库条目（按天计数）。
+
+    R325：上限 90 → 182（26 周 ≈ 182 天），供体检页 26 周热力图复用同一
+    只读接口；days=30 等既有调用行为不变。
+    """
+    days = min(182, max(7, days))
     with _ro_conn() as conn:
         def daily(sql: str, args: tuple = ()) -> dict[str, int]:
             return {
