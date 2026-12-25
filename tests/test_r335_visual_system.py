@@ -20,7 +20,8 @@ def _panel() -> str:
 
 def _r335() -> str:
     panel = _panel()
-    return panel.split("R335（12-25，用户选 1+2+3，先落地 1+2）", 1)[1].split("</style>", 1)[0]
+    return panel.split("R335（12-25，用户选 1+2+3，先落地 1+2）", 1)[1].split(
+        "R336（12-25）主页皮肤三选一", 1)[0]
 
 
 def test_radix_12_step_light_and_dark_tokens():
@@ -93,7 +94,7 @@ def test_scope_isolation_and_r334_layout_intact():
                  and not ln.strip().startswith(("/*", "@"))]
     for sel in selectors:
         assert "#view-today[data-cp=\"shell\"]" in sel, f"越界选择器：{sel}"
-    assert '"kpis kpis" "quick quick" "main side" "pulse pulse" "pipe pipe"' in panel
+    assert '"kpis kpis" "quick quick" "pulse pulse" "main side" "pipe pipe"' in panel
     assert "id=\"cpPulseChart\"" in panel
     assert "@media (prefers-reduced-motion: reduce)" in panel
 

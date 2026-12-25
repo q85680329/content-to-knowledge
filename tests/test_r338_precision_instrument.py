@@ -20,7 +20,7 @@ def _panel() -> str:
 
 def _r338_css() -> str:
     panel = _panel()
-    return panel.split("R338（12-25 16:12）方案 A", 1)[1].split("</style>", 1)[0]
+    return panel.split("R338（12-25 16:12）方案 A", 1)[1].split("R340（12-25 17:28）", 1)[0]
 
 
 def test_material_single_hairline_and_no_shadow():
@@ -35,7 +35,8 @@ def test_material_single_hairline_and_no_shadow():
     # R312 遗留同特异性网格块已收编，不再静默靠 CSS 顺序覆盖
     panel = _panel()
     assert "#view-today.home-grid {" not in panel, "R312 旧网格选择器应全部收编"
-    assert '"kpis kpis" "quick quick" "main side" "pulse pulse" "pipe pipe"' in css
+    # R341 起柱阵上移进首屏，主视觉顺序为 kpis→quick→pulse→main/side→pipe
+    assert '"kpis kpis" "quick quick" "pulse pulse" "main side" "pipe pipe"' in css
 
 
 def test_typography_scale_widened():
@@ -58,8 +59,9 @@ def test_accent_restraint_and_flat_chart():
     panel = _panel()
     iso = panel.split("async function loadCpPulse(dim)", 1)[1].split("async function loadCpHeat", 1)[0]
     assert "<polygon" not in iso, "柱阵须去三面伪 3D"
-    assert '<rect x="${bx}" y="${(by - h).toFixed(1)}" width="${BW}"' in iso
-    assert "柱状图" in iso and "立体柱图" not in iso
+    # R342 由等距扁平柱演进为正交 26×7 方格矩阵，仍为单面 rect + 5 档色阶
+    assert 'width="${CELL}" height="${CELL}" rx="2.5" fill="${c}"' in iso
+    assert "方格图" in iso and "立体柱图" not in iso
 
 
 def test_interaction_states_and_motion():
@@ -104,7 +106,7 @@ def test_negative_detection_injected_fault():
     broken = css.replace("--cp-r: 8px;", "--cp-r: 14px;")
     assert "--cp-r: 8px;" not in broken
     panel = _panel()
-    broken2 = panel.replace('<rect x="${bx}" y="${(by - h).toFixed(1)}"',
+    broken2 = panel.replace('width="${CELL}" height="${CELL}" rx="2.5"',
                             '<polygon points="${left}"')
-    assert '<rect x="${bx}" y="${(by - h).toFixed(1)}"' not in broken2
+    assert 'width="${CELL}" height="${CELL}" rx="2.5"' not in broken2
     assert broken != css and broken2 != panel

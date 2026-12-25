@@ -41,7 +41,8 @@ def test_sparkline_nested_in_total_kpi():
 
 def test_single_row_kpis_and_anchor_grid():
     css = _r334_css()
-    assert '"kpis kpis" "quick quick" "main side" "pulse pulse" "pipe pipe"' in css
+    # R341 起柱阵上移进首屏，注意力顺序调整为 kpis→quick→pulse→main/side→pipe
+    assert '"kpis kpis" "quick quick" "pulse pulse" "main side" "pipe pipe"' in css
     assert "grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px;" in css
     assert "#view-today[data-cp=\"shell\"] .cp-kpi .cp-spark svg { height: 34px; }" in css
     assert "#view-today[data-cp=\"shell\"] .cp-pulse-card .cp-iso { min-height: 250px; }" in css
@@ -82,7 +83,7 @@ def test_existing_ids_preserved():
 def test_negative_detection_injected_fault():
     """负向测试：把折线还原为独立顶部卡，断言必须报红。"""
     panel = _panel()
-    broken = panel.replace('"kpis kpis" "quick quick" "main side" "pulse pulse" "pipe pipe"',
-                           '"top top" "kpis kpis" "quick quick" "pulse pulse" "main side" "pipe pipe"')
-    assert '"kpis kpis" "quick quick" "main side" "pulse pulse" "pipe pipe"' not in broken
+    broken = panel.replace('"kpis kpis" "quick quick" "pulse pulse" "main side" "pipe pipe"',
+                           '"top top" "kpis kpis" "quick quick" "main side" "pulse pulse" "pipe pipe"')
+    assert '"kpis kpis" "quick quick" "pulse pulse" "main side" "pipe pipe"' not in broken
     assert broken != panel
