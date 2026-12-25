@@ -24,11 +24,17 @@ from __future__ import annotations
 
 import re
 
-# 限流特征：风控、429、too many、rate limit、稍后重试
+# 限流特征：风控、HTTP 429、too many、rate limit、稍后重试
+# 【R347】裸 "429" 会误伤正文补抓的「提升不足（现 429 字）」，故收紧到 HTTP 上下文。
 _THROTTLE_PATTERNS = (
-    "风控", "限流", "rate limit", "too many", "429", "稍后重试",
+    "风控", "限流", "rate limit", "too many",
+    "http 429", "status 429", "429 too many", "稍后重试",
     "retry later", "被限制", "访问频繁",
 )
+
+# 正文补抓的质量结论（「现 429 字」「仅 0 字」）：既不是限流也不是下载故障，
+# 属源正文可用性问题，交人工确认（unknown），不冒充可自动重试的 transient。
+_BODY_QUALITY_MARKERS = ("提升不足", "未取到有效正文")
 
 # 临时故障特征：超时、网络、连接、下载失败、崩溃
 _TRANSIENT_PATTERNS = (
@@ -67,6 +73,10 @@ def classify_failure(error: str) -> str:
     for pat in _TERMINAL_PATTERNS:
         if pat in text:
             return "terminal"
+    # 正文补抓的质量结论优先于限流/临时判据（避免「现 429 字」被当成 HTTP 429）。
+    for pat in _BODY_QUALITY_MARKERS:
+        if pat in text:
+            return "unknown"
     for pat in _THROTTLE_PATTERNS:
         if pat in text:
             return "throttled"
