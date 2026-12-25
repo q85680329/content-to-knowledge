@@ -358,6 +358,7 @@
 
   /* ── 页签 ─────────────────────────────────────────────────────────────── */
   .tabs {
+    position: relative; /* R337：作为 #moreNav 的定位祖先，浮层锚定导航右端而非整条 .side 左缘 */
     display: flex; gap: 2px; margin-top: var(--sp-2);
     border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none;
   }
@@ -2724,7 +2725,7 @@
   .more-nav[hidden] { display: none; }
 
   .more-nav {
-    position: absolute; top: calc(100% + 6px); left: 0; z-index: 60;
+    position: absolute; top: calc(100% + 6px); right: 0; z-index: 60;
     display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
     width: max-content; max-width: min(92vw, 720px);
     padding: var(--sp-3);
@@ -3471,14 +3472,8 @@
     --r312-shadow-b:     0 12px 28px -14px rgba(0, 0, 0, 0.55);
   }
 
-  /* ── ① 版面骨架：主栏 1.42 : 侧栏 1，板块呼吸统一 26px ──────────────── */
+  /* ── ① 版面骨架：R338 起网格单源收编到 #view-today[data-cp="shell"] ── */
   body[data-tab="today"] { counter-reset: r312sec; }
-  #view-today.home-grid {
-    grid-template-columns: minmax(0, 1.42fr) minmax(0, 1fr);
-    grid-template-areas: "hero hero" "quick quick" "main side" "pipe pipe";
-    gap: var(--r312-block);
-    margin-top: var(--sp-5);
-  }
   #view-today .home-col,
   #view-today .home-col .home-mod { gap: var(--r312-block); }
 
@@ -3721,14 +3716,14 @@
 
   /* ── ⑥ 响应式与无障碍降级 ───────────────────────────────────────────── */
   @media (max-width: 1140px) {
-    #view-today.home-grid { grid-template-columns: minmax(0, 1fr); }
+    #view-today[data-cp="shell"] { grid-template-columns: minmax(0, 1fr); }
     #view-today .home-hero { grid-template-columns: minmax(0, 1fr); }
     #view-today .hero-todo {
       border-left: none; border-top: 1px solid var(--r312-ink-line);
     }
   }
   @media (max-width: 720px) {
-    #view-today.home-grid { gap: var(--sp-4); }
+    #view-today[data-cp="shell"] { gap: var(--sp-4); }
     #view-today .hero-lib, #view-today .hero-todo { padding: 20px; }
     #view-today .home-col .card, #view-today .td-band { padding: 14px 16px; }
   }
@@ -3765,13 +3760,14 @@
     --cp-red:      #E05A47;
     --cp-r:        14px;
     --cp-shadow:   0 1px 2px rgba(28, 25, 23, 0.04), 0 10px 24px -18px rgba(28, 25, 23, 0.22);
-    /* R333 覆盖 R312 的 hero/quick/main/side/pipe 区域，纳入顶部折线、
-       2×2 指标卡与全宽年度脉搏 */
+    /* R334（方案 A）：面积权重与注意力顺序按 Apple HIG《Layout》
+       「Order content by relative importance」+ Bento 主格定锚重排：
+       紧凑一行指标条 → 命令条 → 主栏「今天要处理 / 待你拍板」首屏 →
+       全宽唯一大图 26×7 立体柱脉搏 → 底部流水线轨道。 */
     grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr);
     grid-template-areas:
-      "top top" "kpis kpis" "quick quick" "pulse pulse" "main side" "pipe pipe";
+      "kpis kpis" "quick quick" "main side" "pulse pulse" "pipe pipe";
   }
-  #view-today[data-cp="shell"] > .cp-pulse-top { grid-area: top; }
   #view-today[data-cp="shell"] > .cp-kpis { grid-area: kpis; }
   #view-today[data-cp="shell"] > .cp-quick { grid-area: quick; }
   #view-today[data-cp="shell"] > .cp-pulse-card { grid-area: pulse; }
@@ -3992,6 +3988,377 @@
     #view-today[data-cp="shell"] .cp-card { padding: 13px 14px; }
   }
 
+  /* ── R334（12-25，用户选方案 A）：布局哲学再校准 ──────────────────────
+     公开依据：Apple HIG《Layout》（相对重要性排序 / 渐进披露）、
+       Tufte《定量信息的视觉展示》（sparkline 应嵌在数值旁，图表垃圾最小化）、
+       Bento 面积编码（1 个主格定锚、统一 gap/圆角、DOM 顺序＝阅读顺序）、
+       NN/g 扫描模式与 Homarr「Needs attention」优先。
+     改动：折线收进「库内条目」卡作 sparkline；2×2 大卡收为一行四个紧凑
+       指标条；26×7 立体柱阵成为全页唯一主视觉大块；主栏待办上移首屏。
+     作用域仍限于 #view-today[data-cp="shell"]，DOM id 全保留。 */
+  #view-today[data-cp="shell"] {
+    --cp-fs-hero: 30px;
+    --cp-fs-card: 16px;
+    --cp-fs-body: 12.5px;
+    --cp-fs-meta: 11px;
+  }
+  #view-today[data-cp="shell"] .cp-kpis {
+    grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px;
+  }
+  #view-today[data-cp="shell"] .cp-kpi { padding: 12px 14px; }
+  #view-today[data-cp="shell"] .cp-kpi-v {
+    font-size: var(--cp-fs-hero); letter-spacing: -1px; margin: 6px 0 3px;
+  }
+  #view-today[data-cp="shell"] .cp-kpi-s {
+    font-size: var(--cp-fs-meta); min-height: 0; line-height: 1.4;
+  }
+  #view-today[data-cp="shell"] .cp-kpi-vis,
+  #view-today[data-cp="shell"] .cp-kpi-chips { margin-top: 7px; }
+  #view-today[data-cp="shell"] .cp-kpi .tier-legend { margin-top: 3px; }
+  /* 折线缩入「库内条目」卡：sparkline 服务于数值，不再独占一行 */
+  #view-today[data-cp="shell"] .cp-kpi .cp-pulse-top { margin-top: 7px; }
+  #view-today[data-cp="shell"] .cp-kpi .cp-spark svg { height: 34px; }
+  #view-today[data-cp="shell"] .cp-kpi .cp-axis {
+    font-size: 10px; margin-top: 1px; color: var(--cp-faint);
+  }
+  #view-today[data-cp="shell"] .cp-kpi .cp-toggle {
+    margin-top: 5px; padding: 2px 8px; font-size: 10.5px;
+  }
+  #view-today[data-cp="shell"] .cp-kpi .cp-table { margin-top: 6px; max-height: 160px; }
+  #view-today[data-cp="shell"] .cp-kpi .cp-table th,
+  #view-today[data-cp="shell"] .cp-kpi .cp-table td { padding: 3px 6px; }
+  /* 唯一主视觉锚点：26×7 立体柱阵，面积与字阶均高于其余卡片 */
+  #view-today[data-cp="shell"] .cp-pulse-card { padding: 20px 22px; }
+  #view-today[data-cp="shell"] .cp-pulse-card .cp-title {
+    font-size: var(--cp-fs-card); font-weight: 680;
+  }
+  #view-today[data-cp="shell"] .cp-pulse-card .cp-iso { min-height: 250px; }
+  @media (max-width: 1080px) {
+    #view-today[data-cp="shell"] .cp-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 600px) {
+    #view-today[data-cp="shell"] .cp-kpis { grid-template-columns: minmax(0, 1fr); }
+    #view-today[data-cp="shell"] .cp-pulse-card { padding: 14px 16px; }
+  }
+
+  /* ── R335（12-25，用户选 1+2+3，先落地 1+2）：视觉体系化 ───────────
+     公开依据（均已核实）：
+     - Radix Colors《Composing a palette》：12 步色阶分工（1–2 背景 /
+       3–5 交互 / 6–8 边框 / 9–10 实色 / 11–12 文本）；暖调 sand 灰配
+       blue 强调；正文用灰 12，不用蓝 12；不随意自定义破坏对比度。
+     - GitHub Primer / primer/primitives：同源明暗令牌槽、低对比表面阶梯、
+       语义状态色、resting/floating 阴影层级。
+     - Vercel Geist：数字 tabular-nums、标题负字距、shadow-as-border
+       （极轻描边阴影代替可见边框）。
+     纪律：只改 #view-today[data-cp="shell"] 的令牌与排版细节；DOM id、
+       布局网格、data-home-mod、后端与全局令牌一律不动。 */
+  #view-today[data-cp="shell"] {
+    --cp-bg:          #F1F0EF;  /* sand-3，原暖纸感保留 */
+    --cp-card:        #FFFFFF;  /* 纯白卡片，与 sand-3 页面拉开表面阶梯 */
+    --cp-well:        #F9F9F8;  /* sand-2 */
+    --cp-border:      rgba(33, 32, 28, 0.08);
+    --cp-border-2:    rgba(33, 32, 28, 0.16);
+    --cp-ink:         #21201C;  /* sand-12，正文 */
+    --cp-dim:         #63635E;  /* sand-11，次级文本 */
+    --cp-faint:       #8D8D86;  /* sand-9，弱化标签 */
+    --cp-blue:        #0D74CE;  /* blue-11，强调文本 */
+    --cp-blue-solid:  #0090FF;  /* blue-9，为白字前景设计 */
+    --cp-blue-hover:  #0588F0;  /* blue-10 */
+    --cp-orange:      #AB6400;  /* amber-11，警示文本 */
+    --cp-green:       #218358;  /* green-11，正向文本 */
+    --cp-red:         #CE2C31;  /* red-11，危险文本 */
+    /* shadow-as-border：Geist 1px 描边阴影 + Primer resting 轻阴影 */
+    --cp-shadow:       0 0 0 1px rgba(33, 32, 28, 0.06),
+                       0 1px 2px rgba(33, 32, 28, 0.03),
+                       0 10px 24px -18px rgba(33, 32, 28, 0.18);
+    --cp-shadow-hover: 0 0 0 1px rgba(33, 32, 28, 0.14),
+                       0 2px 4px rgba(33, 32, 28, 0.05),
+                       0 12px 28px -18px rgba(33, 32, 28, 0.24);
+    /* 5 档色阶单一来源：CSS 令牌 → .cp-l0..l4 与 JS cpLevels() 同源 */
+    --cp-level-0:     #E9E8E6;  /* sand-4 */
+    --cp-level-1:     #E6F4FE;  /* blue-3 */
+    --cp-level-2:     #C2E5FF;  /* blue-5 */
+    --cp-level-3:     #8EC8F6;  /* blue-7 */
+    --cp-level-4:     #0090FF;  /* blue-9 */
+    --cp-tracking-title: -0.02em;
+    --cp-tracking-hero:  -0.035em;
+    font-variant-numeric: tabular-nums;
+  }
+  .theme-dark #view-today[data-cp="shell"] {
+    --cp-bg:          #111110;  /* sand-dark-1 */
+    --cp-card:        #191918;  /* sand-dark-2 */
+    --cp-well:        #222221;  /* sand-dark-3 */
+    --cp-border:      rgba(238, 238, 236, 0.10);
+    --cp-border-2:    rgba(238, 238, 236, 0.20);
+    --cp-ink:         #EEEEEC;  /* sand-dark-12 */
+    --cp-dim:         #B5B3AD;  /* sand-dark-11 */
+    --cp-faint:       #7C7B74;  /* sand-dark-10 */
+    --cp-blue:        #70B8FF;  /* blue-dark-11 */
+    --cp-blue-solid:  #0090FF;  /* blue-dark-9 */
+    --cp-blue-hover:  #3B9EFF;  /* blue-dark-10 */
+    --cp-orange:      #FFC53D;  /* amber-9，暗色可读 */
+    --cp-green:       #5BB98B;  /* green-8 */
+    --cp-red:         #EB8E90;  /* red-8 */
+    --cp-shadow:       0 0 0 1px rgba(255, 255, 255, 0.06),
+                       0 1px 2px rgba(0, 0, 0, 0.35),
+                       0 10px 24px -16px rgba(0, 0, 0, 0.55);
+    --cp-shadow-hover: 0 0 0 1px rgba(255, 255, 255, 0.14),
+                       0 2px 4px rgba(0, 0, 0, 0.40),
+                       0 12px 28px -16px rgba(0, 0, 0, 0.60);
+    --cp-level-0:     #2A2A28;  /* sand-dark-4 */
+    --cp-level-1:     #0D2847;  /* blue-dark-3 */
+    --cp-level-2:     #004074;  /* blue-dark-5 */
+    --cp-level-3:     #205D9E;  /* blue-dark-7 */
+    --cp-level-4:     #0090FF;  /* blue-dark-9 */
+  }
+  /* 色阶令牌接入图例，与 SVG 的 cpLevels() 同源 */
+  #view-today[data-cp="shell"] .cp-l0 { background: var(--cp-level-0); }
+  #view-today[data-cp="shell"] .cp-l1 { background: var(--cp-level-1); }
+  #view-today[data-cp="shell"] .cp-l2 { background: var(--cp-level-2); }
+  #view-today[data-cp="shell"] .cp-l3 { background: var(--cp-level-3); }
+  #view-today[data-cp="shell"] .cp-l4 { background: var(--cp-level-4); }
+  /* Geist 排版与 shadow-as-border：只覆盖主页卡片 */
+  #view-today[data-cp="shell"] .cp-title { letter-spacing: var(--cp-tracking-title); }
+  #view-today[data-cp="shell"] .cp-pulse-card .cp-title { letter-spacing: -0.025em; }
+  #view-today[data-cp="shell"] .cp-kpi-v { letter-spacing: var(--cp-tracking-hero); }
+  #view-today[data-cp="shell"] .cp-card,
+  #view-today[data-cp="shell"] .home-col .card,
+  #view-today[data-cp="shell"] .td-band,
+  #view-today[data-cp="shell"] .home-pipe .pipe,
+  #view-today[data-cp="shell"] .cp-kpi {
+    border-color: transparent;
+    box-shadow: var(--cp-shadow);
+  }
+  #view-today[data-cp="shell"] .cp-kpi:hover,
+  #view-today[data-cp="shell"] .home-col .card:hover,
+  #view-today[data-cp="shell"] .td-band:hover {
+    border-color: transparent;
+    box-shadow: var(--cp-shadow-hover);
+  }
+  /* 白字实心控件用 blue-9（为白前景设计），强调文本用 blue-11 */
+  #view-today[data-cp="shell"] .cp-chip.on,
+  #view-today[data-cp="shell"] .cp-filter .cp-chip.on,
+  #view-today[data-cp="shell"] .cp-idea-send {
+    background: var(--cp-blue-solid); border-color: var(--cp-blue-solid); color: #FFFFFF;
+  }
+  #view-today[data-cp="shell"] .cp-chip.on:hover,
+  #view-today[data-cp="shell"] .cp-filter .cp-chip.on:hover {
+    background: var(--cp-blue-hover); border-color: var(--cp-blue-hover);
+  }
+  /* ── R336（12-25）主页皮肤三选一：暖沙蓝 / 冷石靛 / 鼠尾草青 ─────────
+     公开依据：Radix Colors 3.0.0 官方 12 步色阶（从 @radix-ui/colors
+     3.0.0 生成的色表核实），一套灰阶 + 一套强调色（sand+blue /
+     slate+indigo / sage+teal）；语义状态色 amber/green/red-11 跨皮肤
+     保持一致，深浅同源。默认暖沙蓝＝R335 1+2 原值，未选时零变化。
+     只覆盖 #view-today[data-cp="shell"][data-cp-skin] 局部令牌，
+     DOM id、布局网格、data-home-mod、全局令牌与后端一律不动。 */
+  /* R333 深色 .cp-l0 遗留硬编码 #2E3138 会盖过 R335 单源令牌：此处按同源钉回 */
+  .theme-dark #view-today[data-cp="shell"] .cp-l0 { background: var(--cp-level-0); }
+
+  /* ② 冷石靛：slate-3 + indigo-11/9（理性、低饱和、适合长时间扫数） */
+  #view-today[data-cp="shell"][data-cp-skin="slate"] {
+    --cp-bg:          #F0F0F3;  /* slate-3 */
+    --cp-card:        #FFFFFF;
+    --cp-well:        #F8F9FA;  /* slate-2 */
+    --cp-border:      rgba(28, 32, 36, 0.08);
+    --cp-border-2:    rgba(28, 32, 36, 0.16);
+    --cp-ink:         #1C2024;  /* slate-12 */
+    --cp-dim:         #60646C;  /* slate-11 */
+    --cp-faint:       #8B8D98;  /* slate-9 */
+    --cp-blue:        #3A5BC7;  /* indigo-11，强调文本 */
+    --cp-blue-solid:  #3E63DD;  /* indigo-9，白字实心 */
+    --cp-blue-hover:  #3358D4;  /* indigo-10 */
+    --cp-shadow:       0 0 0 1px rgba(28, 32, 36, 0.06),
+                       0 1px 2px rgba(28, 32, 36, 0.03),
+                       0 10px 24px -18px rgba(28, 32, 36, 0.18);
+    --cp-shadow-hover: 0 0 0 1px rgba(28, 32, 36, 0.14),
+                       0 2px 4px rgba(28, 32, 36, 0.05),
+                       0 12px 28px -18px rgba(28, 32, 36, 0.24);
+    --cp-level-0:     #E8E8EC;  /* slate-4 */
+    --cp-level-1:     #EDF2FE;  /* indigo-3 */
+    --cp-level-2:     #D2DEFF;  /* indigo-5 */
+    --cp-level-3:     #ABBDF9;  /* indigo-7 */
+    --cp-level-4:     #3E63DD;  /* indigo-9 */
+  }
+  .theme-dark #view-today[data-cp="shell"][data-cp-skin="slate"] {
+    --cp-bg:          #111113;  /* slate-dark-1 */
+    --cp-card:        #18191B;  /* slate-dark-2 */
+    --cp-well:        #212225;  /* slate-dark-3 */
+    --cp-border:      rgba(237, 238, 240, 0.10);
+    --cp-border-2:    rgba(237, 238, 240, 0.20);
+    --cp-ink:         #EDEEF0;  /* slate-dark-12 */
+    --cp-dim:         #B0B4BA;  /* slate-dark-11 */
+    --cp-faint:       #777B84;  /* slate-dark-10 */
+    --cp-blue:        #9EB1FF;  /* indigo-dark-11 */
+    --cp-blue-solid:  #3E63DD;  /* indigo-dark-9 */
+    --cp-blue-hover:  #5472E4;  /* indigo-dark-10 */
+    --cp-shadow:       0 0 0 1px rgba(237, 238, 240, 0.06),
+                       0 1px 2px rgba(0, 0, 0, 0.35),
+                       0 10px 24px -16px rgba(0, 0, 0, 0.55);
+    --cp-shadow-hover: 0 0 0 1px rgba(237, 238, 240, 0.14),
+                       0 2px 4px rgba(0, 0, 0, 0.40),
+                       0 12px 28px -16px rgba(0, 0, 0, 0.60);
+    --cp-level-0:     #272A2D;  /* slate-dark-4 */
+    --cp-level-1:     #182449;  /* indigo-dark-3 */
+    --cp-level-2:     #253974;  /* indigo-dark-5 */
+    --cp-level-3:     #3A4F97;  /* indigo-dark-7 */
+    --cp-level-4:     #3E63DD;  /* indigo-dark-9 */
+  }
+  /* ③ 鼠尾草青：sage-3 + teal-11/9（自然松弛、与蓝系明显区分） */
+  #view-today[data-cp="shell"][data-cp-skin="sage"] {
+    --cp-bg:          #EEF1F0;  /* sage-3 */
+    --cp-card:        #FFFFFF;
+    --cp-well:        #F7F9F8;  /* sage-2 */
+    --cp-border:      rgba(26, 33, 30, 0.08);
+    --cp-border-2:    rgba(26, 33, 30, 0.16);
+    --cp-ink:         #1A211E;  /* sage-12 */
+    --cp-dim:         #5F6563;  /* sage-11 */
+    --cp-faint:       #868E8B;  /* sage-9 */
+    --cp-blue:        #008573;  /* teal-11，强调文本 */
+    --cp-blue-solid:  #12A594;  /* teal-9，白字实心 */
+    --cp-blue-hover:  #0D9B8A;  /* teal-10 */
+    --cp-shadow:       0 0 0 1px rgba(26, 33, 30, 0.06),
+                       0 1px 2px rgba(26, 33, 30, 0.03),
+                       0 10px 24px -18px rgba(26, 33, 30, 0.18);
+    --cp-shadow-hover: 0 0 0 1px rgba(26, 33, 30, 0.14),
+                       0 2px 4px rgba(26, 33, 30, 0.05),
+                       0 12px 28px -18px rgba(26, 33, 30, 0.24);
+    --cp-level-0:     #E6E9E8;  /* sage-4 */
+    --cp-level-1:     #E0F8F3;  /* teal-3 */
+    --cp-level-2:     #B8EAE0;  /* teal-5 */
+    --cp-level-3:     #83CDC1;  /* teal-7 */
+    --cp-level-4:     #12A594;  /* teal-9 */
+  }
+  .theme-dark #view-today[data-cp="shell"][data-cp-skin="sage"] {
+    --cp-bg:          #101211;  /* sage-dark-1 */
+    --cp-card:        #171918;  /* sage-dark-2 */
+    --cp-well:        #202221;  /* sage-dark-3 */
+    --cp-border:      rgba(236, 238, 237, 0.10);
+    --cp-border-2:    rgba(236, 238, 237, 0.20);
+    --cp-ink:         #ECEEED;  /* sage-dark-12 */
+    --cp-dim:         #ADB5B2;  /* sage-dark-11 */
+    --cp-faint:       #717D79;  /* sage-dark-10 */
+    --cp-blue:        #0BD8B6;  /* teal-dark-11 */
+    --cp-blue-solid:  #12A594;  /* teal-dark-9 */
+    --cp-blue-hover:  #0EB39E;  /* teal-dark-10 */
+    --cp-shadow:       0 0 0 1px rgba(236, 238, 237, 0.06),
+                       0 1px 2px rgba(0, 0, 0, 0.35),
+                       0 10px 24px -16px rgba(0, 0, 0, 0.55);
+    --cp-shadow-hover: 0 0 0 1px rgba(236, 238, 237, 0.14),
+                       0 2px 4px rgba(0, 0, 0, 0.40),
+                       0 12px 28px -16px rgba(0, 0, 0, 0.60);
+    --cp-level-0:     #272A29;  /* sage-dark-4 */
+    --cp-level-1:     #0D2D2A;  /* teal-dark-3 */
+    --cp-level-2:     #084843;  /* teal-dark-5 */
+    --cp-level-3:     #1C6961;  /* teal-dark-7 */
+    --cp-level-4:     #12A594;  /* teal-dark-9 */
+  }
+
+  /* ── R338（12-25 16:12）方案 A：精密仪器派（Linear 2024 / Vercel Geist）─
+     公开依据（本轮联网核实）：Linear 2024「零装饰表面、色调台阶建立层级、
+       强调色每视口只出现一次、禁 >8px 圆角与卡片阴影」；Vercel Geist
+       「发丝边框、紧凑字阶」；Tufte data-ink「去伪 3D 图表」；
+       《管理后台视觉交互规范》15 条精致/粗糙分界（hover/active/focus、
+       骨架防 CLS、空态、截断 tooltip）。
+     纪律：R336 三套皮肤令牌全部保留；仅覆盖材质、字阶、交互与图表渲染；
+       作用域限 #view-today[data-cp="shell"]，DOM id / data-home-mod / 后端零改。 */
+  #view-today[data-cp="shell"] {
+    /* 网格单源：收编 R312 遗留 #view-today.home-grid，消除同特异性靠顺序覆盖 */
+    grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr);
+    grid-template-areas:
+      "kpis kpis" "quick quick" "main side" "pulse pulse" "pipe pipe";
+    gap: var(--r312-block);
+    margin-top: var(--sp-5);
+    --cp-r: 8px;                /* 14px → 8px：Linear 圆角上限 */
+    --cp-fs-hero: 34px;         /* 30 → 34，拉开与卡标题的层级 */
+    --cp-fs-card: 18px;         /* 16 → 18 */
+    --cp-fs-body: 13px;         /* 12.5 → 13 */
+    --cp-fs-meta: 11.5px;       /* 11 → 11.5 */
+    --cp-track-tight: -0.025em;
+  }
+  /* ① 材质：单层发丝边框 + 表面阶梯，去三叠阴影（可见边 + 描边影 + 柔影） */
+  #view-today[data-cp="shell"] .cp-card,
+  #view-today[data-cp="shell"] .home-col .card,
+  #view-today[data-cp="shell"] .td-band,
+  #view-today[data-cp="shell"] .home-pipe .pipe,
+  #view-today[data-cp="shell"] .cp-kpi {
+    background: var(--cp-card);
+    border: 1px solid var(--cp-border);
+    border-radius: var(--cp-r);
+    box-shadow: none;
+  }
+  #view-today[data-cp="shell"] .cp-kpi {
+    padding: 14px 16px;
+    transition: border-color .14s ease, background-color .14s ease;
+    animation: none;            /* 去卡片错峰入场，控制台不做演示动效 */
+  }
+  #view-today[data-cp="shell"] .cp-pulse-card { animation: none; }
+  #view-today[data-cp="shell"] .cp-kpi:hover,
+  #view-today[data-cp="shell"] .home-col .card:hover,
+  #view-today[data-cp="shell"] .td-band:hover {
+    transform: none; border-color: var(--cp-border-2);
+  }
+  /* ② 强调收敛：选中态去实心蓝，全页仅发送按钮一处实心强调 */
+  #view-today[data-cp="shell"] .cp-chip.on,
+  #view-today[data-cp="shell"] .cp-filter .cp-chip.on {
+    background: var(--cp-well); border-color: var(--cp-border-2);
+    color: var(--cp-blue);
+  }
+  #view-today[data-cp="shell"] .cp-idea-send {
+    border-radius: 8px;
+    transition: background-color .14s ease, opacity .14s ease;
+  }
+  #view-today[data-cp="shell"] .cp-idea-send:hover {
+    filter: none; transform: none; background: var(--cp-blue-hover);
+  }
+  #view-today[data-cp="shell"] .cp-idea-send:active { opacity: .8; }
+  /* 图表降饱和：三套皮肤自动生效，蓝不再抢正文 */
+  #view-today[data-cp="shell"] .cp-iso svg,
+  #view-today[data-cp="shell"] .cp-heat svg { filter: saturate(.68); }
+  /* ③ 字阶：标题与正文拉开，元信息不过密 */
+  #view-today[data-cp="shell"] .cp-title { font-size: 14px; font-weight: 650; }
+  #view-today[data-cp="shell"] .cp-sub,
+  #view-today[data-cp="shell"] .cp-meta { font-size: 12px; }
+  #view-today[data-cp="shell"] .cp-kpi-k { font-size: 12.5px; }
+  #view-today[data-cp="shell"] .cp-pulse-card .cp-title {
+    font-size: var(--cp-fs-card); font-weight: 650;
+    letter-spacing: var(--cp-track-tight);
+  }
+  /* 空态防 CLS：与图表等高，加载/异常时不跳动 */
+  #view-today[data-cp="shell"] .cp-iso .empty,
+  #view-today[data-cp="shell"] .cp-heat .empty {
+    min-height: 160px; display: flex; align-items: center; justify-content: center;
+  }
+  /* ④ 交互态与动效：统一 140ms 状态反馈，补 focus/active 环 */
+  #view-today[data-cp="shell"] .cp-chip,
+  #view-today[data-cp="shell"] .cp-toggle,
+  #view-today[data-cp="shell"] .cp-heat rect,
+  #view-today[data-cp="shell"] .cp-iso .cp-bar-group { transition-duration: .14s; }
+  #view-today[data-cp="shell"] .cp-chip:active,
+  #view-today[data-cp="shell"] .cp-toggle:active { opacity: .76; transform: none; }
+  #view-today[data-cp="shell"] button:focus-visible,
+  #view-today[data-cp="shell"] textarea:focus-visible,
+  #view-today[data-cp="shell"] .cp-chip:focus-visible,
+  #view-today[data-cp="shell"] .cp-toggle:focus-visible,
+  #view-today[data-cp="shell"] .qtile:focus-visible {
+    outline: 2px solid var(--cp-blue); outline-offset: 2px;
+  }
+  #view-today[data-cp="shell"] .cp-spark .cp-line {
+    animation: none; stroke-dasharray: none;   /* 去 650ms 描线 */
+  }
+  /* ⑤ 窄屏收编：置于网格单源之后，防止基础声明盖过既有断点折叠 */
+  @media (max-width: 1140px) {
+    #view-today[data-cp="shell"] {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-areas: "kpis" "quick" "main" "side" "pulse" "pipe";
+    }
+    #view-today[data-cp="shell"] .home-col-main,
+    #view-today[data-cp="shell"] .home-col-side { grid-column: 1; }
+  }
+  @media (max-width: 720px) {
+    #view-today[data-cp="shell"] { gap: var(--sp-4); }
+  }
+
 </style>
 </head>
 <body>
@@ -4091,29 +4458,19 @@
   <div class="kpis" id="kpis"></div>
 
   <!-- 今日关注（R35）：跨页签聚合待办，点条目跳回原页签处理 -->
-  <!-- R333 主页深度重构（Crisp Pulse / Tempo 视觉语言，用户 12-25 提供图片）：
-       顶部脉动折线 → 2×2 指标卡 → 主栏「年度活跃脉搏（立体等距柱）+ 今天要处理
-       + 待你拍板」/ 侧栏「随手记 + 26 周日历热力图 + 最近入库时间线 + 流水线
-       + 账号」→ 底部全宽流水线轨道。
+  <!-- R333 主页深度重构（Crisp Pulse / Tempo 视觉语言，用户 12-25 提供图片）；
+       R334 按方案 A 校准面积权重与注意力顺序：一行四个紧凑指标条（折线缩入
+       「库内条目」作 sparkline）→ 命令条 → 主栏「今天要处理 / 待你拍板」首屏
+       / 侧栏「随手记 + 26 周日历热力图 + 最近入库时间线 + 流水线 + 账号」→
+       全宽唯一主视觉锚点「26×7 立体柱脉搏」→ 底部流水线轨道。
        ⚠ 全部数字来自既有真实只读接口（/api/trend、/api/home、/api/review、
        /api/quality、/api/events、/api/progress），不造番茄钟/专注时长；
-       DOM id、data-home-mod 键、R295 模块裁剪与既有守卫全部保留。 -->
+       DOM id、data-home-mod 键、R295 模块裁剪与既有守卫全部保留；
+       DOM 顺序与 grid-template-areas 一致（WCAG 1.3.2 阅读顺序）。 -->
   <section id="view-today" role="tabpanel" class="home-grid" data-cp="shell">
 
-    <!-- ① 顶部脉动折线（借鉴 Tempo 顶部曲线：虚线均值 + 可展开表格） -->
-    <div class="cp-card cp-pulse-top">
-      <div class="cp-card-h">
-        <span class="cp-title">知识库活跃脉动</span>
-        <span class="cp-sub" id="cpAxisAvg">有记录日均</span>
-        <span class="cp-meta" id="tdUpdated">加载中…</span>
-      </div>
-      <div class="cp-spark" id="focusTrend2" aria-hidden="true"></div>
-      <div class="cp-axis"><span id="cpAxisStart">—</span><span id="cpAxisMid">—</span><span>今天</span></div>
-      <button class="cp-toggle" id="cpTableBtn" aria-expanded="false" aria-controls="cpTable">以表格查看 · <span id="cpRows">—</span> 行</button>
-      <div class="cp-table" id="cpTable" hidden></div>
-    </div>
-
-    <!-- ② 2×2 指标卡：复用既有 DOM id，不重复口径 -->
+    <!-- ① 一行四个紧凑指标条：复用既有 DOM id，不重复口径；
+         折线作 sparkline 嵌在「库内条目」内（Tufte：图表服务于数字） -->
     <div class="cp-kpis">
       <div class="cp-kpi cp-kpi-blue">
         <div class="cp-kpi-h"><span class="cp-kpi-k">库内条目</span><span class="cp-pill" id="cpActivePill">—</span></div>
@@ -4121,6 +4478,13 @@
         <div class="cp-kpi-s" id="focusSub2">本机已归档的全部收藏</div>
         <div class="cp-kpi-vis" id="platbar" aria-label="按平台统计"></div>
         <div class="cp-kpi-chips" id="focusMeta2"></div>
+        <div class="cp-pulse-top" data-cp-spark>
+          <div class="cp-sub" id="cpAxisAvg">有记录日均</div>
+          <div class="cp-spark" id="focusTrend2" aria-hidden="true"></div>
+          <div class="cp-axis"><span id="cpAxisStart">—</span><span id="cpAxisMid">—</span><span>今天</span></div>
+          <button class="cp-toggle" id="cpTableBtn" aria-expanded="false" aria-controls="cpTable">以表格查看 · <span id="cpRows">—</span> 行</button>
+          <div class="cp-table" id="cpTable" hidden></div>
+        </div>
       </div>
       <div class="cp-kpi cp-kpi-orange">
         <div class="cp-kpi-h"><span class="cp-kpi-k">今天要处理</span><span class="cp-pill" id="cpTodoPill">按处置成本</span></div>
@@ -4167,29 +4531,11 @@
       <button class="qtile" data-goto="topics">主题</button>
     </div>
 
-    <!-- ③ 年度活跃脉搏（借鉴 Tempo 立体柱状图；纯 SVG 多边形、零依赖） -->
-    <div class="cp-card cp-pulse-card">
-      <div class="cp-card-h">
-        <span class="cp-title">年度活跃脉搏</span>
-        <span class="cp-meta" id="cpPulseMeta">最近 7 天 · 加载中…</span>
-      </div>
-      <div class="cp-chips" id="cpPulseChips" role="tablist" aria-label="脉搏维度">
-        <button class="cp-chip on" data-dim="new_items" role="tab" aria-selected="true">新增入库</button>
-        <button class="cp-chip" data-dim="decisions" role="tab" aria-selected="false">人工裁定</button>
-        <button class="cp-chip" data-dim="events" role="tab" aria-selected="false">事件记录</button>
-        <span class="cp-chips-spacer"></span>
-        <span class="cp-chips-range" id="cpPulseRange">近 26 周</span>
-      </div>
-      <div class="cp-iso" id="cpPulseChart"><div class="empty">加载中…</div></div>
-      <div class="cp-legend"><span>区间外</span><span>少</span><i class="cp-l0"></i><i class="cp-l1"></i><i class="cp-l2"></i><i class="cp-l3"></i><i class="cp-l4"></i><span>多</span></div>
-      <div class="cp-pulse-foot" id="cpPulseFoot">—</div>
-    </div>
-
     <!-- 主栏：执行。每个模块包一层 .home-mod（外观设置里可单独裁剪） -->
     <div class="home-col home-col-main cp-main">
       <div class="home-mod" data-home-mod="bands">
         <div class="home-sec">今天要处理什么<span class="right" id="cpBandMeta">按处置成本排序</span></div>
-        <div class="home-hint">红＝必须人看、黄＝扫一眼、绿＝可批量处理；无底色＝机器能跑但未验收（未抽检≠没问题）。点「去处理」跳过去。</div>
+        <div class="home-hint">红＝必须人看、黄＝扫一眼、绿＝可批量处理；无底色＝机器能跑但未验收（未抽检≠没问题）。点「去处理」跳过去。 · <span id="tdUpdated">加载中…</span></div>
         <div id="tdBands" class="td-grid"><div class="empty">加载中…</div></div>
       </div>
 
@@ -4261,6 +4607,25 @@
           <div class="acct-recent" id="acRecent"></div>
         </div>
       </div>
+    </div>
+
+    <!-- ② 全宽唯一主视觉锚点：26×7 立体柱脉搏（纯 SVG 多边形、零依赖；
+         Bento 面积编码——全页仅此一块大型可视化，不与折线/大卡竞争注意力） -->
+    <div class="cp-card cp-pulse-card">
+      <div class="cp-card-h">
+        <span class="cp-title">年度活跃脉搏</span>
+        <span class="cp-meta" id="cpPulseMeta">最近 7 天 · 加载中…</span>
+      </div>
+      <div class="cp-chips" id="cpPulseChips" role="tablist" aria-label="脉搏维度">
+        <button class="cp-chip on" data-dim="new_items" role="tab" aria-selected="true">新增入库</button>
+        <button class="cp-chip" data-dim="decisions" role="tab" aria-selected="false">人工裁定</button>
+        <button class="cp-chip" data-dim="events" role="tab" aria-selected="false">事件记录</button>
+        <span class="cp-chips-spacer"></span>
+        <span class="cp-chips-range" id="cpPulseRange">近 26 周</span>
+      </div>
+      <div class="cp-iso" id="cpPulseChart"><div class="empty">加载中…</div></div>
+      <div class="cp-legend"><span>区间外</span><span>少</span><i class="cp-l0"></i><i class="cp-l1"></i><i class="cp-l2"></i><i class="cp-l3"></i><i class="cp-l4"></i><span>多</span></div>
+      <div class="cp-pulse-foot" id="cpPulseFoot">—</div>
     </div>
 
     <!-- 流水线环节轨道：横跨两栏 -->
@@ -4646,6 +5011,14 @@
         <button data-v="auto" aria-pressed="true">跟随系统</button>
         <button data-v="light" aria-pressed="false">浅色</button>
         <button data-v="dark" aria-pressed="false">深色</button>
+      </div>
+    </div>
+    <!-- R336：主页皮肤三选一（只作用于「今日关注」主页，浅深双主题同源） -->
+    <div class="ap-row"><span class="ap-lb">主页皮肤</span>
+      <div class="seg" id="apSkin">
+        <button data-v="sand" aria-pressed="true" title="Radix sand + blue（默认）">暖沙蓝</button>
+        <button data-v="slate" aria-pressed="false" title="Radix slate + indigo">冷石靛</button>
+        <button data-v="sage" aria-pressed="false" title="Radix sage + teal">鼠尾草青</button>
       </div>
     </div>
     <div class="ap-row"><span class="ap-lb">强调色</span>
@@ -5098,7 +5471,17 @@ function loadCpKpis(rows, st) {
 /* 年度活跃脉搏：26 周 × 7 天的等距立体柱阵（纯 SVG 多边形，零依赖） */
 let _cpPulseDim = 'new_items';
 const CP_DIM_LABEL = { new_items: '新增条目', decisions: '人工裁定', events: '事件记录' };
-const CP_LEVELS = ['#E8E6E1', '#CFE0FB', '#9CBEFA', '#6496F4', '#356EE4'];
+/* R335：5 档色阶单一来源 = 主页 CSS 令牌 --cp-level-0..4；
+   fallback 与浅色 Radix 12 步一致，保证脚本先于样式求值时仍有正确颜色。 */
+const CP_LEVELS_FALLBACK = ['#E9E8E6', '#E6F4FE', '#C2E5FF', '#8EC8F6', '#0090FF'];
+function cpLevels() {
+  const el = $('#view-today');
+  const cs = el ? getComputedStyle(el) : null;
+  return CP_LEVELS_FALLBACK.map((fb, i) => {
+    const v = cs ? cs.getPropertyValue('--cp-level-' + i).trim() : '';
+    return v || fb;
+  });
+}
 function cpLevel(v, max) {
   if (!v) return 0;
   const r = v / Math.max(max, 1);
@@ -5116,7 +5499,9 @@ async function loadCpPulse(dim) {
     cpSetText('#cpPulseMeta', `最近 7 天 · ${CP_DIM_LABEL[_cpPulseDim]} ${last7}`);
     cpSetText('#cpPulseRange', `近 ${Math.ceil(rows.length / 7)} 周`);
 
-    const OX = 74, OY = 28, DX = 15, DY = 4.2, BW = 11, BD = 5.5, MAXH = 62;
+    // R338（方案 A / Tufte data-ink）：去三面伪 3D，单面扁平矩形 + 5 档色阶
+    const OX = 74, OY = 28, DX = 15, DY = 4.2, BW = 11, MAXH = 80;
+    const CP = cpLevels();
     const parts = [];
     const monthSeen = new Set();
     rows.forEach((r, i) => {
@@ -5125,21 +5510,16 @@ async function loadCpPulse(dim) {
       const h = v ? 4 + (v / max) * MAXH : 1.5;
       const bx = OX + (col - row) * DX;
       const by = OY + (col + row) * DY;
-      const c = CP_LEVELS[cpLevel(v, max)];
-      const top = `${bx},${by - h} ${bx + BW / 2},${by - h - BD / 2} ${bx + BW},${by - h} ${bx + BW / 2},${by - h + BD / 2}`;
-      const left = `${bx},${by - h} ${bx + BW / 2},${by - h + BD / 2} ${bx + BW / 2},${by + BD / 2} ${bx},${by}`;
-      const right = `${bx + BW / 2},${by - h + BD / 2} ${bx + BW},${by - h} ${bx + BW},${by} ${bx + BW / 2},${by + BD / 2}`;
+      const c = CP[cpLevel(v, max)];
       parts.push(`<g class="cp-bar-group"><title>${esc(r.day)} · ${CP_DIM_LABEL[_cpPulseDim]} ${v}</title>` +
-        `<polygon points="${left}" fill="${c}" opacity=".74"/>` +
-        `<polygon points="${right}" fill="${c}" opacity=".9"/>` +
-        `<polygon points="${top}" fill="${c}"/></g>`);
+        `<rect x="${bx}" y="${(by - h).toFixed(1)}" width="${BW}" height="${h.toFixed(1)}" rx="1.5" fill="${c}"/></g>`);
       // 每月首周标月份，沿左前沿排列
       if (row === 3 && !monthSeen.has(r.day.slice(0, 7))) {
         monthSeen.add(r.day.slice(0, 7));
         parts.push(`<text x="${(bx - 16).toFixed(1)}" y="${(by + 18).toFixed(1)}" font-size="10" fill="var(--cp-faint)" text-anchor="end">${Number(r.day.slice(5, 7))}月</text>`);
       }
     });
-    box.innerHTML = `<svg viewBox="0 0 620 205" role="img" aria-label="近 26 周每日${CP_DIM_LABEL[_cpPulseDim]}立体柱图">${parts.join('')}</svg>`;
+    box.innerHTML = `<svg viewBox="0 0 620 205" role="img" aria-label="近 26 周每日${CP_DIM_LABEL[_cpPulseDim]}柱状图">${parts.join('')}</svg>`;
     const last = rows[rows.length - 1];
     if (last) {
       cpSetText('#cpPulseFoot',
@@ -5159,11 +5539,12 @@ async function loadCpHeat() {
     const vals = rows.map(r => Number(r.new_items) || 0);
     const max = Math.max(...vals, 1);
     const CELL = 11, GAP = 3, LEF = 20, TOP = 16;
+    const CP = cpLevels();
     const parts = [];
     const monthSeen = new Set();
     rows.forEach((r, i) => {
       const col = Math.floor(i / 7), row = i % 7;
-      const v = vals[i], c = CP_LEVELS[cpLevel(v, max)];
+      const v = vals[i], c = CP[cpLevel(v, max)];
       const x = LEF + col * (CELL + GAP), y = TOP + row * (CELL + GAP);
       parts.push(`<rect x="${x}" y="${y}" width="${CELL}" height="${CELL}" rx="2.2" fill="${c}"><title>${esc(r.day)} · 新增 ${v} 条</title></rect>`);
       if (row === 0 && !monthSeen.has(r.day.slice(0, 7))) {
@@ -5889,10 +6270,10 @@ async function loadToday() {
     box.innerHTML = `<div class="empty"><b>数据读取失败</b>${esc(rv.__err)}</div>`;
     return;
   }
+  // R337：#tdBands 本身已是 .td-grid，禁止再套一层——嵌套会让外层第 2 列整块空着。
   // pending 档用中性色（无 .td-band 修饰），与「确认可放行」视觉区分
-  box.innerHTML = '<div class="td-grid">' +
+  box.innerHTML =
     band(must, 'must') + band(should, 'should') + band(auto, 'auto') + band(pending, '') +
-    '</div>' +
     (total ? '' : '<div class="empty" style="padding:16px 0">当前没有待处理项</div>');
   box.querySelectorAll('[data-goto]').forEach(b =>
     b.addEventListener('click', () => switchTab(b.dataset.goto)));
@@ -8491,7 +8872,7 @@ loadPending().then(n => {
    auto 档跟随 prefers-color-scheme 并监听变化实时切换。 */
 const AP_KEY = 'kbAppearance';
 const AP = Object.assign(
-  { theme: 'auto', accent: '', density: 'cozy', motion: 'on', focus: false, glass: 'std',
+  { theme: 'auto', cpSkin: 'sand', accent: '', density: 'cozy', motion: 'on', focus: false, glass: 'std',
     homeMods: {} },
   (() => { try { return JSON.parse(localStorage.getItem(AP_KEY) || '{}'); } catch (e) { return {}; } })()
 );
@@ -8526,9 +8907,18 @@ function apThemeApply() {
     (AP.theme === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.classList.toggle('theme-dark', dark);
 }
+/* R336：主页皮肤三选一。色值全在 CSS 令牌里，JS 只挂 data-cp-skin；
+   非法值一律归到 sand（= R335 1+2 默认皮肤，避免手改 localStorage 掉进无样式状态）。 */
+const CP_SKINS = ['sand', 'slate', 'sage'];
+function apSkinApply() {
+  const skin = CP_SKINS.includes(AP.cpSkin) ? AP.cpSkin : 'sand';
+  const home = document.getElementById('view-today');
+  if (home) home.dataset.cpSkin = skin;
+}
 function apApply() {
   apThemeApply();
   apGlassApply();
+  apSkinApply();
   const root = document.documentElement;
   // 强调色同时换 --accent 与 --info：主按钮/链接/选中态一起跟着走，
   // 语义状态色（ok/warn/danger）不动。
@@ -8552,7 +8942,7 @@ apApply();
   if (!panel) return;
   const save = () => { try { localStorage.setItem(AP_KEY, JSON.stringify(AP)); } catch (e) {} };
   const syncUI = () => {
-    [['#apTheme', 'theme'], ['#apDensity', 'density'], ['#apMotion', 'motion'],
+    [['#apTheme', 'theme'], ['#apSkin', 'cpSkin'], ['#apDensity', 'density'], ['#apMotion', 'motion'],
      ['#apGlass', 'glass']].forEach(([id, k]) => {
       $$(id + ' button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === AP[k])));
     });
@@ -8579,7 +8969,7 @@ apApply();
     // Esc 关面板：与主对话框（#modal）行为一致
     if (e.key === 'Escape' && panel.classList.contains('on')) apClosePanel();
   });
-  [['#apTheme', 'theme'], ['#apDensity', 'density'], ['#apMotion', 'motion'],
+  [['#apTheme', 'theme'], ['#apSkin', 'cpSkin'], ['#apDensity', 'density'], ['#apMotion', 'motion'],
    ['#apGlass', 'glass']].forEach(([id, k]) => {
     $(id).addEventListener('click', e => {
       const b = e.target.closest('button[data-v]');
