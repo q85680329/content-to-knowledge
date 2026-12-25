@@ -83,8 +83,8 @@ def test_scope_isolation_and_dom_unchanged():
     allowed = ('#view-today[data-cp="shell"]', '#view-nightly', '.more-nav')
     for sel in scoped:
         assert sel.startswith(allowed), f"越界选择器：{sel}"
-    assert 'data-cp-skin="slate"' in _panel() and 'data-cp-skin="sage"' in _panel()
-    assert "cpSkin: 'sand'" in _panel(), "默认暖沙蓝仍为 sand"
+    assert "data-cp-skin" not in _panel(), "R343 已收敛为单套皮肤"
+    assert "--cp-bg-def: #E8E8EC;" in _panel(), "默认冷灰蓝画布单源保留"
     for ident in ("focusTotal2", "platbar", "nightlyBox", "nightlyMd", "moreNav", "btnMoreTabs"):
         assert f'id="{ident}"' in _panel()
 

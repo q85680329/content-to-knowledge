@@ -15,7 +15,8 @@ def _panel() -> str:
 
 
 def _r341_css() -> str:
-    return _panel().split("R341（12-25 17:55）方案 A 紧凑重排", 1)[1].split("</style>", 1)[0]
+    return _panel().split("R341（12-25 17:55）方案 A 紧凑重排", 1)[1].split(
+        "R343（12-25 19:05）单皮肤收敛", 1)[0]
 
 
 def test_anchor_order_moves_pulse_above_main():
@@ -47,23 +48,24 @@ def test_kpi_row_compacted_with_dual_column_first_card():
     assert '#view-today[data-cp="shell"] .cp-kpi .cp-spark svg { height: 28px; }' in css
 
 
-def test_surface_contrast_without_touching_other_skins():
+def test_surface_contrast_single_source():
     css = _r341_css()
-    default_sel = '#view-today[data-cp="shell"]:not([data-cp-skin="slate"]):not([data-cp-skin="sage"])'
+    default_sel = '#view-today[data-cp="shell"]'
     assert default_sel + " {" in css
-    assert "--cp-bg: #EAE8E4;" in css, "默认画布须拉开与纯白卡的表面阶梯"
+    assert "--cp-bg-def: #E8E8EC;" in css, "默认冷灰画布须拉开与纯白卡的表面阶梯"
+    assert "--cp-bg: var(--cp-bg-def);" in css
     assert ".theme-dark " + default_sel + " {" in css
-    assert "--cp-bg: #0D0E10;" in css
+    assert "--cp-bg-def: #111113;" in css
     # 让 --cp-bg 成为活令牌：托盘底色承载表面阶梯，卡片纯白
     assert "background: var(--cp-bg); border-radius: 12px;" in css
     assert "padding: 12px; margin: 0 -12px;" in css
     # 柱阵纵向等比压扁、宽度铺满卡片（R342 改为正交方格矩阵，仍保持 620×160 画布）
     panel = _panel()
     assert 'viewBox="0 0 620 160"' in panel
-    # slate/sage 皮肤色值不动
-    panel = _panel()
-    assert re.search(r"--cp-bg:\s+#F0F0F3;", panel)
-    assert re.search(r"--cp-bg:\s+#EEF1F0;", panel)
+    # R343 后无旧三皮肤切换；R344 除历史暖沙迁移黑名单外无暖沙/sage 专属色值
+    assert "data-cp-skin" not in panel
+    clean = panel.split("/* R344：用户否决暖沙色", 1)[0] + panel.split("if (AP.cpBg && typeof AP.cpBg === 'object') {", 1)[1]
+    assert "#EAE8E4" not in clean and "#EEF1F0" not in clean and "#F5F2EC" not in clean
 
 
 def test_scope_isolation_and_dom_unchanged():

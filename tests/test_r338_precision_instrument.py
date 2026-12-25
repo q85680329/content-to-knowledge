@@ -5,7 +5,7 @@
 Tufte data-ink（去伪 3D 图表）、《管理后台视觉交互规范》（hover /
 active / focus-visible / 骨架防 CLS）。
 
-作用域限 #view-today[data-cp="shell"]；R336 三套皮肤令牌、DOM id、
+作用域限 #view-today[data-cp="shell"]；R343 单套暖沙蓝皮肤令牌、DOM id、
 data-home-mod、后端零改。含负向注入测试。
 """
 from pathlib import Path
@@ -75,7 +75,7 @@ def test_interaction_states_and_motion():
     assert "@media (prefers-reduced-motion: reduce)" in _panel()
 
 
-def test_scope_isolation_and_three_skins_intact():
+def test_scope_isolation_and_single_skin_intact():
     panel = _panel()
     css = _r338_css()
     selectors = [ln.strip() for ln in css.splitlines()
@@ -84,10 +84,10 @@ def test_scope_isolation_and_three_skins_intact():
     assert selectors, "R338 CSS 段为空"
     for sel in selectors:
         assert '#view-today[data-cp="shell"]' in sel, f"越界选择器：{sel}"
-    # R336 三套皮肤令牌保持原样
-    for skin in ('data-cp-skin="slate"', 'data-cp-skin="sage"'):
-        assert skin in panel
-    assert "cpSkin: 'sand'" in panel, "默认暖沙蓝仍为 sand"
+    # R343 单套暖沙蓝皮肤；底色走同源 rgba 供自定义磨砂覆写
+    assert "data-cp-skin" not in panel
+    assert "background: rgba(var(--cp-card-rgb), var(--cp-card-alpha, 1));" in css
+    assert '--cp-card-rgb:    255, 255, 255;' in panel
     assert 'class="home-grid" data-cp="shell"' in panel
     for ident in ("focusTotal2", "cpPulseChart", "tdBands", "cpHeat", "cpQuickFilter"):
         assert f'id="{ident}"' in panel

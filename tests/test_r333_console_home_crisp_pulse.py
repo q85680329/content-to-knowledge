@@ -61,7 +61,9 @@ def test_single_readonly_endpoint_and_no_fake_pomodoro():
 
 def test_motion_guard_and_scope_isolation():
     panel = _panel()
-    r333 = panel.split("R333（12-25，用户授权）", 1)[1].split("</style>", 1)[0]
+    # R343 起新增自定义磨砂（backdrop-filter），终点钉在 R335 标记避免串段
+    r333 = panel.split("R333（12-25，用户授权）", 1)[1].split(
+        "R335（12-25，用户选 1+2+3，先落地 1+2）", 1)[0]
     assert "@media (prefers-reduced-motion: reduce)" in r333
     assert "animation: none !important; transition: none !important;" in r333
     # 只作用于 #view-today[data-cp="shell"]，不污染其它页与全局令牌

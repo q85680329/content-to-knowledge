@@ -1462,7 +1462,7 @@
     animation: none !important; transition: none !important;
   }
   .ap-row { display: flex; align-items: center; gap: var(--sp-3); margin-top: var(--sp-3); }
-  .ap-lb { flex: 0 0 56px; font-size: 13px; color: var(--fg-dim); }
+  .ap-lb { flex: 0 0 56px; font-size: 13px; color: var(--fg-dim); white-space: nowrap; }
   .ap-swatches { display: inline-flex; gap: 8px; }
   .ap-swatches .swatch {
     width: 26px; height: 26px; border-radius: 50%;
@@ -1471,6 +1471,21 @@
   .ap-swatches .swatch[aria-pressed="true"] {
     border-color: var(--fg); box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--fg);
   }
+  /* R343：主页自定义行（取色器 / 滑块 / 恢复默认） */
+  .ap-custom { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .ap-custom input[type="color"] {
+    width: 26px; height: 26px; padding: 0; border: 1px solid var(--border-2);
+    border-radius: 6px; background: transparent; cursor: pointer;
+  }
+  .ap-mini { padding: 4px 8px; font-size: 11.5px; }
+  .ap-range { display: inline-flex; align-items: center; gap: 8px; flex: 1; }
+  .ap-range input[type="range"] { flex: 1; max-width: 220px; accent-color: var(--accent); }
+  .ap-range .ap-val {
+    min-width: 34px; text-align: right; font-size: 12px;
+    color: var(--fg-dim); font-variant-numeric: tabular-nums;
+  }
+  /* R345：背景图片导入状态提示 */
+  .ap-hint { font-size: 11px; color: var(--fg-dim); max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* 2026-12-13 触控目标：R99 紧凑覆盖 30px→40px（≤560 断点用 .icon-btn.gear-btn 抬到 44px） */
   .gear-btn { width: 40px; height: 40px; }
   .gear-btn svg { width: 16px; height: 16px; }
@@ -4047,8 +4062,8 @@
   /* ── R335（12-25，用户选 1+2+3，先落地 1+2）：视觉体系化 ───────────
      公开依据（均已核实）：
      - Radix Colors《Composing a palette》：12 步色阶分工（1–2 背景 /
-       3–5 交互 / 6–8 边框 / 9–10 实色 / 11–12 文本）；暖调 sand 灰配
-       blue 强调；正文用灰 12，不用蓝 12；不随意自定义破坏对比度。
+       3–5 交互 / 6–8 边框 / 9–10 实色 / 11–12 文本）；冷中性 slate 灰配
+       blue 强调（R344 用户否决暖沙色）；正文用灰 12，不用蓝 12；不随意自定义破坏对比度。
      - GitHub Primer / primer/primitives：同源明暗令牌槽、低对比表面阶梯、
        语义状态色、resting/floating 阴影层级。
      - Vercel Geist：数字 tabular-nums、标题负字距、shadow-as-border
@@ -4056,14 +4071,17 @@
      纪律：只改 #view-today[data-cp="shell"] 的令牌与排版细节；DOM id、
        布局网格、data-home-mod、后端与全局令牌一律不动。 */
   #view-today[data-cp="shell"] {
-    --cp-bg:          #F1F0EF;  /* sand-3，原暖纸感保留 */
-    --cp-card:        #FFFFFF;  /* 纯白卡片，与 sand-3 页面拉开表面阶梯 */
-    --cp-well:        #F9F9F8;  /* sand-2 */
-    --cp-border:      rgba(33, 32, 28, 0.08);
-    --cp-border-2:    rgba(33, 32, 28, 0.16);
-    --cp-ink:         #21201C;  /* sand-12，正文 */
-    --cp-dim:         #63635E;  /* sand-11，次级文本 */
-    --cp-faint:       #8D8D86;  /* sand-9，弱化标签 */
+    --cp-bg:          #F0F0F3;  /* slate-3（R344 去暖沙，R341 起由 --cp-bg-def 覆盖） */
+    --cp-card:        #FFFFFF;  /* 纯白卡片，与 slate-3 页面拉开表面阶梯 */
+    --cp-card-rgb:    255, 255, 255;  /* R343 自定义磨砂的卡片底色同源 */
+    --cp-card-alpha:  1;
+    --cp-glass-blur:  0px;
+    --cp-well:        #F8F9FA;  /* slate-2 */
+    --cp-border:      rgba(28, 32, 36, 0.08);
+    --cp-border-2:    rgba(28, 32, 36, 0.16);
+    --cp-ink:         #1C2024;  /* slate-12，正文 */
+    --cp-dim:         #60646C;  /* slate-11，次级文本 */
+    --cp-faint:       #8B8D98;  /* slate-9，弱化标签 */
     --cp-blue:        #0D74CE;  /* blue-11，强调文本 */
     --cp-blue-solid:  #0090FF;  /* blue-9，为白字前景设计 */
     --cp-blue-hover:  #0588F0;  /* blue-10 */
@@ -4071,14 +4089,14 @@
     --cp-green:       #218358;  /* green-11，正向文本 */
     --cp-red:         #CE2C31;  /* red-11，危险文本 */
     /* shadow-as-border：Geist 1px 描边阴影 + Primer resting 轻阴影 */
-    --cp-shadow:       0 0 0 1px rgba(33, 32, 28, 0.06),
-                       0 1px 2px rgba(33, 32, 28, 0.03),
-                       0 10px 24px -18px rgba(33, 32, 28, 0.18);
-    --cp-shadow-hover: 0 0 0 1px rgba(33, 32, 28, 0.14),
-                       0 2px 4px rgba(33, 32, 28, 0.05),
-                       0 12px 28px -18px rgba(33, 32, 28, 0.24);
+    --cp-shadow:       0 0 0 1px rgba(28, 32, 36, 0.06),
+                       0 1px 2px rgba(28, 32, 36, 0.03),
+                       0 10px 24px -18px rgba(28, 32, 36, 0.18);
+    --cp-shadow-hover: 0 0 0 1px rgba(28, 32, 36, 0.14),
+                       0 2px 4px rgba(28, 32, 36, 0.05),
+                       0 12px 28px -18px rgba(28, 32, 36, 0.24);
     /* 5 档色阶单一来源：CSS 令牌 → .cp-l0..l4 与 JS cpLevels() 同源 */
-    --cp-level-0:     #E9E8E6;  /* sand-4 */
+    --cp-level-0:     #E8E8EC;  /* slate-4 */
     --cp-level-1:     #E6F4FE;  /* blue-3 */
     --cp-level-2:     #C2E5FF;  /* blue-5 */
     --cp-level-3:     #8EC8F6;  /* blue-7 */
@@ -4088,14 +4106,15 @@
     font-variant-numeric: tabular-nums;
   }
   .theme-dark #view-today[data-cp="shell"] {
-    --cp-bg:          #111110;  /* sand-dark-1 */
-    --cp-card:        #191918;  /* sand-dark-2 */
-    --cp-well:        #222221;  /* sand-dark-3 */
-    --cp-border:      rgba(238, 238, 236, 0.10);
-    --cp-border-2:    rgba(238, 238, 236, 0.20);
-    --cp-ink:         #EEEEEC;  /* sand-dark-12 */
-    --cp-dim:         #B5B3AD;  /* sand-dark-11 */
-    --cp-faint:       #7C7B74;  /* sand-dark-10 */
+    --cp-bg:          #111113;  /* slate-dark-1（R341 起由 --cp-bg-def 覆盖） */
+    --cp-card:        #18191B;  /* slate-dark-2 */
+    --cp-card-rgb:    24, 25, 27;
+    --cp-well:        #212225;  /* slate-dark-3 */
+    --cp-border:      rgba(237, 238, 240, 0.10);
+    --cp-border-2:    rgba(237, 238, 240, 0.20);
+    --cp-ink:         #EDEEF0;  /* slate-dark-12 */
+    --cp-dim:         #B0B4BA;  /* slate-dark-11 */
+    --cp-faint:       #777B84;  /* slate-dark-10 */
     --cp-blue:        #70B8FF;  /* blue-dark-11 */
     --cp-blue-solid:  #0090FF;  /* blue-dark-9 */
     --cp-blue-hover:  #3B9EFF;  /* blue-dark-10 */
@@ -4108,7 +4127,7 @@
     --cp-shadow-hover: 0 0 0 1px rgba(255, 255, 255, 0.14),
                        0 2px 4px rgba(0, 0, 0, 0.40),
                        0 12px 28px -16px rgba(0, 0, 0, 0.60);
-    --cp-level-0:     #2A2A28;  /* sand-dark-4 */
+    --cp-level-0:     #272A2D;  /* slate-dark-4 */
     --cp-level-1:     #0D2847;  /* blue-dark-3 */
     --cp-level-2:     #004074;  /* blue-dark-5 */
     --cp-level-3:     #205D9E;  /* blue-dark-7 */
@@ -4148,114 +4167,15 @@
   #view-today[data-cp="shell"] .cp-filter .cp-chip.on:hover {
     background: var(--cp-blue-hover); border-color: var(--cp-blue-hover);
   }
-  /* ── R336（12-25）主页皮肤三选一：暖沙蓝 / 冷石靛 / 鼠尾草青 ─────────
-     公开依据：Radix Colors 3.0.0 官方 12 步色阶（从 @radix-ui/colors
-     3.0.0 生成的色表核实），一套灰阶 + 一套强调色（sand+blue /
-     slate+indigo / sage+teal）；语义状态色 amber/green/red-11 跨皮肤
-     保持一致，深浅同源。默认暖沙蓝＝R335 1+2 原值，未选时零变化。
-     只覆盖 #view-today[data-cp="shell"][data-cp-skin] 局部令牌，
-     DOM id、布局网格、data-home-mod、全局令牌与后端一律不动。 */
+  /* ── R336（12-25）三选一 → R343（12-25 19:05）单皮肤 → R344（12-25 20:20）冷灰蓝 ──
+     R336 曾按 Radix Colors 3.0.0 12 步色阶提供三选一（sand+blue /
+     slate+indigo / sage+teal）；R343 收敛为一套皮肤并移除多皮肤切换，
+     R344 按用户否决暖沙色，把全套中性色（背景/卡片/文字/边框/阴影/
+     色阶 0 档）改为 Radix slate 冷灰，强调色仍为 blue。
+     色值只在 #view-today[data-cp="shell"] 令牌里定义，DOM id、布局网格、
+     data-home-mod、全局令牌与后端一律不动。 */
   /* R333 深色 .cp-l0 遗留硬编码 #2E3138 会盖过 R335 单源令牌：此处按同源钉回 */
   .theme-dark #view-today[data-cp="shell"] .cp-l0 { background: var(--cp-level-0); }
-
-  /* ② 冷石靛：slate-3 + indigo-11/9（理性、低饱和、适合长时间扫数） */
-  #view-today[data-cp="shell"][data-cp-skin="slate"] {
-    --cp-bg:          #F0F0F3;  /* slate-3 */
-    --cp-card:        #FFFFFF;
-    --cp-well:        #F8F9FA;  /* slate-2 */
-    --cp-border:      rgba(28, 32, 36, 0.08);
-    --cp-border-2:    rgba(28, 32, 36, 0.16);
-    --cp-ink:         #1C2024;  /* slate-12 */
-    --cp-dim:         #60646C;  /* slate-11 */
-    --cp-faint:       #8B8D98;  /* slate-9 */
-    --cp-blue:        #3A5BC7;  /* indigo-11，强调文本 */
-    --cp-blue-solid:  #3E63DD;  /* indigo-9，白字实心 */
-    --cp-blue-hover:  #3358D4;  /* indigo-10 */
-    --cp-shadow:       0 0 0 1px rgba(28, 32, 36, 0.06),
-                       0 1px 2px rgba(28, 32, 36, 0.03),
-                       0 10px 24px -18px rgba(28, 32, 36, 0.18);
-    --cp-shadow-hover: 0 0 0 1px rgba(28, 32, 36, 0.14),
-                       0 2px 4px rgba(28, 32, 36, 0.05),
-                       0 12px 28px -18px rgba(28, 32, 36, 0.24);
-    --cp-level-0:     #E8E8EC;  /* slate-4 */
-    --cp-level-1:     #EDF2FE;  /* indigo-3 */
-    --cp-level-2:     #D2DEFF;  /* indigo-5 */
-    --cp-level-3:     #ABBDF9;  /* indigo-7 */
-    --cp-level-4:     #3E63DD;  /* indigo-9 */
-  }
-  .theme-dark #view-today[data-cp="shell"][data-cp-skin="slate"] {
-    --cp-bg:          #111113;  /* slate-dark-1 */
-    --cp-card:        #18191B;  /* slate-dark-2 */
-    --cp-well:        #212225;  /* slate-dark-3 */
-    --cp-border:      rgba(237, 238, 240, 0.10);
-    --cp-border-2:    rgba(237, 238, 240, 0.20);
-    --cp-ink:         #EDEEF0;  /* slate-dark-12 */
-    --cp-dim:         #B0B4BA;  /* slate-dark-11 */
-    --cp-faint:       #777B84;  /* slate-dark-10 */
-    --cp-blue:        #9EB1FF;  /* indigo-dark-11 */
-    --cp-blue-solid:  #3E63DD;  /* indigo-dark-9 */
-    --cp-blue-hover:  #5472E4;  /* indigo-dark-10 */
-    --cp-shadow:       0 0 0 1px rgba(237, 238, 240, 0.06),
-                       0 1px 2px rgba(0, 0, 0, 0.35),
-                       0 10px 24px -16px rgba(0, 0, 0, 0.55);
-    --cp-shadow-hover: 0 0 0 1px rgba(237, 238, 240, 0.14),
-                       0 2px 4px rgba(0, 0, 0, 0.40),
-                       0 12px 28px -16px rgba(0, 0, 0, 0.60);
-    --cp-level-0:     #272A2D;  /* slate-dark-4 */
-    --cp-level-1:     #182449;  /* indigo-dark-3 */
-    --cp-level-2:     #253974;  /* indigo-dark-5 */
-    --cp-level-3:     #3A4F97;  /* indigo-dark-7 */
-    --cp-level-4:     #3E63DD;  /* indigo-dark-9 */
-  }
-  /* ③ 鼠尾草青：sage-3 + teal-11/9（自然松弛、与蓝系明显区分） */
-  #view-today[data-cp="shell"][data-cp-skin="sage"] {
-    --cp-bg:          #EEF1F0;  /* sage-3 */
-    --cp-card:        #FFFFFF;
-    --cp-well:        #F7F9F8;  /* sage-2 */
-    --cp-border:      rgba(26, 33, 30, 0.08);
-    --cp-border-2:    rgba(26, 33, 30, 0.16);
-    --cp-ink:         #1A211E;  /* sage-12 */
-    --cp-dim:         #5F6563;  /* sage-11 */
-    --cp-faint:       #868E8B;  /* sage-9 */
-    --cp-blue:        #008573;  /* teal-11，强调文本 */
-    --cp-blue-solid:  #12A594;  /* teal-9，白字实心 */
-    --cp-blue-hover:  #0D9B8A;  /* teal-10 */
-    --cp-shadow:       0 0 0 1px rgba(26, 33, 30, 0.06),
-                       0 1px 2px rgba(26, 33, 30, 0.03),
-                       0 10px 24px -18px rgba(26, 33, 30, 0.18);
-    --cp-shadow-hover: 0 0 0 1px rgba(26, 33, 30, 0.14),
-                       0 2px 4px rgba(26, 33, 30, 0.05),
-                       0 12px 28px -18px rgba(26, 33, 30, 0.24);
-    --cp-level-0:     #E6E9E8;  /* sage-4 */
-    --cp-level-1:     #E0F8F3;  /* teal-3 */
-    --cp-level-2:     #B8EAE0;  /* teal-5 */
-    --cp-level-3:     #83CDC1;  /* teal-7 */
-    --cp-level-4:     #12A594;  /* teal-9 */
-  }
-  .theme-dark #view-today[data-cp="shell"][data-cp-skin="sage"] {
-    --cp-bg:          #101211;  /* sage-dark-1 */
-    --cp-card:        #171918;  /* sage-dark-2 */
-    --cp-well:        #202221;  /* sage-dark-3 */
-    --cp-border:      rgba(236, 238, 237, 0.10);
-    --cp-border-2:    rgba(236, 238, 237, 0.20);
-    --cp-ink:         #ECEEED;  /* sage-dark-12 */
-    --cp-dim:         #ADB5B2;  /* sage-dark-11 */
-    --cp-faint:       #717D79;  /* sage-dark-10 */
-    --cp-blue:        #0BD8B6;  /* teal-dark-11 */
-    --cp-blue-solid:  #12A594;  /* teal-dark-9 */
-    --cp-blue-hover:  #0EB39E;  /* teal-dark-10 */
-    --cp-shadow:       0 0 0 1px rgba(236, 238, 237, 0.06),
-                       0 1px 2px rgba(0, 0, 0, 0.35),
-                       0 10px 24px -16px rgba(0, 0, 0, 0.55);
-    --cp-shadow-hover: 0 0 0 1px rgba(236, 238, 237, 0.14),
-                       0 2px 4px rgba(0, 0, 0, 0.40),
-                       0 12px 28px -16px rgba(0, 0, 0, 0.60);
-    --cp-level-0:     #272A29;  /* sage-dark-4 */
-    --cp-level-1:     #0D2D2A;  /* teal-dark-3 */
-    --cp-level-2:     #084843;  /* teal-dark-5 */
-    --cp-level-3:     #1C6961;  /* teal-dark-7 */
-    --cp-level-4:     #12A594;  /* teal-dark-9 */
-  }
 
   /* ── R338（12-25 16:12）方案 A：精密仪器派（Linear 2024 / Vercel Geist）─
      公开依据（本轮联网核实）：Linear 2024「零装饰表面、色调台阶建立层级、
@@ -4263,7 +4183,7 @@
        「发丝边框、紧凑字阶」；Tufte data-ink「去伪 3D 图表」；
        《管理后台视觉交互规范》15 条精致/粗糙分界（hover/active/focus、
        骨架防 CLS、空态、截断 tooltip）。
-     纪律：R336 三套皮肤令牌全部保留；仅覆盖材质、字阶、交互与图表渲染；
+     纪律：R344 单套冷灰蓝皮肤令牌保留；仅覆盖材质、字阶、交互与图表渲染；
        作用域限 #view-today[data-cp="shell"]，DOM id / data-home-mod / 后端零改。 */
   #view-today[data-cp="shell"] {
     /* 网格单源：收编 R312 遗留 #view-today.home-grid，消除同特异性靠顺序覆盖；
@@ -4286,7 +4206,7 @@
   #view-today[data-cp="shell"] .td-band,
   #view-today[data-cp="shell"] .home-pipe .pipe,
   #view-today[data-cp="shell"] .cp-kpi {
-    background: var(--cp-card);
+    background: rgba(var(--cp-card-rgb), var(--cp-card-alpha, 1));
     border: 1px solid var(--cp-border);
     border-radius: var(--cp-r);
     box-shadow: none;
@@ -4316,7 +4236,7 @@
     filter: none; transform: none; background: var(--cp-blue-hover);
   }
   #view-today[data-cp="shell"] .cp-idea-send:active { opacity: .8; }
-  /* 图表降饱和：三套皮肤自动生效，蓝不再抢正文 */
+  /* 图表降饱和：单套皮肤自动生效，蓝不再抢正文 */
   #view-today[data-cp="shell"] .cp-iso svg,
   #view-today[data-cp="shell"] .cp-heat svg { filter: saturate(.68); }
   /* ③ 字阶：标题与正文拉开，元信息不过密 */
@@ -4368,7 +4288,7 @@
      Refactoring UI（数值与标签明确主次、防止文本折行破坏对齐）、
      Apple HIG Layout（下拉浮层锚定触发控件、不遮挡常驻状态）。
      纪律：19 个 data-tab 按钮、3 个 tab-group、Q151、DOM id、
-     data-home-mod、R336 皮肤与后端零改。 */
+     data-home-mod、R343 单套皮肤与后端零改。 */
   /* ① 「更多」浮层：紧凑 2 列下拉，右缘由 JS 锚定「更多」按钮，不盖顶栏状态区 */
   .more-nav {
     display: grid;
@@ -4440,19 +4360,18 @@
        Tufte data-ink（主视觉柱图去装饰、图表服务数值）。
      改动：KPI 行 429→~220px（首卡内部双列，平台条与 sparkline 并排；
        收紧留白与字阶）；26×7 柱阵上移进首屏并压低冗余高度；
-       默认皮肤画布底色相对纯白卡再拉开一档（slate/sage 三选一皮肤不动）。
+       画布底色相对纯白卡再拉开一档（R344 冷灰蓝由 --cp-bg-def 单源提供）。
      作用域限 #view-today[data-cp="shell"]；DOM id / data-home-mod /
-     R336 皮肤令牌 / 后端零改。 */
-  #view-today[data-cp="shell"]:not([data-cp-skin="slate"]):not([data-cp-skin="sage"]) {
-    --cp-bg: #EAE8E4;  /* Radix sand-4：与 #FFFFFF 卡拉开一档 */
-  }
-  .theme-dark #view-today[data-cp="shell"]:not([data-cp-skin="slate"]):not([data-cp-skin="sage"]) {
-    --cp-bg: #0D0E10;  /* 深画布与 #1D1F24 卡拉开一档 */
-  }
+     皮肤令牌 / 后端零改。 */
   /* 让 --cp-bg 成为活令牌：托盘底色承载卡片间的表面阶梯，负 margin 抵消内缩 */
   #view-today[data-cp="shell"] {
+    --cp-bg-def: #E8E8EC;  /* Radix slate-4：与 #FFFFFF 卡拉开一档（R344 单源供 JS 读取） */
+    --cp-bg: var(--cp-bg-def);
     background: var(--cp-bg); border-radius: 12px;
     padding: 12px; margin: 0 -12px;
+  }
+  .theme-dark #view-today[data-cp="shell"] {
+    --cp-bg-def: #111113;  /* slate-dark-1：深画布与 #18191B 卡拉开一档 */
   }
   #view-today[data-cp="shell"] .cp-kpis {
     grid-template-columns: minmax(0, 1.85fr) repeat(3, minmax(0, 1fr));
@@ -4495,6 +4414,58 @@
   @media (max-width: 1080px) {
     #view-today[data-cp="shell"] .cp-kpi-blue { display: block; }
   }
+
+  /* ── R343（12-25 19:05）单皮肤收敛 + 主页自定义（背景 / 磨砂 / 圆角）──
+     公开依据：Apple HIG《Materials》（半透明材质分层，前景可读性优先）、
+       MDN backdrop-filter（blur/saturate + @supports 降级）、
+       WCAG 2.2 SC 1.4.3（正文对比度 ≥4.5:1，卡片 alpha 下限 0.68）。
+     用户决定：单套皮肤（R344 已定冷灰蓝），移除多皮肤切换；改为主页局部自定义。
+     作用域限 #view-today[data-cp="shell"]；DOM id / 布局 / data-home-mod /
+     全局材质档 / 后端一律不动。 */
+  #view-today[data-cp="shell"].cp-frost-on .cp-card,
+  #view-today[data-cp="shell"].cp-frost-on .home-col .card,
+  #view-today[data-cp="shell"].cp-frost-on .td-band,
+  #view-today[data-cp="shell"].cp-frost-on .home-pipe .pipe,
+  #view-today[data-cp="shell"].cp-frost-on .cp-kpi {
+    -webkit-backdrop-filter: blur(var(--cp-glass-blur)) saturate(1.2);
+    backdrop-filter: blur(var(--cp-glass-blur)) saturate(1.2);
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    #view-today[data-cp="shell"].cp-frost-on .cp-card,
+    #view-today[data-cp="shell"].cp-frost-on .home-col .card,
+    #view-today[data-cp="shell"].cp-frost-on .td-band,
+    #view-today[data-cp="shell"].cp-frost-on .home-pipe .pipe,
+    #view-today[data-cp="shell"].cp-frost-on .cp-kpi {
+      background: var(--cp-card);
+      -webkit-backdrop-filter: none; backdrop-filter: none;
+    }
+  }
+  @supports not (backdrop-filter: blur(1px)) {
+    #view-today[data-cp="shell"].cp-frost-on .cp-card,
+    #view-today[data-cp="shell"].cp-frost-on .home-col .card,
+    #view-today[data-cp="shell"].cp-frost-on .td-band,
+    #view-today[data-cp="shell"].cp-frost-on .home-pipe .pipe,
+    #view-today[data-cp="shell"].cp-frost-on .cp-kpi {
+      background: var(--cp-card);
+      -webkit-backdrop-filter: none; backdrop-filter: none;
+    }
+  }
+
+  /* ── R345（12-25 20:36）主页背景图片导入 ──────────────────────────
+     公开依据：MDN CSS background-image 多层语法 / FileReader /
+       HTMLCanvasElement.toDataURL / localStorage 配额；
+       Apple HIG《Materials》与 WCAG 2.2 SC 1.4.3（标题直接落在画布上，
+       图片须叠可调遮罩保前景对比度）。
+     仅主页作用域；图片以压缩 data URL 存本机浏览器，不发请求不碰服务端；
+     DOM id / 布局 / data-home-mod / 全局令牌 / 后端零改。 */
+  #view-today[data-cp="shell"].cp-bg-img-on {
+    background-image: linear-gradient(var(--cp-bg-mask), var(--cp-bg-mask)), var(--cp-bg-image);
+    background-size: cover, cover;
+    background-position: center, center;
+    background-repeat: no-repeat, no-repeat;
+  }
+  /* 快捷条默认半透明，图片背景下改实底，避免文字落在花哨图像上失效 */
+  #view-today[data-cp="shell"].cp-bg-img-on .home-quick { background: var(--cp-card); }
 
 </style>
 </head>
@@ -5150,12 +5121,45 @@
         <button data-v="dark" aria-pressed="false">深色</button>
       </div>
     </div>
-    <!-- R336：主页皮肤三选一（只作用于「今日关注」主页，浅深双主题同源） -->
-    <div class="ap-row"><span class="ap-lb">主页皮肤</span>
-      <div class="seg" id="apSkin">
-        <button data-v="sand" aria-pressed="true" title="Radix sand + blue（默认）">暖沙蓝</button>
-        <button data-v="slate" aria-pressed="false" title="Radix slate + indigo">冷石靛</button>
-        <button data-v="sage" aria-pressed="false" title="Radix sage + teal">鼠尾草青</button>
+    <!-- R343/R344：单套冷灰蓝皮肤 + 主页局部自定义（背景 / 磨砂 / 圆角）。
+         仅作用于 #view-today，按当前主题分槽存 AP.cpBg，不发请求不碰服务端。 -->
+    <div class="ap-row"><span class="ap-lb">主页背景</span>
+      <div class="ap-custom">
+        <div class="ap-swatches" id="apCpBgPresets">
+          <button class="swatch" data-v="" style="--sw:#E8E8EC" title="默认画布" aria-label="默认画布" aria-pressed="true"></button>
+          <button class="swatch" data-v="#F8F9FA" style="--sw:#F8F9FA" title="浅冷灰" aria-label="浅冷灰" aria-pressed="false"></button>
+          <button class="swatch" data-v="#E8EDF3" style="--sw:#E8EDF3" title="冷雾" aria-label="冷雾" aria-pressed="false"></button>
+          <button class="swatch" data-v="#E9F0EC" style="--sw:#E9F0EC" title="青灰" aria-label="青灰" aria-pressed="false"></button>
+        </div>
+        <input type="color" id="apCpBgColor" value="#E8E8EC" aria-label="自定义主页背景色" title="自定义主页背景色">
+        <button class="btn ghost ap-mini" id="apCpReset" title="恢复默认背景、图片、磨砂与圆角">恢复默认</button>
+      </div>
+    </div>
+    <!-- R345：导入本地图片作主页背景，压缩后存本机浏览器 localStorage，不发请求 -->
+    <div class="ap-row"><span class="ap-lb">背景图片</span>
+      <div class="ap-custom">
+        <button class="btn ghost ap-mini" id="apCpImgPick" title="导入本地 PNG / JPG / WebP / GIF 作主页背景">导入图片</button>
+        <input type="file" id="apCpImgFile" accept="image/png,image/jpeg,image/webp,image/gif" hidden aria-label="选择主页背景图片">
+        <button class="btn ghost ap-mini" id="apCpImgClear" title="移除主页背景图片">移除</button>
+        <span class="ap-hint" id="apCpImgInfo" aria-live="polite">未导入</span>
+      </div>
+    </div>
+    <div class="ap-row"><span class="ap-lb">图片遮罩</span>
+      <div class="ap-range">
+        <input type="range" id="apCpMask" min="0" max="90" step="5" value="55" aria-label="背景图片遮罩强度">
+        <span class="ap-val" id="apCpMaskVal">55%</span>
+      </div>
+    </div>
+    <div class="ap-row"><span class="ap-lb">磨砂强度</span>
+      <div class="ap-range">
+        <input type="range" id="apCpFrost" min="0" max="100" step="5" value="0" aria-label="主页卡片磨砂强度">
+        <span class="ap-val" id="apCpFrostVal">0</span>
+      </div>
+    </div>
+    <div class="ap-row"><span class="ap-lb">卡片圆角</span>
+      <div class="ap-range">
+        <input type="range" id="apCpRadius" min="0" max="16" step="1" value="8" aria-label="主页卡片圆角">
+        <span class="ap-val" id="apCpRadiusVal">8px</span>
       </div>
     </div>
     <div class="ap-row"><span class="ap-lb">强调色</span>
@@ -5615,7 +5619,7 @@ let _cpPulseDim = 'new_items';
 const CP_DIM_LABEL = { new_items: '新增条目', decisions: '人工裁定', events: '事件记录' };
 /* R335：5 档色阶单一来源 = 主页 CSS 令牌 --cp-level-0..4；
    fallback 与浅色 Radix 12 步一致，保证脚本先于样式求值时仍有正确颜色。 */
-const CP_LEVELS_FALLBACK = ['#E9E8E6', '#E6F4FE', '#C2E5FF', '#8EC8F6', '#0090FF'];
+const CP_LEVELS_FALLBACK = ['#E8E8EC', '#E6F4FE', '#C2E5FF', '#8EC8F6', '#0090FF'];
 function cpLevels() {
   const el = $('#view-today');
   const cs = el ? getComputedStyle(el) : null;
@@ -9020,10 +9024,28 @@ loadPending().then(n => {
    auto 档跟随 prefers-color-scheme 并监听变化实时切换。 */
 const AP_KEY = 'kbAppearance';
 const AP = Object.assign(
-  { theme: 'auto', cpSkin: 'sand', accent: '', density: 'cozy', motion: 'on', focus: false, glass: 'std',
+  { theme: 'auto', cpBg: { light: '', dark: '' }, cpFrost: 0, cpRadius: 8,
+    cpBgImage: '', cpBgMask: 55,
+    accent: '', density: 'cozy', motion: 'on', focus: false, glass: 'std',
     homeMods: {} },
   (() => { try { return JSON.parse(localStorage.getItem(AP_KEY) || '{}'); } catch (e) { return {}; } })()
 );
+/* R344：用户否决暖沙色。仅把历史暖沙/暖纸自定义背景值一次性回落默认冷灰，
+   不影响其它自定义色，也不拦截之后取色器的主动选择。 */
+const CP_WARM_LEGACY = new Set(['#F1F0EF', '#F9F9F8', '#E9E8E6', '#EAE8E4', '#F5F2EC',
+                                '#111110', '#191918', '#222221', '#2A2A28', '#EEEEEC',
+                                '#B5B3AD', '#171614']);
+if (AP.cpBg && typeof AP.cpBg === 'object') {
+  let cpMigrated = false;
+  for (const slot of ['light', 'dark']) {
+    if (CP_WARM_LEGACY.has(String(AP.cpBg[slot] || '').toUpperCase())) {
+      AP.cpBg[slot] = ''; cpMigrated = true;
+    }
+  }
+  if (cpMigrated) {
+    try { localStorage.setItem(AP_KEY, JSON.stringify(AP)); } catch (e) { /* 隐私模式忽略 */ }
+  }
+}
 /* R295：主页模块裁剪。被勾掉的模块在主页隐藏（只影响主页展示，
    不删功能、不动后端）。存 AP.homeMods —— 与外观设置同一个存储键，
    免得再多一个 localStorage 键（禁错清单：设置别散落各处）。 */
@@ -9055,18 +9077,113 @@ function apThemeApply() {
     (AP.theme === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.classList.toggle('theme-dark', dark);
 }
-/* R336：主页皮肤三选一。色值全在 CSS 令牌里，JS 只挂 data-cp-skin；
-   非法值一律归到 sand（= R335 1+2 默认皮肤，避免手改 localStorage 掉进无样式状态）。 */
-const CP_SKINS = ['sand', 'slate', 'sage'];
-function apSkinApply() {
-  const skin = CP_SKINS.includes(AP.cpSkin) ? AP.cpSkin : 'sand';
+/* R343/R344：单套冷灰蓝皮肤 + 主页自定义（背景 / 磨砂 / 圆角）。
+   色值默认全在 CSS 令牌里；自定义值按当前主题分槽存 AP.cpBg.light/dark，
+   仅给 #view-today 挂行内变量，非法值一律回默认（避免手改 localStorage 掉进无样式）。 */
+const CP_BG_PRESETS = {
+  light: ['', '#F8F9FA', '#E8EDF3', '#E9F0EC'],
+  dark:  ['', '#18191B', '#121820', '#121A17'],
+};
+const CP_SAFE_HEX = /^#[0-9a-fA-F]{6}$/;
+function apCpMode() {
+  return document.documentElement.classList.contains('theme-dark') ? 'dark' : 'light';
+}
+function apCpDefaultBg() {
   const home = document.getElementById('view-today');
-  if (home) home.dataset.cpSkin = skin;
+  if (!home) return '';
+  return getComputedStyle(home).getPropertyValue('--cp-bg-def').trim() || '';
+}
+/* R345：本地图片 → canvas 缩放压缩 → data URL 存 kbAppearance。
+   公开依据：MDN FileReader / HTMLCanvasElement.toDataURL / localStorage 配额；
+   仅接受位图（拒 SVG 防脚本，GIF 取首帧），WebP 优先以保留透明通道。 */
+const CP_IMG_ALLOW = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+const CP_IMG_MAX_BYTES = 12 * 1024 * 1024;
+const CP_IMG_DATA_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+function apCpImgCompress(file, maxEdge, quality) {
+  return new Promise((resolve, reject) => {
+    if (!CP_IMG_ALLOW.includes(file.type)) return reject(new Error('仅支持 PNG / JPG / WebP / GIF'));
+    if (file.size > CP_IMG_MAX_BYTES) return reject(new Error('图片超过 12MB，请压缩后再导入'));
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const edge = Math.max(img.naturalWidth, img.naturalHeight);
+      const scale = edge > maxEdge ? maxEdge / edge : 1;
+      const w = Math.max(1, Math.round(img.naturalWidth * scale));
+      const h = Math.max(1, Math.round(img.naturalHeight * scale));
+      const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+      const cx = cv.getContext('2d');
+      if (!cx) return reject(new Error('浏览器不支持 Canvas'));
+      cx.drawImage(img, 0, 0, w, h);
+      let data = cv.toDataURL('image/webp', quality);
+      if (!data.startsWith('data:image/webp')) data = cv.toDataURL('image/jpeg', quality);
+      resolve({ data, w, h });
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('图片解码失败')); };
+    img.src = url;
+  });
+}
+function apCpImgPersist(data) {
+  const prev = AP.cpBgImage || '';
+  AP.cpBgImage = data;
+  try { localStorage.setItem(AP_KEY, JSON.stringify(AP)); return true; }
+  catch (e) { AP.cpBgImage = prev; return false; }
+}
+function apCpCustomApply() {
+  const home = document.getElementById('view-today');
+  if (!home) return;
+  const mode = apCpMode();
+  const bg = (AP.cpBg && typeof AP.cpBg === 'object') ? AP.cpBg[mode] : '';
+  if (typeof bg === 'string' && CP_SAFE_HEX.test(bg)) home.style.setProperty('--cp-bg', bg);
+  else home.style.removeProperty('--cp-bg');
+  /* 磨砂 0~100：blur 0~20px，卡片 alpha 1→0.68（WCAG 对比度保护下限） */
+  const frost = Math.max(0, Math.min(100, Number(AP.cpFrost) || 0));
+  home.style.setProperty('--cp-card-alpha', String(Number((1 - frost * 0.0032).toFixed(3))));
+  home.style.setProperty('--cp-glass-blur', Math.round(frost * 0.2) + 'px');
+  home.classList.toggle('cp-frost-on', frost > 0);
+  const radius = Math.max(0, Math.min(16, Number(AP.cpRadius) || 0));
+  home.style.setProperty('--cp-r', radius + 'px');
+  /* R345：图片叠在 --cp-bg 之上，遮罩按当前主题取色（标题落在画布上须保对比度） */
+  const img = (typeof AP.cpBgImage === 'string' && CP_IMG_DATA_RE.test(AP.cpBgImage)) ? AP.cpBgImage : '';
+  if (img) {
+    const mask = Math.max(0, Math.min(90, AP.cpBgMask === undefined ? 55 : (Number(AP.cpBgMask) || 0)));
+    const rgb = mode === 'dark' ? '17, 17, 19' : '232, 232, 236';
+    home.style.setProperty('--cp-bg-image', 'url("' + img + '")');
+    home.style.setProperty('--cp-bg-mask', 'rgba(' + rgb + ', ' + (mask / 100).toFixed(2) + ')');
+    home.classList.add('cp-bg-img-on');
+  } else {
+    home.style.removeProperty('--cp-bg-image');
+    home.style.removeProperty('--cp-bg-mask');
+    home.classList.remove('cp-bg-img-on');
+  }
+}
+function apCpSyncUI() {
+  const panel = $('#apPanel');
+  if (!panel) return;
+  const mode = apCpMode();
+  const def = apCpDefaultBg() || (mode === 'dark' ? '#111113' : '#E8E8EC');
+  const bg = (AP.cpBg && typeof AP.cpBg === 'object' && typeof AP.cpBg[mode] === 'string'
+              && CP_SAFE_HEX.test(AP.cpBg[mode])) ? AP.cpBg[mode] : '';
+  $$('#apCpBgPresets .swatch').forEach((b, i) => {
+    const v = CP_BG_PRESETS[mode][i] || '';
+    b.dataset.v = v;
+    b.style.setProperty('--sw', v || def);
+    b.setAttribute('aria-pressed', String((bg || def).toLowerCase() === (v || def).toLowerCase()));
+  });
+  $('#apCpBgColor').value = bg || def;
+  const frost = Math.max(0, Math.min(100, Number(AP.cpFrost) || 0));
+  $('#apCpFrost').value = frost; $('#apCpFrostVal').textContent = String(frost);
+  const radius = Math.max(0, Math.min(16, Number(AP.cpRadius) || 0));
+  $('#apCpRadius').value = radius; $('#apCpRadiusVal').textContent = radius + 'px';
+  const mask = Math.max(0, Math.min(90, AP.cpBgMask === undefined ? 55 : (Number(AP.cpBgMask) || 0)));
+  $('#apCpMask').value = mask; $('#apCpMaskVal').textContent = mask + '%';
+  const info = $('#apCpImgInfo');
+  if (info) info.textContent = (typeof AP.cpBgImage === 'string' && CP_IMG_DATA_RE.test(AP.cpBgImage)) ? '已导入' : '未导入';
 }
 function apApply() {
   apThemeApply();
   apGlassApply();
-  apSkinApply();
+  apCpCustomApply();
   const root = document.documentElement;
   // 强调色同时换 --accent 与 --info：主按钮/链接/选中态一起跟着走，
   // 语义状态色（ok/warn/danger）不动。
@@ -9081,10 +9198,12 @@ function apApply() {
   document.body.classList.toggle('no-motion', AP.motion === 'off');
   document.body.classList.toggle('focus-mode', !!AP.focus);
   apHomeModsApply();
-  // 柱阵 SVG 颜色取自求值时的 --cp-level-*，切换主题/皮肤后须重绘（R342）
+  // 柱阵 SVG 颜色取自求值时的 --cp-level-*，切换主题/自定义背景后须重绘（R342/R343）
   if (typeof loadCpPulse === 'function') loadCpPulse();
 }
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', apThemeApply);
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+  apApply(); apCpSyncUI();
+});
 apApply();
 
 (function () {
@@ -9092,10 +9211,11 @@ apApply();
   if (!panel) return;
   const save = () => { try { localStorage.setItem(AP_KEY, JSON.stringify(AP)); } catch (e) {} };
   const syncUI = () => {
-    [['#apTheme', 'theme'], ['#apSkin', 'cpSkin'], ['#apDensity', 'density'], ['#apMotion', 'motion'],
+    [['#apTheme', 'theme'], ['#apDensity', 'density'], ['#apMotion', 'motion'],
      ['#apGlass', 'glass']].forEach(([id, k]) => {
       $$(id + ' button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === AP[k])));
     });
+    apCpSyncUI();
     $$('#apAccent .swatch').forEach(b =>
       b.setAttribute('aria-pressed', String((b.dataset.v || '') === (AP.accent || ''))));
     // R295：主页模块勾选态回显（与实际显示状态一致）
@@ -9119,7 +9239,7 @@ apApply();
     // Esc 关面板：与主对话框（#modal）行为一致
     if (e.key === 'Escape' && panel.classList.contains('on')) apClosePanel();
   });
-  [['#apTheme', 'theme'], ['#apSkin', 'cpSkin'], ['#apDensity', 'density'], ['#apMotion', 'motion'],
+  [['#apTheme', 'theme'], ['#apDensity', 'density'], ['#apMotion', 'motion'],
    ['#apGlass', 'glass']].forEach(([id, k]) => {
     $(id).addEventListener('click', e => {
       const b = e.target.closest('button[data-v]');
@@ -9132,6 +9252,68 @@ apApply();
     const b = e.target.closest('.swatch');
     if (!b) return;
     AP.accent = b.dataset.v || '';
+    save(); apApply(); syncUI();
+  });
+  // R343：主页自定义（背景预设 / 自由取色 / 磨砂强度 / 圆角 / 恢复默认）。
+  // 只改 #view-today 的局部变量，按当前主题分槽存储，不动全局材质档。
+  $('#apCpBgPresets').addEventListener('click', e => {
+    const b = e.target.closest('.swatch');
+    if (!b) return;
+    const mode = apCpMode();
+    if (!AP.cpBg || typeof AP.cpBg !== 'object') AP.cpBg = { light: '', dark: '' };
+    AP.cpBg[mode] = b.dataset.v || '';
+    save(); apApply(); syncUI();
+  });
+  $('#apCpBgColor').addEventListener('input', e => {
+    const v = e.target.value;
+    if (!CP_SAFE_HEX.test(v || '')) return;
+    const mode = apCpMode();
+    if (!AP.cpBg || typeof AP.cpBg !== 'object') AP.cpBg = { light: '', dark: '' };
+    AP.cpBg[mode] = v;
+    save(); apApply();
+    $$('#apCpBgPresets .swatch').forEach(b => b.setAttribute('aria-pressed', 'false'));
+  });
+  $('#apCpFrost').addEventListener('input', e => {
+    AP.cpFrost = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+    save(); apApply(); syncUI();
+  });
+  $('#apCpRadius').addEventListener('input', e => {
+    AP.cpRadius = Math.max(0, Math.min(16, Number(e.target.value) || 0));
+    save(); apApply(); syncUI();
+  });
+  $('#apCpReset').addEventListener('click', () => {
+    AP.cpBg = { light: '', dark: '' }; AP.cpFrost = 0; AP.cpRadius = 8;
+    AP.cpBgImage = ''; AP.cpBgMask = 55;  // R345：连同背景图片与遮罩一并恢复默认
+    const info = $('#apCpImgInfo'); if (info) info.textContent = '未导入';
+    save(); apApply(); syncUI();
+  });
+  // R345：本地图片导入。读文件 → 压缩 → 存浏览器；配额不足自动降采样重试。
+  $('#apCpImgPick').addEventListener('click', () => $('#apCpImgFile').click());
+  $('#apCpImgFile').addEventListener('change', async e => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    const info = $('#apCpImgInfo');
+    info.textContent = '处理中…';
+    try {
+      let r = await apCpImgCompress(f, 1600, 0.82);
+      if (!apCpImgPersist(r.data)) {
+        r = await apCpImgCompress(f, 960, 0.65);
+        if (!apCpImgPersist(r.data)) { info.textContent = '本地存储空间不足，请换更小图片'; return; }
+      }
+      apApply(); syncUI();
+      info.textContent = '已导入 · ' + f.name + ' (' + r.w + '×' + r.h + ')';
+    } catch (err) {
+      info.textContent = err && err.message ? err.message : '导入失败';
+    }
+  });
+  $('#apCpImgClear').addEventListener('click', () => {
+    AP.cpBgImage = '';
+    const info = $('#apCpImgInfo'); if (info) info.textContent = '未导入';
+    save(); apApply(); syncUI();
+  });
+  $('#apCpMask').addEventListener('input', e => {
+    AP.cpBgMask = Math.max(0, Math.min(90, Number(e.target.value) || 0));
     save(); apApply(); syncUI();
   });
   // R295：主页模块裁剪。点一下切换「显示/隐藏」，

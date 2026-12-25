@@ -1,8 +1,8 @@
 """R335（1+2）主页视觉体系化守卫。
 
 公开依据：
-- Radix Colors《Composing a palette》：12 步色阶（sand 灰 + blue 强调 +
-  语义 11 步），正文用灰 12；明暗同源令牌槽。
+- Radix Colors《Composing a palette》：12 步色阶（slate 冷灰 + blue 强调 +
+  语义 11 步），正文用灰 12；明暗同源令牌槽。R344 按用户决定去暖沙色。
 - GitHub Primer / primer/primitives：表面阶梯、低对比发丝边、语义状态色。
 - Vercel Geist：tabular-nums、标题负字距、shadow-as-border。
 
@@ -21,20 +21,20 @@ def _panel() -> str:
 def _r335() -> str:
     panel = _panel()
     return panel.split("R335（12-25，用户选 1+2+3，先落地 1+2）", 1)[1].split(
-        "R336（12-25）主页皮肤三选一", 1)[0]
+        "R336（12-25）三选一", 1)[0]
 
 
 def test_radix_12_step_light_and_dark_tokens():
     css = _r335()
     light = css.split(".theme-dark #view-today[data-cp=\"shell\"] {", 1)[0]
     dark = css.split(".theme-dark #view-today[data-cp=\"shell\"] {", 1)[1].split("}", 1)[0]
-    # Radix sand-3 / sand-12 / blue-11 / blue-9 / amber-11 / green-11 / red-11（已核实官方色值）
+    # Radix slate-3 / slate-12 / blue-11 / blue-9 / amber-11 / green-11 / red-11（已核实官方色值）
     for token, value in (
-        ("--cp-bg:", "#F1F0EF"),          # sand-3
-        ("--cp-well:", "#F9F9F8"),        # sand-2
-        ("--cp-ink:", "#21201C"),         # sand-12
-        ("--cp-dim:", "#63635E"),         # sand-11
-        ("--cp-faint:", "#8D8D86"),       # sand-9
+        ("--cp-bg:", "#F0F0F3"),          # slate-3
+        ("--cp-well:", "#F8F9FA"),        # slate-2
+        ("--cp-ink:", "#1C2024"),         # slate-12
+        ("--cp-dim:", "#60646C"),         # slate-11
+        ("--cp-faint:", "#8B8D98"),       # slate-9
         ("--cp-blue:", "#0D74CE"),        # blue-11
         ("--cp-blue-solid:", "#0090FF"),  # blue-9
         ("--cp-orange:", "#AB6400"),      # amber-11
@@ -45,12 +45,12 @@ def test_radix_12_step_light_and_dark_tokens():
             f"浅色令牌缺失或与 Radix 不符：{token}"
     # 暗色同源槽位必须整套给出，不能只覆盖背景和文字
     for token, value in (
-        ("--cp-bg:", "#111110"),          # sand-dark-1
-        ("--cp-card:", "#191918"),        # sand-dark-2
-        ("--cp-ink:", "#EEEEEC"),         # sand-dark-12
-        ("--cp-dim:", "#B5B3AD"),         # sand-dark-11
+        ("--cp-bg:", "#111113"),          # slate-dark-1
+        ("--cp-card:", "#18191B"),        # slate-dark-2
+        ("--cp-ink:", "#EDEEF0"),         # slate-dark-12
+        ("--cp-dim:", "#B0B4BA"),         # slate-dark-11
         ("--cp-blue:", "#70B8FF"),        # blue-dark-11
-        ("--cp-level-0:", "#2A2A28"),     # sand-dark-4
+        ("--cp-level-0:", "#272A2D"),     # slate-dark-4
         ("--cp-level-4:", "#0090FF"),     # blue-dark-9
     ):
         assert re.search(rf"{re.escape(token)}\s+{re.escape(value)}", dark), \
@@ -60,10 +60,10 @@ def test_radix_12_step_light_and_dark_tokens():
 def test_five_level_palette_single_source():
     panel = _panel()
     css = _r335()
-    for i, hexv in enumerate(("#E9E8E6", "#E6F4FE", "#C2E5FF", "#8EC8F6", "#0090FF")):
+    for i, hexv in enumerate(("#E8E8EC", "#E6F4FE", "#C2E5FF", "#8EC8F6", "#0090FF")):
         assert re.search(rf"--cp-level-{i}:\s+{hexv}", css)
         assert f".cp-l{i} {{ background: var(--cp-level-{i}); }}" in css
-    assert "const CP_LEVELS_FALLBACK = ['#E9E8E6', '#E6F4FE', '#C2E5FF', '#8EC8F6', '#0090FF'];" in panel
+    assert "const CP_LEVELS_FALLBACK = ['#E8E8EC', '#E6F4FE', '#C2E5FF', '#8EC8F6', '#0090FF'];" in panel
     assert "function cpLevels()" in panel
     assert "cs.getPropertyValue('--cp-level-' + i)" in panel
     # 旧硬编码色阶已收拢，不再出现第二套色值来源
@@ -78,7 +78,7 @@ def test_geist_typography_and_shadow_as_border():
     assert "font-variant-numeric: tabular-nums;" in css
     assert "--cp-tracking-title: -0.02em;" in css
     assert "--cp-tracking-hero:  -0.035em;" in css
-    assert "0 0 0 1px rgba(33, 32, 28, 0.06)" in css
+    assert "0 0 0 1px rgba(28, 32, 36, 0.06)" in css
     assert "border-color: transparent;" in css
     assert "--cp-shadow-hover:" in css
     # 实心控件用为白字设计的 blue-9，而非 blue-11
