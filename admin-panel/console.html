@@ -4453,11 +4453,12 @@
 
   /* ── R345（12-25 20:36）主页背景图片导入 ──────────────────────────
      公开依据：MDN CSS background-image 多层语法 / FileReader /
-       HTMLCanvasElement.toDataURL / localStorage 配额；
+       HTMLCanvasElement.toDataURL / IndexedDB API / Web Storage 配额 /
+       navigator.storage.persist；
        Apple HIG《Materials》与 WCAG 2.2 SC 1.4.3（标题直接落在画布上，
        图片须叠可调遮罩保前景对比度）。
-     仅主页作用域；图片以压缩 data URL 存本机浏览器，不发请求不碰服务端；
-     DOM id / 布局 / data-home-mod / 全局令牌 / 后端零改。 */
+     仅主页作用域；R348 起图片 Blob 存 IndexedDB（localStorage 只留引用键），
+     不发请求不碰服务端；DOM id / 布局 / data-home-mod / 全局令牌 / 后端零改。 */
   #view-today[data-cp="shell"].cp-bg-img-on {
     background-image: linear-gradient(var(--cp-bg-mask), var(--cp-bg-mask)), var(--cp-bg-image);
     background-size: cover, cover;
@@ -5135,7 +5136,7 @@
         <button class="btn ghost ap-mini" id="apCpReset" title="恢复默认背景、图片、磨砂与圆角">恢复默认</button>
       </div>
     </div>
-    <!-- R345：导入本地图片作主页背景，压缩后存本机浏览器 localStorage，不发请求 -->
+    <!-- R345/R348：导入本地图片作主页背景，压缩后 Blob 存本机 IndexedDB，不发请求 -->
     <div class="ap-row"><span class="ap-lb">背景图片</span>
       <div class="ap-custom">
         <button class="btn ghost ap-mini" id="apCpImgPick" title="导入本地 PNG / JPG / WebP / GIF 作主页背景">导入图片</button>
@@ -9025,11 +9026,14 @@ loadPending().then(n => {
 const AP_KEY = 'kbAppearance';
 const AP = Object.assign(
   { theme: 'auto', cpBg: { light: '', dark: '' }, cpFrost: 0, cpRadius: 8,
-    cpBgImage: '', cpBgMask: 55,
+    cpBgImage: '', cpBgImageRef: '', cpBgMask: 55,
     accent: '', density: 'cozy', motion: 'on', focus: false, glass: 'std',
     homeMods: {} },
   (() => { try { return JSON.parse(localStorage.getItem(AP_KEY) || '{}'); } catch (e) { return {}; } })()
 );
+function apAppearanceSave() {
+  try { localStorage.setItem(AP_KEY, JSON.stringify(AP)); } catch (e) { /* 隐私模式忽略 */ }
+}
 /* R344：用户否决暖沙色。仅把历史暖沙/暖纸自定义背景值一次性回落默认冷灰，
    不影响其它自定义色，也不拦截之后取色器的主动选择。 */
 const CP_WARM_LEGACY = new Set(['#F1F0EF', '#F9F9F8', '#E9E8E6', '#EAE8E4', '#F5F2EC',
@@ -9123,11 +9127,136 @@ function apCpImgCompress(file, maxEdge, quality) {
     img.src = url;
   });
 }
-function apCpImgPersist(data) {
-  const prev = AP.cpBgImage || '';
-  AP.cpBgImage = data;
-  try { localStorage.setItem(AP_KEY, JSON.stringify(AP)); return true; }
-  catch (e) { AP.cpBgImage = prev; return false; }
+/* R348：图片 Blob 存 IndexedDB，localStorage 只留引用键（MDN Web Storage
+   每源 ~5MiB 配额、超限时 JSON 全量写入会把整个设置键撑爆）；
+   隐私模式/禁用 IDB 时回退旧 localStorage data URL 路径，功能不倒退。 */
+const CP_IMG_DB = 'kb-appearance-images';
+const CP_IMG_STORE = 'bg';
+const CP_IMG_KEY = 'cpBgImage';
+let CP_BG_OBJECT_URL = '';
+let CP_BG_CURRENT = '';
+let CP_BG_SEQ = 0;
+function apCpIdbOpen() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) return reject(new Error('IndexedDB 不可用'));
+    let req;
+    try { req = indexedDB.open(CP_IMG_DB, 1); } catch (e) { return reject(e); }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(CP_IMG_STORE)) db.createObjectStore(CP_IMG_STORE);
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('IndexedDB 打开失败'));
+  });
+}
+function apCpIdbPut(blob) {
+  return apCpIdbOpen().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(CP_IMG_STORE, 'readwrite');
+    tx.objectStore(CP_IMG_STORE).put(blob, CP_IMG_KEY);
+    tx.oncomplete = () => { db.close(); resolve(true); };
+    tx.onerror = () => { db.close(); reject(tx.error || new Error('写入失败')); };
+    tx.onabort = () => { db.close(); reject(tx.error || new Error('写入中止')); };
+  }));
+}
+function apCpIdbGet() {
+  return apCpIdbOpen().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(CP_IMG_STORE, 'readonly');
+    const r = tx.objectStore(CP_IMG_STORE).get(CP_IMG_KEY);
+    r.onsuccess = () => { db.close(); resolve(r.result || null); };
+    r.onerror = () => { db.close(); reject(r.error || new Error('读取失败')); };
+  }));
+}
+function apCpIdbDel() {
+  return apCpIdbOpen().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(CP_IMG_STORE, 'readwrite');
+    tx.objectStore(CP_IMG_STORE).delete(CP_IMG_KEY);
+    tx.oncomplete = () => { db.close(); resolve(true); };
+    tx.onerror = () => { db.close(); reject(tx.error || new Error('删除失败')); };
+  })).catch(() => false);
+}
+function apCpDataToBlob(data) {
+  const m = /^data:([^;]+);base64,(.+)$/.exec(data || '');
+  if (!m) return null;
+  const bin = atob(m[2]);
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return new Blob([u8], { type: m[1] });
+}
+function apCpBlobToUrl(blob) {
+  if (CP_BG_OBJECT_URL) URL.revokeObjectURL(CP_BG_OBJECT_URL);
+  CP_BG_OBJECT_URL = blob ? URL.createObjectURL(blob) : '';
+  CP_BG_CURRENT = CP_BG_OBJECT_URL;
+  return CP_BG_CURRENT;
+}
+function apCpImgClearSync() {
+  AP.cpBgImage = ''; AP.cpBgImageRef = '';
+  CP_BG_SEQ++;
+  if (CP_BG_OBJECT_URL) URL.revokeObjectURL(CP_BG_OBJECT_URL);
+  CP_BG_OBJECT_URL = ''; CP_BG_CURRENT = '';
+  apCpIdbDel();
+}
+async function apCpImgPersist(data) {
+  const blob = apCpDataToBlob(data);
+  if (!blob) return false;
+  const seq = ++CP_BG_SEQ;
+  const prevData = AP.cpBgImage || '';
+  const prevRef = AP.cpBgImageRef || '';
+  try {
+    await apCpIdbPut(blob);
+    if (seq !== CP_BG_SEQ) return false;
+    /* MDN navigator.storage.persist()：请求持久化配额，失败不影响本次使用 */
+    if (navigator.storage && typeof navigator.storage.persist === 'function') {
+      navigator.storage.persist().catch(() => {});
+    }
+    AP.cpBgImageRef = CP_IMG_KEY; AP.cpBgImage = '';
+    apAppearanceSave();
+    apCpBlobToUrl(blob);
+    return true;
+  } catch (e) {
+    /* 回退 localStorage 旧路径；仍失败则触发降采样重试 */
+    AP.cpBgImageRef = ''; AP.cpBgImage = data;
+    if (CP_BG_OBJECT_URL) URL.revokeObjectURL(CP_BG_OBJECT_URL);
+    CP_BG_OBJECT_URL = ''; CP_BG_CURRENT = '';
+    try {
+      localStorage.setItem(AP_KEY, JSON.stringify(AP));
+      return true;
+    } catch (err) {
+      AP.cpBgImageRef = prevRef; AP.cpBgImage = prevData;
+      return false;
+    }
+  }
+}
+async function apCpImgRestore() {
+  const seq = ++CP_BG_SEQ;
+  const legacy = (typeof AP.cpBgImage === 'string' && CP_IMG_DATA_RE.test(AP.cpBgImage))
+    ? AP.cpBgImage : '';
+  if (legacy) {
+    const blob = apCpDataToBlob(legacy);
+    if (blob) {
+      try {
+        await apCpIdbPut(blob);
+        if (seq !== CP_BG_SEQ) return;
+        AP.cpBgImageRef = CP_IMG_KEY; AP.cpBgImage = '';
+        apAppearanceSave();
+        apCpBlobToUrl(blob);
+        apApply(); if (typeof apCpSyncUI === 'function') apCpSyncUI();
+        return;
+      } catch (e) { /* IDB 不可用：保留 localStorage 旧路径 */ }
+    }
+  }
+  if (AP.cpBgImageRef === CP_IMG_KEY) {
+    try {
+      const blob = await apCpIdbGet();
+      if (seq !== CP_BG_SEQ) return;
+      if (blob) {
+        apCpBlobToUrl(blob);
+        apApply(); if (typeof apCpSyncUI === 'function') apCpSyncUI();
+      } else {
+        AP.cpBgImageRef = ''; apAppearanceSave();
+        apApply(); if (typeof apCpSyncUI === 'function') apCpSyncUI();
+      }
+    } catch (e) { /* IDB 不可用：维持当前无图/旧图状态 */ }
+  }
 }
 function apCpCustomApply() {
   const home = document.getElementById('view-today');
@@ -9143,8 +9272,10 @@ function apCpCustomApply() {
   home.classList.toggle('cp-frost-on', frost > 0);
   const radius = Math.max(0, Math.min(16, Number(AP.cpRadius) || 0));
   home.style.setProperty('--cp-r', radius + 'px');
-  /* R345：图片叠在 --cp-bg 之上，遮罩按当前主题取色（标题落在画布上须保对比度） */
-  const img = (typeof AP.cpBgImage === 'string' && CP_IMG_DATA_RE.test(AP.cpBgImage)) ? AP.cpBgImage : '';
+  /* R345/R348：图片叠在 --cp-bg 之上，遮罩按当前主题取色（标题落在画布上须保对比度）；
+     R348 优先用 IndexedDB Blob 的 object URL，旧 data URL 仅作迁移/回退兜底 */
+  const img = CP_BG_CURRENT ||
+    ((typeof AP.cpBgImage === 'string' && CP_IMG_DATA_RE.test(AP.cpBgImage)) ? AP.cpBgImage : '');
   if (img) {
     const mask = Math.max(0, Math.min(90, AP.cpBgMask === undefined ? 55 : (Number(AP.cpBgMask) || 0)));
     const rgb = mode === 'dark' ? '17, 17, 19' : '232, 232, 236';
@@ -9178,7 +9309,9 @@ function apCpSyncUI() {
   const mask = Math.max(0, Math.min(90, AP.cpBgMask === undefined ? 55 : (Number(AP.cpBgMask) || 0)));
   $('#apCpMask').value = mask; $('#apCpMaskVal').textContent = mask + '%';
   const info = $('#apCpImgInfo');
-  if (info) info.textContent = (typeof AP.cpBgImage === 'string' && CP_IMG_DATA_RE.test(AP.cpBgImage)) ? '已导入' : '未导入';
+  const hasImg = !!CP_BG_CURRENT ||
+    (typeof AP.cpBgImage === 'string' && CP_IMG_DATA_RE.test(AP.cpBgImage));
+  if (info) info.textContent = hasImg ? '已导入' : '未导入';
 }
 function apApply() {
   apThemeApply();
@@ -9205,11 +9338,12 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
   apApply(); apCpSyncUI();
 });
 apApply();
+apCpImgRestore();  // R348：异步从 IndexedDB 恢复背景图，并迁移旧 localStorage data URL
 
 (function () {
   const panel = $('#apPanel');
   if (!panel) return;
-  const save = () => { try { localStorage.setItem(AP_KEY, JSON.stringify(AP)); } catch (e) {} };
+  const save = apAppearanceSave;
   const syncUI = () => {
     [['#apTheme', 'theme'], ['#apDensity', 'density'], ['#apMotion', 'motion'],
      ['#apGlass', 'glass']].forEach(([id, k]) => {
@@ -9283,11 +9417,11 @@ apApply();
   });
   $('#apCpReset').addEventListener('click', () => {
     AP.cpBg = { light: '', dark: '' }; AP.cpFrost = 0; AP.cpRadius = 8;
-    AP.cpBgImage = ''; AP.cpBgMask = 55;  // R345：连同背景图片与遮罩一并恢复默认
+    AP.cpBgMask = 55; apCpImgClearSync();  // R345/R348：连同背景图片与遮罩一并恢复默认
     const info = $('#apCpImgInfo'); if (info) info.textContent = '未导入';
     save(); apApply(); syncUI();
   });
-  // R345：本地图片导入。读文件 → 压缩 → 存浏览器；配额不足自动降采样重试。
+  // R345/R348：本地图片导入。读文件 → 压缩 → Blob 存 IndexedDB；存储失败自动降采样重试。
   $('#apCpImgPick').addEventListener('click', () => $('#apCpImgFile').click());
   $('#apCpImgFile').addEventListener('change', async e => {
     const f = e.target.files && e.target.files[0];
@@ -9297,9 +9431,9 @@ apApply();
     info.textContent = '处理中…';
     try {
       let r = await apCpImgCompress(f, 1600, 0.82);
-      if (!apCpImgPersist(r.data)) {
+      if (!await apCpImgPersist(r.data)) {
         r = await apCpImgCompress(f, 960, 0.65);
-        if (!apCpImgPersist(r.data)) { info.textContent = '本地存储空间不足，请换更小图片'; return; }
+        if (!await apCpImgPersist(r.data)) { info.textContent = '本地存储空间不足，请换更小图片'; return; }
       }
       apApply(); syncUI();
       info.textContent = '已导入 · ' + f.name + ' (' + r.w + '×' + r.h + ')';
@@ -9308,7 +9442,7 @@ apApply();
     }
   });
   $('#apCpImgClear').addEventListener('click', () => {
-    AP.cpBgImage = '';
+    apCpImgClearSync();
     const info = $('#apCpImgInfo'); if (info) info.textContent = '未导入';
     save(); apApply(); syncUI();
   });

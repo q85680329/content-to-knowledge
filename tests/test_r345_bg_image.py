@@ -1,8 +1,8 @@
-"""R345 主页背景图片导入守卫。
+"""R345 主页背景图片导入守卫（R348 起存储迁至 IndexedDB）。
 
 公开依据：MDN CSS background-image 多层语法 / FileReader /
-HTMLCanvasElement.toDataURL / localStorage 配额；Apple HIG《Materials》、
-WCAG 2.2 SC 1.4.3（图片上叠可调遮罩保障标题对比度）。
+HTMLCanvasElement.toDataURL / IndexedDB API / Web Storage 配额；
+Apple HIG《Materials》、WCAG 2.2 SC 1.4.3（图片上叠可调遮罩保障标题对比度）。
 作用域限 #view-today[data-cp="shell"]；DOM id / 布局 / data-home-mod /
 后端零改。含负向注入测试。
 """
@@ -50,7 +50,7 @@ def test_css_scope_and_mask_overlay():
 
 def test_js_compress_validation_and_theme_overlay():
     js = _js()
-    assert "cpBgImage: '', cpBgMask: 55" in js
+    assert "cpBgImage: '', cpBgImageRef: '', cpBgMask: 55" in js
     assert "const CP_IMG_ALLOW = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];" in js
     assert "const CP_IMG_MAX_BYTES = 12 * 1024 * 1024;" in js
     assert "const CP_IMG_DATA_RE = /^data:image\\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;" in js
@@ -64,7 +64,7 @@ def test_js_compress_validation_and_theme_overlay():
     assert "apCpImgCompress(f, 960, 0.65)" in js, "配额不足须自动降采样重试"
     for handler in ("#apCpImgPick", "#apCpImgFile", "#apCpImgClear", "#apCpMask"):
         assert f"$('{handler}').addEventListener" in js, f"缺事件绑定：{handler}"
-    assert "AP.cpBgImage = ''; AP.cpBgMask = 55;" in js, "恢复默认须清图片与遮罩"
+    assert "AP.cpBgMask = 55; apCpImgClearSync();" in js, "恢复默认须清图片与遮罩"
 
 
 def test_home_dom_unchanged_from_backup():
