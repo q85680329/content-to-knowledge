@@ -3738,6 +3738,260 @@
     #view-today .td-band, #view-today .home-pipe .pipe { background: var(--r312-paper); }
   }
 
+  /* ════════════════════════════════════════════════════════════════════
+     R333（12-25，用户授权）· 主页 Crisp Pulse 风格深度重构
+     参照用户提供的 Tempo / Crisp Pulse 界面：暖灰纸底、双栏仪表、
+     顶部虚线均值折线、2×2 指标卡、立体等距柱脉搏、蓝档日历热力图、
+     想法输入框与时间线速记流。
+     公开依据：GitHub《个人资料上的贡献》（5 档色阶 + 月份轴 + 图例）、
+       Apple HIG《动态效果》（目的性 / 可取消 / 简洁反馈）与《无障碍》
+       （减弱动态效果、不以单一颜色区分、WCAG AA 对比度）。
+     纪律：仅作用于 #view-today[data-cp="shell"]；DOM id / data-home-mod /
+       HOME_MOD_KEYS / R295 裁剪不破坏；零外链字体/CDN、零 backdrop-filter、
+       语义色只给状态；所有数字来自既有只读接口，不造番茄钟数据。
+     ════════════════════════════════════════════════════════════════════ */
+  #view-today[data-cp="shell"] {
+    --cp-bg:       #F1F0ED;
+    --cp-card:     #FFFFFF;
+    --cp-well:     #F6F5F2;
+    --cp-border:   rgba(28, 25, 23, 0.075);
+    --cp-border-2: rgba(28, 25, 23, 0.14);
+    --cp-ink:      #1C1917;
+    --cp-dim:      #78716C;
+    --cp-faint:    #A8A29E;
+    --cp-blue:     #4B83F2;
+    --cp-orange:   #E8833A;
+    --cp-green:    #4E9A6B;
+    --cp-red:      #E05A47;
+    --cp-r:        14px;
+    --cp-shadow:   0 1px 2px rgba(28, 25, 23, 0.04), 0 10px 24px -18px rgba(28, 25, 23, 0.22);
+    /* R333 覆盖 R312 的 hero/quick/main/side/pipe 区域，纳入顶部折线、
+       2×2 指标卡与全宽年度脉搏 */
+    grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr);
+    grid-template-areas:
+      "top top" "kpis kpis" "quick quick" "pulse pulse" "main side" "pipe pipe";
+  }
+  #view-today[data-cp="shell"] > .cp-pulse-top { grid-area: top; }
+  #view-today[data-cp="shell"] > .cp-kpis { grid-area: kpis; }
+  #view-today[data-cp="shell"] > .cp-quick { grid-area: quick; }
+  #view-today[data-cp="shell"] > .cp-pulse-card { grid-area: pulse; }
+  #view-today[data-cp="shell"] > .home-col-main { grid-area: main; }
+  #view-today[data-cp="shell"] > .home-col-side { grid-area: side; }
+  #view-today[data-cp="shell"] > .home-pipe { grid-area: pipe; }
+  .theme-dark #view-today[data-cp="shell"] {
+    --cp-bg:       #141518;
+    --cp-card:     #1D1F24;
+    --cp-well:     #24272D;
+    --cp-border:   rgba(255, 255, 255, 0.08);
+    --cp-border-2: rgba(255, 255, 255, 0.16);
+    --cp-ink:      #EDEBE8;
+    --cp-dim:      #A8A29E;
+    --cp-faint:    #78716C;
+    --cp-shadow:   0 1px 2px rgba(0, 0, 0, 0.35), 0 10px 24px -16px rgba(0, 0, 0, 0.55);
+  }
+  #view-today[data-cp="shell"] { color: var(--cp-ink); }
+  #view-today[data-cp="shell"] .cp-card,
+  #view-today[data-cp="shell"] .home-col .card,
+  #view-today[data-cp="shell"] .td-band,
+  #view-today[data-cp="shell"] .home-pipe .pipe {
+    background: var(--cp-card); border: 1px solid var(--cp-border);
+    border-radius: var(--cp-r); box-shadow: var(--cp-shadow);
+    color: var(--cp-ink);
+  }
+  #view-today[data-cp="shell"] .cp-card { padding: 16px 20px; }
+  #view-today[data-cp="shell"] .cp-card-h {
+    display: flex; align-items: center; gap: 10px; margin-bottom: 12px;
+  }
+  #view-today[data-cp="shell"] .cp-title { font-size: 13.5px; font-weight: 650; letter-spacing: -.1px; }
+  #view-today[data-cp="shell"] .cp-sub { font-size: 11.5px; color: var(--cp-dim); }
+  #view-today[data-cp="shell"] .cp-meta { margin-left: auto; font-size: 11.5px; color: var(--cp-dim); font-variant-numeric: tabular-nums; }
+
+  /* ① 顶部折线带 */
+  #view-today[data-cp="shell"] .cp-pulse-top { position: relative; }
+  #view-today[data-cp="shell"] .cp-spark svg { display: block; width: 100%; height: 78px; overflow: visible; }
+  #view-today[data-cp="shell"] .cp-spark .cp-line { stroke-dasharray: 1600; animation: cpDraw .65s ease-out both; }
+  #view-today[data-cp="shell"] .cp-axis {
+    display: flex; justify-content: space-between; gap: 8px;
+    font-size: 11px; color: var(--cp-faint); margin-top: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  #view-today[data-cp="shell"] .cp-toggle {
+    margin-top: 10px; padding: 4px 10px; border-radius: 7px;
+    border: 1px solid var(--cp-border); background: var(--cp-well);
+    color: var(--cp-dim); font-size: 11.5px; cursor: pointer;
+    transition: background .16s ease, color .16s ease;
+  }
+  #view-today[data-cp="shell"] .cp-toggle:hover { color: var(--cp-ink); border-color: var(--cp-border-2); }
+  #view-today[data-cp="shell"] .cp-table { margin-top: 10px; max-height: 210px; overflow: auto; }
+  #view-today[data-cp="shell"] .cp-table table { width: 100%; border-collapse: collapse; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  #view-today[data-cp="shell"] .cp-table th, #view-today[data-cp="shell"] .cp-table td {
+    padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--cp-border);
+  }
+  #view-today[data-cp="shell"] .cp-table th { color: var(--cp-dim); font-weight: 600; position: sticky; top: 0; background: var(--cp-card); }
+
+  /* ② 2×2 指标卡 */
+  #view-today[data-cp="shell"] .cp-kpis {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px;
+  }
+  #view-today[data-cp="shell"] .cp-kpi {
+    min-width: 0; padding: 16px 18px;
+    background: var(--cp-card); border: 1px solid var(--cp-border);
+    border-radius: var(--cp-r); box-shadow: var(--cp-shadow);
+    transition: transform .18s ease, border-color .18s ease;
+    animation: cpRise .24s ease-out both;
+  }
+  #view-today[data-cp="shell"] .cp-kpi:nth-child(2) { animation-delay: .04s; }
+  #view-today[data-cp="shell"] .cp-kpi:nth-child(3) { animation-delay: .08s; }
+  #view-today[data-cp="shell"] .cp-kpi:nth-child(4) { animation-delay: .12s; }
+  #view-today[data-cp="shell"] .cp-kpi:hover { transform: translateY(-1px); border-color: var(--cp-border-2); }
+  #view-today[data-cp="shell"] .cp-kpi-h { display: flex; align-items: center; gap: 8px; }
+  #view-today[data-cp="shell"] .cp-kpi-k { font-size: 12px; font-weight: 600; color: var(--cp-dim); }
+  #view-today[data-cp="shell"] .cp-pill {
+    margin-left: auto; padding: 2px 8px; border-radius: 999px;
+    background: var(--cp-well); border: 1px solid var(--cp-border);
+    font-size: 10.5px; color: var(--cp-dim); font-variant-numeric: tabular-nums;
+  }
+  #view-today[data-cp="shell"] .cp-kpi-v {
+    font-size: clamp(38px, 3.4vw, 48px); font-weight: 600; line-height: 1.06;
+    letter-spacing: -2px; margin: 12px 0 4px; font-variant-numeric: tabular-nums;
+  }
+  #view-today[data-cp="shell"] .cp-kpi-blue  .cp-kpi-v { color: var(--cp-ink); }
+  #view-today[data-cp="shell"] .cp-kpi-orange .cp-kpi-v { color: var(--cp-orange); }
+  #view-today[data-cp="shell"] .cp-kpi-green .cp-kpi-v { color: var(--cp-green); }
+  #view-today[data-cp="shell"] .cp-kpi-red   .cp-kpi-v { color: var(--cp-red); }
+  #view-today[data-cp="shell"] .cp-kpi-s { font-size: 11.5px; color: var(--cp-dim); line-height: 1.5; min-height: 17px; }
+  #view-today[data-cp="shell"] .cp-kpi-vis { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+  #view-today[data-cp="shell"] .cp-kpi-chips { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+  #view-today[data-cp="shell"] .cp-kpi .platbar { gap: 8px; margin-top: 0; }
+  #view-today[data-cp="shell"] .cp-kpi .plat {
+    background: var(--cp-well); border-color: var(--cp-border); color: var(--cp-dim);
+  }
+  #view-today[data-cp="shell"] .cp-kpi .focus-chip,
+  #view-today[data-cp="shell"] .cp-kpi .focus-stat {
+    background: var(--cp-well); border: 1px solid var(--cp-border);
+    border-radius: 6px; padding: 3px 7px; color: var(--cp-dim); font-size: 10.5px;
+  }
+  #view-today[data-cp="shell"] .cp-kpi .focus-stat-v { color: var(--cp-ink); font-weight: 650; }
+  #view-today[data-cp="shell"] .cp-kpi .focus-stat-v.warn { color: var(--cp-orange); }
+  #view-today[data-cp="shell"] .cp-kpi .focus-stat-v.danger { color: var(--cp-red); }
+  #view-today[data-cp="shell"] .cp-kpi .focus-stat-v.ok { color: var(--cp-green); }
+  #view-today[data-cp="shell"] .cp-kpi .tier-bar { height: 8px; margin-top: 0; background: var(--cp-well); }
+  #view-today[data-cp="shell"] .cp-kpi .tier-legend { font-size: 10.5px; gap: 10px; flex-wrap: wrap; margin-top: 2px; }
+  #view-today[data-cp="shell"] .cp-kpi .tier-legend span { display: inline-flex; align-items: center; gap: 4px; color: var(--cp-dim); }
+  #view-today[data-cp="shell"] .cp-streak-track {
+    height: 8px; border-radius: 999px; background: var(--cp-well); overflow: hidden;
+  }
+  #view-today[data-cp="shell"] .cp-streak-fill {
+    height: 100%; border-radius: 999px; background: var(--cp-green);
+    transition: width .4s ease;
+  }
+
+  /* 命令条 */
+  #view-today[data-cp="shell"] .cp-quick { margin: 0; }
+
+  /* ③ 年度活跃脉搏（立体等距柱） */
+  #view-today[data-cp="shell"] .cp-pulse-card { animation: cpRise .28s ease-out .06s both; }
+  #view-today[data-cp="shell"] .cp-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+  #view-today[data-cp="shell"] .cp-chip {
+    padding: 5px 11px; border-radius: 999px; font-size: 11.5px; font-weight: 550;
+    border: 1px solid var(--cp-border); background: var(--cp-well);
+    color: var(--cp-dim); cursor: pointer;
+    transition: background .16s ease, color .16s ease, border-color .16s ease;
+  }
+  #view-today[data-cp="shell"] .cp-chip:hover { color: var(--cp-ink); border-color: var(--cp-border-2); }
+  #view-today[data-cp="shell"] .cp-chip.on {
+    background: var(--cp-blue); border-color: var(--cp-blue); color: #fff;
+  }
+  #view-today[data-cp="shell"] .cp-chips-spacer { flex: 1; }
+  #view-today[data-cp="shell"] .cp-chips-range { font-size: 11px; color: var(--cp-faint); font-variant-numeric: tabular-nums; }
+  #view-today[data-cp="shell"] .cp-iso { min-height: 190px; }
+  #view-today[data-cp="shell"] .cp-iso svg { display: block; width: 100%; height: auto; }
+  #view-today[data-cp="shell"] .cp-iso .cp-bar-group { transition: opacity .15s ease; cursor: default; }
+  #view-today[data-cp="shell"] .cp-iso .cp-bar-group:hover { opacity: .78; }
+  #view-today[data-cp="shell"] .cp-legend {
+    display: flex; align-items: center; justify-content: flex-end; gap: 5px;
+    font-size: 10.5px; color: var(--cp-faint); margin-top: 6px;
+  }
+  #view-today[data-cp="shell"] .cp-legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  /* 单色阶 5 档（不以单一颜色区分信息，hover/表格另有数值） */
+  #view-today[data-cp="shell"] .cp-l0 { background: #E8E6E1; }
+  #view-today[data-cp="shell"] .cp-l1 { background: #CFE0FB; }
+  #view-today[data-cp="shell"] .cp-l2 { background: #9CBEFA; }
+  #view-today[data-cp="shell"] .cp-l3 { background: #6496F4; }
+  #view-today[data-cp="shell"] .cp-l4 { background: #356EE4; }
+  .theme-dark #view-today[data-cp="shell"] .cp-l0 { background: #2E3138; }
+  #view-today[data-cp="shell"] .cp-pulse-foot {
+    margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--cp-border);
+    font-size: 11.5px; color: var(--cp-dim); font-variant-numeric: tabular-nums;
+  }
+
+  /* ④ 侧栏：想法框 / 26 周蓝热力图 / 时间线 */
+  #view-today[data-cp="shell"] .cp-idea { padding: 14px; background: var(--cp-well); border-color: var(--cp-border); }
+  #view-today[data-cp="shell"] .cp-idea textarea {
+    background: transparent; border: none; box-shadow: none; padding: 4px 4px 8px;
+    color: var(--cp-ink); font-size: 13px; line-height: 1.55;
+  }
+  #view-today[data-cp="shell"] .cp-idea textarea::placeholder { color: var(--cp-faint); }
+  #view-today[data-cp="shell"] .cp-idea-bar { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--cp-border); padding-top: 8px; }
+  #view-today[data-cp="shell"] .cp-idea-cat { background: transparent; border: none; box-shadow: none; padding: 4px; font-size: 11.5px; color: var(--cp-dim); }
+  #view-today[data-cp="shell"] .cp-idea-send {
+    width: 30px; height: 30px; flex: none; border: none; border-radius: 50%;
+    background: var(--cp-blue); color: #fff; display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; transition: filter .15s ease, transform .15s ease;
+  }
+  #view-today[data-cp="shell"] .cp-idea-send:hover { filter: brightness(.94); transform: translateY(-1px); }
+  #view-today[data-cp="shell"] .cp-idea-send svg { width: 15px; height: 15px; }
+
+  #view-today[data-cp="shell"] .cp-heat-card { padding: 14px 16px; }
+  #view-today[data-cp="shell"] .cp-heat svg { display: block; width: 100%; height: auto; }
+  #view-today[data-cp="shell"] .cp-heat rect { transition: opacity .15s ease; }
+  #view-today[data-cp="shell"] .cp-heat rect:hover { opacity: .72; }
+  #view-today[data-cp="shell"] .cp-filter { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--cp-border); }
+  #view-today[data-cp="shell"] .cp-filter .cp-chip { padding: 4px 10px; font-size: 11px; }
+  #view-today[data-cp="shell"] .cp-filter .cp-chip.on { background: var(--cp-blue); border-color: var(--cp-blue); color: #fff; }
+
+  #view-today[data-cp="shell"] .home-col .card-h { border-bottom: 1px solid var(--cp-border); }
+  #view-today[data-cp="shell"] .recent-row { border-bottom-color: var(--cp-border); }
+  #view-today[data-cp="shell"] .recent-row::before { background: var(--cp-blue); }
+  #view-today[data-cp="shell"] .cp-day-head {
+    font-size: 10.5px; font-weight: 650; color: var(--cp-faint);
+    padding: 8px 6px 4px; border-top: 1px solid var(--cp-border);
+    display: flex; justify-content: space-between;
+  }
+  #view-today[data-cp="shell"] .cp-day-head:first-child { border-top: none; padding-top: 2px; }
+
+  /* R312 章节编号保留但降为柔和石墨胶囊，不争主视觉 */
+  #view-today[data-cp="shell"] .home-sec { border-bottom-color: var(--cp-border); font-size: 12.5px; }
+  #view-today[data-cp="shell"] .home-sec::before {
+    background: var(--cp-well); color: var(--cp-dim); border: 1px solid var(--cp-border);
+    font-size: 10px; width: 24px; height: 20px; border-radius: 5px; opacity: 1;
+  }
+  #view-today[data-cp="shell"] .home-col-side .home-sec::before { background: var(--cp-well); }
+  #view-today[data-cp="shell"] .td-band { padding: 14px 16px 14px 20px; }
+  #view-today[data-cp="shell"] .home-col .card:hover,
+  #view-today[data-cp="shell"] .td-band:hover { transform: none; border-color: var(--cp-border-2); }
+
+  @keyframes cpRise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  @keyframes cpDraw { from { stroke-dashoffset: 1600; } to { stroke-dashoffset: 0; } }
+  /* Apple HIG《动态效果》：装饰性动效可取消；状态变化保留即时反馈 */
+  @media (prefers-reduced-motion: reduce) {
+    #view-today[data-cp="shell"] *, #view-today[data-cp="shell"] *::before, #view-today[data-cp="shell"] *::after {
+      animation: none !important; transition: none !important;
+    }
+  }
+  @media (max-width: 1140px) {
+    #view-today[data-cp="shell"] {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-areas: "top" "kpis" "quick" "pulse" "main" "side" "pipe";
+    }
+    #view-today[data-cp="shell"] .home-col-main, #view-today[data-cp="shell"] .home-col-side { grid-column: 1; }
+    #view-today[data-cp="shell"] .home-col-side { grid-row: auto; }
+  }
+  @media (max-width: 680px) {
+    #view-today[data-cp="shell"] .cp-kpis { grid-template-columns: minmax(0, 1fr); }
+    #view-today[data-cp="shell"] .cp-card { padding: 13px 14px; }
+  }
+
 </style>
 </head>
 <body>
@@ -3837,46 +4091,60 @@
   <div class="kpis" id="kpis"></div>
 
   <!-- 今日关注（R35）：跨页签聚合待办，点条目跳回原页签处理 -->
-  <!-- R295 主页重构：把散在页面顶部的四条横带（状态胶囊 / 操作按钮 / 平台分布 /
-       流水线环节）收进页面内部，改成「焦点区 + 命令条 + 两栏」——
-       实测 1600×1150 视口下正文原本从 y=411 才开始（整页 2392px），
-       一屏全是仪表条。现在焦点区在第一屏左上（库体量大数字 + 今日待办分带），
-       下面一行命令磁贴，再下面两栏：主栏执行、侧栏回顾。
-       所有 DOM id 保留，既有渲染逻辑与守卫不受影响。 -->
-  <section id="view-today" role="tabpanel" class="home-grid">
+  <!-- R333 主页深度重构（Crisp Pulse / Tempo 视觉语言，用户 12-25 提供图片）：
+       顶部脉动折线 → 2×2 指标卡 → 主栏「年度活跃脉搏（立体等距柱）+ 今天要处理
+       + 待你拍板」/ 侧栏「随手记 + 26 周日历热力图 + 最近入库时间线 + 流水线
+       + 账号」→ 底部全宽流水线轨道。
+       ⚠ 全部数字来自既有真实只读接口（/api/trend、/api/home、/api/review、
+       /api/quality、/api/events、/api/progress），不造番茄钟/专注时长；
+       DOM id、data-home-mod 键、R295 模块裁剪与既有守卫全部保留。 -->
+  <section id="view-today" role="tabpanel" class="home-grid" data-cp="shell">
 
-    <!-- 焦点区：一屏之内看完「库有多大」+「今天有多少事」 -->
-    <div class="home-hero">
-      <div class="hero-lib">
-        <div class="focus-label">库内条目</div>
-        <div class="focus-value" id="focusTotal2">—</div>
-        <div class="focus-sub" id="focusSub2">本机已归档的全部收藏</div>
-        <div class="focus-trend" id="focusTrend2" aria-hidden="true"></div>
-        <div class="focus-meta" id="focusMeta2"></div>
-        <!-- 平台分布从独立横带并入此处（它本来就是「库体量」的分解） -->
-        <div class="platbar" id="platbar" aria-label="按平台统计"></div>
+    <!-- ① 顶部脉动折线（借鉴 Tempo 顶部曲线：虚线均值 + 可展开表格） -->
+    <div class="cp-card cp-pulse-top">
+      <div class="cp-card-h">
+        <span class="cp-title">知识库活跃脉动</span>
+        <span class="cp-sub" id="cpAxisAvg">有记录日均</span>
+        <span class="cp-meta" id="tdUpdated">加载中…</span>
       </div>
+      <div class="cp-spark" id="focusTrend2" aria-hidden="true"></div>
+      <div class="cp-axis"><span id="cpAxisStart">—</span><span id="cpAxisMid">—</span><span>今天</span></div>
+      <button class="cp-toggle" id="cpTableBtn" aria-expanded="false" aria-controls="cpTable">以表格查看 · <span id="cpRows">—</span> 行</button>
+      <div class="cp-table" id="cpTable" hidden></div>
+    </div>
 
-      <div class="hero-todo">
-        <div class="hero-todo-label">今天要处理</div>
-        <div class="hero-todo-num" id="heroTodoNum">—</div>
-        <div class="hero-todo-sub">按处置成本分四档 · 明细见下方</div>
-        <!-- 四档处置成本分布（比例条）。⚠ 故意不带数字：
-             各档条目数在下方 tdBands 卡片里逐条写着，这里再写一遍
-             就是同一事实两处表述（禁错清单 §二）。这里只表达"构成"。 -->
-        <div class="hero-tiers" id="heroTiers"></div>
-        <!-- 三个「需要动作」的量。紧凑一行，不再做成三张卡
-             （R294 的大卡 + focusMeta2 的「待复核」chip = 同屏两处
-              同一个数，正是用户嫌「太乱」的来源之一）。 -->
-        <div class="focus-side" id="focusStats2"></div>
+    <!-- ② 2×2 指标卡：复用既有 DOM id，不重复口径 -->
+    <div class="cp-kpis">
+      <div class="cp-kpi cp-kpi-blue">
+        <div class="cp-kpi-h"><span class="cp-kpi-k">库内条目</span><span class="cp-pill" id="cpActivePill">—</span></div>
+        <div class="cp-kpi-v" id="focusTotal2">—</div>
+        <div class="cp-kpi-s" id="focusSub2">本机已归档的全部收藏</div>
+        <div class="cp-kpi-vis" id="platbar" aria-label="按平台统计"></div>
+        <div class="cp-kpi-chips" id="focusMeta2"></div>
+      </div>
+      <div class="cp-kpi cp-kpi-orange">
+        <div class="cp-kpi-h"><span class="cp-kpi-k">今天要处理</span><span class="cp-pill" id="cpTodoPill">按处置成本</span></div>
+        <div class="cp-kpi-v" id="heroTodoNum">—</div>
+        <div class="cp-kpi-s">四档构成见下方 · 明细可逐条处理</div>
+        <!-- 四档构成（不带数字）：各档条数在下方 tdBands 逐条写着 -->
+        <div class="cp-kpi-vis" id="heroTiers"></div>
+      </div>
+      <div class="cp-kpi cp-kpi-green">
+        <div class="cp-kpi-h"><span class="cp-kpi-k">当前连续</span><span class="cp-pill" id="cpStreakPill">—</span></div>
+        <div class="cp-kpi-v" id="cpStreakNum">—</div>
+        <div class="cp-kpi-s" id="cpStreakSub">连续有新增入库的天数</div>
+        <div class="cp-kpi-vis" id="cpStreakBar"></div>
+      </div>
+      <div class="cp-kpi cp-kpi-red">
+        <div class="cp-kpi-h"><span class="cp-kpi-k">最高的一天</span><span class="cp-pill" id="cpPeakPill">—</span></div>
+        <div class="cp-kpi-v" id="cpPeakNum">—</div>
+        <div class="cp-kpi-s" id="cpPeakSub">—</div>
+        <div class="cp-kpi-chips" id="focusStats2"></div>
       </div>
     </div>
 
-    <!-- 命令条：一行磁贴（借鉴 vault-dashboard「命令按钮」/ Homarr 磁贴）
-         ⚠ 磁贴**不带数字**：待复核/待归类/待重写的条数已在页签角标与
-         对应页面里出现，磁贴再写一遍就是同一事实两处表述（禁错清单 §二）。
-         磁贴只负责"跳过去"。 -->
-    <div class="home-quick">
+    <!-- 命令条：一行磁贴，只负责跳过去，不重复数字 -->
+    <div class="home-quick cp-quick">
       <div class="actions" id="actions">
         <button class="btn primary" data-act="start">
           <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg><span>启动流水线</span>
@@ -3899,12 +4167,29 @@
       <button class="qtile" data-goto="topics">主题</button>
     </div>
 
-    <!-- 主栏：执行。每个模块包一层 .home-mod（外观设置里可单独裁剪，
-         借鉴 Obsidian 实践「定期修剪死掉的模块」）。 -->
-    <div class="home-col home-col-main">
+    <!-- ③ 年度活跃脉搏（借鉴 Tempo 立体柱状图；纯 SVG 多边形、零依赖） -->
+    <div class="cp-card cp-pulse-card">
+      <div class="cp-card-h">
+        <span class="cp-title">年度活跃脉搏</span>
+        <span class="cp-meta" id="cpPulseMeta">最近 7 天 · 加载中…</span>
+      </div>
+      <div class="cp-chips" id="cpPulseChips" role="tablist" aria-label="脉搏维度">
+        <button class="cp-chip on" data-dim="new_items" role="tab" aria-selected="true">新增入库</button>
+        <button class="cp-chip" data-dim="decisions" role="tab" aria-selected="false">人工裁定</button>
+        <button class="cp-chip" data-dim="events" role="tab" aria-selected="false">事件记录</button>
+        <span class="cp-chips-spacer"></span>
+        <span class="cp-chips-range" id="cpPulseRange">近 26 周</span>
+      </div>
+      <div class="cp-iso" id="cpPulseChart"><div class="empty">加载中…</div></div>
+      <div class="cp-legend"><span>区间外</span><span>少</span><i class="cp-l0"></i><i class="cp-l1"></i><i class="cp-l2"></i><i class="cp-l3"></i><i class="cp-l4"></i><span>多</span></div>
+      <div class="cp-pulse-foot" id="cpPulseFoot">—</div>
+    </div>
+
+    <!-- 主栏：执行。每个模块包一层 .home-mod（外观设置里可单独裁剪） -->
+    <div class="home-col home-col-main cp-main">
       <div class="home-mod" data-home-mod="bands">
-        <div class="home-sec">今天要处理什么<span class="right" id="tdUpdated">加载中…</span></div>
-        <div class="home-hint">按处置成本排序：红＝必须人看、黄＝扫一眼、绿＝可批量处理；无底色＝机器能跑但未验收（未抽检≠没问题）。点「去处理」跳过去。</div>
+        <div class="home-sec">今天要处理什么<span class="right" id="cpBandMeta">按处置成本排序</span></div>
+        <div class="home-hint">红＝必须人看、黄＝扫一眼、绿＝可批量处理；无底色＝机器能跑但未验收（未抽检≠没问题）。点「去处理」跳过去。</div>
         <div id="tdBands" class="td-grid"><div class="empty">加载中…</div></div>
       </div>
 
@@ -3912,22 +4197,38 @@
         <div class="home-sec">待你拍板</div>
         <div class="card" id="pdEntryBox"><div class="empty">待拍板清单加载中…</div></div>
       </div>
+    </div>
 
+    <!-- 侧栏：捕获与回顾（对齐参考图右上想法框 + 日历热力图 + 时间线） -->
+    <div class="home-col home-col-side cp-side">
       <div class="home-mod" data-home-mod="note">
-        <div class="home-sec">随手记</div>
-        <div class="card" id="qnCard">
-          <div class="card-h"><h2>写一句，直接入库</h2><span class="right" id="qnMsg"></span></div>
-          <textarea id="qnText" class="input" rows="3" placeholder="粘贴或写下一句话、一段灵感…（至少 4 个字）" style="width:100%;resize:vertical"></textarea>
-          <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center">
-            <input id="qnBucket" class="input" placeholder="分类（可选，默认「随手记」）" style="flex:1;min-width:150px">
-            <button class="btn primary" id="qnSubmit">存入知识库</button>
+        <div class="home-sec">随手记<span class="right" id="qnMsg"></span></div>
+        <div class="card cp-idea" id="qnCard">
+          <textarea id="qnText" class="input" rows="3" placeholder="现在的想法是…粘贴或写下一句话、一段灵感（至少 4 个字）" style="width:100%;resize:vertical"></textarea>
+          <div class="cp-idea-bar">
+            <input id="qnBucket" class="input cp-idea-cat" placeholder="# 分类（可选，默认「随手记」）" style="flex:1;min-width:120px">
+            <button class="cp-idea-send" id="qnSubmit" title="存入知识库" aria-label="存入知识库">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+            </button>
           </div>
         </div>
       </div>
-    </div>
 
-    <!-- 侧栏：回顾。同样按模块包裹。 -->
-    <div class="home-col home-col-side">
+      <!-- 26 周蓝 5 档热力图 + 筛选条（复用 /api/trend?days=182） -->
+      <div class="cp-card cp-heat-card">
+        <div class="cp-card-h">
+          <span class="cp-title">入库日历</span>
+          <span class="cp-meta" id="cpHeatMeta">—</span>
+        </div>
+        <div class="cp-heat" id="cpHeat"><div class="empty">加载中…</div></div>
+        <div class="cp-filter" id="cpQuickFilter">
+          <button class="cp-chip on" data-goto="today">全部</button>
+          <button class="cp-chip" data-goto="review">待复核</button>
+          <button class="cp-chip" data-goto="unclassified">待归类</button>
+          <button class="cp-chip" data-goto="search">搜索</button>
+        </div>
+      </div>
+
       <div class="home-mod" data-home-mod="recent">
         <div class="home-sec">最近入库<span class="right" id="recentMeta">—</span></div>
         <div class="card" id="recentCard">
@@ -3951,8 +4252,6 @@
             <h2>登录状态</h2>
             <span class="right" id="acUpdated">加载中…</span>
           </div>
-          <!-- R294：扫码按钮原本挤在标题右侧同一行，中列宽度下标题被压成
-               「登录/状态」两行。改为独立一行按钮组，标题保持完整一行。 -->
           <div class="ac-ops">
             <button class="btn small primary" id="acLoginBili">扫码登录 B站</button>
             <button class="btn small" id="acLoginDouyin">扫码登录抖音</button>
@@ -3964,7 +4263,7 @@
       </div>
     </div>
 
-    <!-- 流水线环节轨道：横跨两栏（它是一条横向流程图，需要宽度） -->
+    <!-- 流水线环节轨道：横跨两栏 -->
     <div class="home-pipe">
       <div class="home-sec" id="pipeTitle">流水线环节（数字＝该环节待办条数）</div>
       <div class="pipe" id="pipe"></div>
@@ -4689,53 +4988,221 @@ function moreNavInit() {
   };
 }
 
-/* ── R293 焦点区 · 入库趋势迷你图 ───────────────────────────────────────
-   参考图里主卡带一条上升曲线，是「高级感」的重要来源。本项目的对应物
-   是 ledger 每日新增入库条数——真实反映知识库增长。
-   纯 SVG 手绘，不引图表库（单文件零依赖是本项目硬约束）。 */
+/* ── R333 主页统一数据源 · /api/trend?days=182 ─────────────────────────
+   顶部折线、2×2 指标卡、年度立体脉搏、26 周日历共用一次只读请求。
+   口径与 R325 体检页一致：trend_page() 的 new_items / decisions / events，
+   按 UTC 自然日；不新增接口、不写库。 */
+let _cpTrendPromise = null;
+function getTrend182() {
+  if (!_cpTrendPromise) {
+    _cpTrendPromise = getJSON('/api/trend?days=182', 15000)
+      .catch(e => { _cpTrendPromise = null; throw e; });
+  }
+  return _cpTrendPromise;
+}
+function cpSetText(sel, val) {
+  const el = $(sel);
+  if (el) el.textContent = String(val);
+}
+function cpTrendStats(rows) {
+  const vals = rows.map(r => Number(r.new_items) || 0);
+  const active = vals.filter(v => v > 0);
+  const sum = vals.reduce((a, b) => a + b, 0);
+  const avg = active.length ? sum / active.length : 0;   // 有记录日均
+  let best = 0, run = 0, streak = 0;
+  for (const v of vals) { if (v > 0) { run++; best = Math.max(best, run); } else run = 0; }
+  for (let i = vals.length - 1; i >= 0; i--) { if (vals[i] > 0) streak++; else break; }
+  let peak = 0, peakDay = '';
+  vals.forEach((v, i) => { if (v > peak) { peak = v; peakDay = rows[i].day; } });
+  return { vals, activeDays: active.length, sum, avg, streak, best, peak, peakDay };
+}
+
+/* 顶部脉动折线（借鉴 Tempo：虚线均值 + 「以表格查看」折叠） */
 async function loadFocusTrend() {
   const box = $('#focusTrend2') || $('#focusTrend');
   if (!box) return;
   try {
-    const j = await getJSON('/api/events', 10000);
-    const rows = (j.rows || [])
-      .filter(r => typeof r.promoted_count === 'number')
-      .slice(0, 14)
-      .reverse();                       // events 是倒序返回的，画图要正序
+    const j = await getTrend182();
+    const rows = j.rows || [];
     if (rows.length < 3) { box.innerHTML = ''; return; }
-
-    const W = 260, H = 46, PAD = 3;
-    const vals = rows.map(r => r.promoted_count);
-    const max = Math.max(...vals, 1);
-    const min = Math.min(...vals, 0);
-    const span = Math.max(1, max - min);
-    const stepX = (W - PAD * 2) / Math.max(1, rows.length - 1);
-    const pts = vals.map((v, i) => [
-      PAD + i * stepX,
-      H - PAD - ((v - min) / span) * (H - PAD * 2),
-    ]);
+    const st = cpTrendStats(rows);
+    const W = 860, H = 78, PAD = 6;
+    const max = Math.max(...st.vals, st.avg * 1.25, 1);
+    const x = i => PAD + i * (W - PAD * 2) / (rows.length - 1);
+    const y = v => H - PAD - (v / max) * (H - PAD * 2);
+    const pts = st.vals.map((v, i) => [x(i), y(v)]);
     const line = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
     const area = line + ` L${pts[pts.length - 1][0].toFixed(1)} ${H - PAD} L${PAD} ${H - PAD} Z`;
-    const last = pts[pts.length - 1];
-    const gid = 'fg' + Math.abs(Date.now() % 100000);
+    const ay = y(st.avg);
+    const gid = 'cpfg' + Math.abs(Date.now() % 100000);
 
     box.innerHTML = `
-      <svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" preserveAspectRatio="none" role="img"
-           aria-label="近 ${rows.length} 天新增入库趋势">
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img"
+           aria-label="近 ${rows.length} 天每日新增入库趋势，有记录日均 ${st.avg.toFixed(1)} 条">
         <defs>
           <linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.26"/>
-            <stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/>
+            <stop offset="0%" stop-color="var(--cp-blue)" stop-opacity="0.22"/>
+            <stop offset="100%" stop-color="var(--cp-blue)" stop-opacity="0"/>
           </linearGradient>
         </defs>
+        <line x1="${PAD}" y1="${ay.toFixed(1)}" x2="${W - PAD}" y2="${ay.toFixed(1)}"
+              stroke="var(--cp-faint)" stroke-width="1" stroke-dasharray="4 4"/>
         <path d="${area}" fill="url(#${gid})"/>
-        <path d="${line}" fill="none" stroke="var(--accent)" stroke-width="1.8"
-              stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
-        <circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.6" fill="var(--accent)"/>
-      </svg>
-      <div class="focus-trend-cap">近 ${rows.length} 天每日新增入库（末日 ${vals[vals.length - 1]} 条）</div>`;
+        <path class="cp-line" d="${line}" fill="none" stroke="var(--cp-blue)" stroke-width="1.8"
+              stroke-linecap="round" stroke-linejoin="round" pathLength="1600" vector-effect="non-scaling-stroke"/>
+        <circle cx="${pts[pts.length - 1][0].toFixed(1)}" cy="${pts[pts.length - 1][1].toFixed(1)}"
+                r="3" fill="var(--cp-blue)"/>
+      </svg>`;
+    cpSetText('#cpAxisAvg', `均 ${st.avg.toFixed(1)}`);
+    cpSetText('#cpAxisStart', rows[0].day.slice(5));
+    cpSetText('#cpAxisMid', '有记录日均');
+    cpSetText('#cpRows', rows.length);
+    const tbl = $('#cpTable');
+    if (tbl) {
+      tbl.innerHTML = '<table><thead><tr><th>日期</th><th>新增入库</th><th>人工裁定</th><th>事件记录</th></tr></thead><tbody>' +
+        rows.slice().reverse().map(r =>
+          `<tr><td>${esc(r.day)}</td><td>${r.new_items}</td><td>${r.decisions}</td><td>${r.events}</td></tr>`).join('') +
+        '</tbody></table>';
+    }
+    const btn = $('#cpTableBtn');
+    if (btn && !btn.dataset.cpBound) {
+      btn.dataset.cpBound = '1';
+      btn.addEventListener('click', () => {
+        const t = $('#cpTable'); if (!t) return;
+        t.hidden = !t.hidden;
+        btn.setAttribute('aria-expanded', String(!t.hidden));
+      });
+    }
+    loadCpKpis(rows, st);
   } catch (e) {
     box.innerHTML = '';               // 失败静默：趋势图不该报错打扰
+  }
+}
+
+/* 2×2 指标卡补数：活跃天数 / 连续天数 / 单日峰值，全部来自同一 rows */
+function loadCpKpis(rows, st) {
+  cpSetText('#cpActivePill', `${st.activeDays} / ${rows.length} 天`);
+  cpSetText('#cpStreakNum', `${st.streak} 天`);
+  cpSetText('#cpStreakPill', `最长 ${st.best} 天`);
+  cpSetText('#cpStreakSub', st.streak ? '连续有新增入库的天数' : '今天尚无新增入库');
+  const bar = $('#cpStreakBar');
+  if (bar) {
+    const pct = st.best ? Math.min(100, st.streak / st.best * 100).toFixed(1) : '0';
+    bar.innerHTML = `<div class="cp-streak-track" role="img" aria-label="当前连续 ${st.streak} 天，窗口内最长 ${st.best} 天"><div class="cp-streak-fill" style="width:${pct}%"></div></div>`;
+  }
+  cpSetText('#cpPeakNum', st.peak);
+  cpSetText('#cpPeakPill', st.peakDay ? st.peakDay.slice(5) : '—');
+  cpSetText('#cpPeakSub', st.peakDay ? `${st.peakDay} · 单日新增最多` : '—');
+}
+
+/* 年度活跃脉搏：26 周 × 7 天的等距立体柱阵（纯 SVG 多边形，零依赖） */
+let _cpPulseDim = 'new_items';
+const CP_DIM_LABEL = { new_items: '新增条目', decisions: '人工裁定', events: '事件记录' };
+const CP_LEVELS = ['#E8E6E1', '#CFE0FB', '#9CBEFA', '#6496F4', '#356EE4'];
+function cpLevel(v, max) {
+  if (!v) return 0;
+  const r = v / Math.max(max, 1);
+  return r > .7 ? 4 : r > .42 ? 3 : r > .18 ? 2 : 1;
+}
+async function loadCpPulse(dim) {
+  const box = $('#cpPulseChart'); if (!box) return;
+  if (dim) _cpPulseDim = dim;
+  try {
+    const j = await getTrend182();
+    const rows = j.rows || [];
+    const vals = rows.map(r => Number(r[_cpPulseDim]) || 0);
+    const max = Math.max(...vals, 1);
+    const last7 = vals.slice(-7).reduce((a, b) => a + b, 0);
+    cpSetText('#cpPulseMeta', `最近 7 天 · ${CP_DIM_LABEL[_cpPulseDim]} ${last7}`);
+    cpSetText('#cpPulseRange', `近 ${Math.ceil(rows.length / 7)} 周`);
+
+    const OX = 74, OY = 28, DX = 15, DY = 4.2, BW = 11, BD = 5.5, MAXH = 62;
+    const parts = [];
+    const monthSeen = new Set();
+    rows.forEach((r, i) => {
+      const col = Math.floor(i / 7), row = i % 7;
+      const v = vals[i];
+      const h = v ? 4 + (v / max) * MAXH : 1.5;
+      const bx = OX + (col - row) * DX;
+      const by = OY + (col + row) * DY;
+      const c = CP_LEVELS[cpLevel(v, max)];
+      const top = `${bx},${by - h} ${bx + BW / 2},${by - h - BD / 2} ${bx + BW},${by - h} ${bx + BW / 2},${by - h + BD / 2}`;
+      const left = `${bx},${by - h} ${bx + BW / 2},${by - h + BD / 2} ${bx + BW / 2},${by + BD / 2} ${bx},${by}`;
+      const right = `${bx + BW / 2},${by - h + BD / 2} ${bx + BW},${by - h} ${bx + BW},${by} ${bx + BW / 2},${by + BD / 2}`;
+      parts.push(`<g class="cp-bar-group"><title>${esc(r.day)} · ${CP_DIM_LABEL[_cpPulseDim]} ${v}</title>` +
+        `<polygon points="${left}" fill="${c}" opacity=".74"/>` +
+        `<polygon points="${right}" fill="${c}" opacity=".9"/>` +
+        `<polygon points="${top}" fill="${c}"/></g>`);
+      // 每月首周标月份，沿左前沿排列
+      if (row === 3 && !monthSeen.has(r.day.slice(0, 7))) {
+        monthSeen.add(r.day.slice(0, 7));
+        parts.push(`<text x="${(bx - 16).toFixed(1)}" y="${(by + 18).toFixed(1)}" font-size="10" fill="var(--cp-faint)" text-anchor="end">${Number(r.day.slice(5, 7))}月</text>`);
+      }
+    });
+    box.innerHTML = `<svg viewBox="0 0 620 205" role="img" aria-label="近 26 周每日${CP_DIM_LABEL[_cpPulseDim]}立体柱图">${parts.join('')}</svg>`;
+    const last = rows[rows.length - 1];
+    if (last) {
+      cpSetText('#cpPulseFoot',
+        `${last.day} · 新增 ${last.new_items} 条 · 裁定 ${last.decisions} 次 · 事件 ${last.events} 次`);
+    }
+  } catch (e) {
+    box.innerHTML = '<div class="empty">脉搏数据暂不可用</div>';
+  }
+}
+
+/* 26 周蓝 5 档日历热力图（同源 /api/trend?days=182，借鉴 GitHub 贡献日历） */
+async function loadCpHeat() {
+  const box = $('#cpHeat'); if (!box) return;
+  try {
+    const j = await getTrend182();
+    const rows = j.rows || [];
+    const vals = rows.map(r => Number(r.new_items) || 0);
+    const max = Math.max(...vals, 1);
+    const CELL = 11, GAP = 3, LEF = 20, TOP = 16;
+    const parts = [];
+    const monthSeen = new Set();
+    rows.forEach((r, i) => {
+      const col = Math.floor(i / 7), row = i % 7;
+      const v = vals[i], c = CP_LEVELS[cpLevel(v, max)];
+      const x = LEF + col * (CELL + GAP), y = TOP + row * (CELL + GAP);
+      parts.push(`<rect x="${x}" y="${y}" width="${CELL}" height="${CELL}" rx="2.2" fill="${c}"><title>${esc(r.day)} · 新增 ${v} 条</title></rect>`);
+      if (row === 0 && !monthSeen.has(r.day.slice(0, 7))) {
+        monthSeen.add(r.day.slice(0, 7));
+        parts.push(`<text x="${x}" y="10" font-size="9.5" fill="var(--cp-faint)">${Number(r.day.slice(5, 7))}月</text>`);
+      }
+    });
+    const W = LEF + Math.ceil(rows.length / 7) * (CELL + GAP) + 4;
+    const H = TOP + 7 * (CELL + GAP) + 4;
+    box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="近 26 周每日新增入库热力图">${parts.join('')}</svg>`;
+    cpSetText('#cpHeatMeta', `近 26 周 · 活跃 ${vals.filter(v => v > 0).length} 天`);
+  } catch (e) {
+    box.innerHTML = '<div class="empty">日历数据暂不可用</div>';
+  }
+}
+
+/* R333：脉搏维度切换 + 侧栏筛选条（真实跳转，不造假筛选） */
+function cpBindHome() {
+  const chips = $('#cpPulseChips');
+  if (chips && !chips.dataset.cpBound) {
+    chips.dataset.cpBound = '1';
+    chips.addEventListener('click', e => {
+      const b = e.target.closest('[data-dim]');
+      if (!b) return;
+      chips.querySelectorAll('[data-dim]').forEach(x => {
+        const on = x === b;
+        x.classList.toggle('on', on);
+        x.setAttribute('aria-selected', String(on));
+      });
+      loadCpPulse(b.dataset.dim);
+    });
+  }
+  const flt = $('#cpQuickFilter');
+  if (flt && !flt.dataset.cpBound) {
+    flt.dataset.cpBound = '1';
+    flt.addEventListener('click', e => {
+      const b = e.target.closest('[data-goto]');
+      if (b && typeof switchTab === 'function') switchTab(b.dataset.goto);
+    });
   }
 }
 
@@ -5510,27 +5977,39 @@ async function loadHome() {
       box.innerHTML = '<div class="empty">还没有新入库的条目</div>';
       return;
     }
+    // R333：按首次入库日期分组（借鉴参考图右侧按日期排列的时间线）
+    const groups = new Map();
+    rows.forEach(r => {
+      const day = (r.first_seen || '').slice(0, 10) || '未知日期';
+      if (!groups.has(day)) groups.set(day, []);
+      groups.get(day).push(r);
+    });
     const dot = { douyin: 'douyin', bilibili: 'bilibili', wechatfav: 'wechatfav' };
-    box.innerHTML = rows.map(r => {
-      const open = r.vault_path
-        ? `obsidian://open?vault=${encodeURIComponent(j.vault_name || '')}`
-          + `&file=${encodeURIComponent(r.vault_path)}`
-        : '';
-      const title = esc(r.title || '(无标题)');
-      const main = r.source_url
-        ? `<a class="recent-t" href="${esc(r.source_url)}" target="_blank" rel="noopener">${title}</a>`
-        : `<span class="recent-t">${title}</span>`;
-      return `<div class="recent-row">
-        <span class="pdot2 ${esc(dot[r.platform] || '')}"></span>
-        ${main}
-        <span class="recent-when">${esc(relTime(r.first_seen))}</span>
-        <span class="recent-meta">
-          <span class="recent-sum">${esc((r.value || r.summary || '').slice(0, 60))}</span>
-          ${r.domain ? `<span class="recent-tag">${esc(r.domain)}</span>` : ''}
-          ${open ? `<a class="recent-open" href="${esc(open)}">Obsidian ↗</a>` : ''}
-        </span>
-      </div>`;
-    }).join('');
+    const parts = [];
+    groups.forEach((list, day) => {
+      parts.push(`<div class="cp-day-head"><span>${esc(day)}</span><span>${list.length} 条</span></div>`);
+      list.forEach(r => {
+        const open = r.vault_path
+          ? `obsidian://open?vault=${encodeURIComponent(j.vault_name || '')}`
+            + `&file=${encodeURIComponent(r.vault_path)}`
+          : '';
+        const title = esc(r.title || '(无标题)');
+        const main = r.source_url
+          ? `<a class="recent-t" href="${esc(r.source_url)}" target="_blank" rel="noopener">${title}</a>`
+          : `<span class="recent-t">${title}</span>`;
+        parts.push(`<div class="recent-row">
+          <span class="pdot2 ${esc(dot[r.platform] || '')}"></span>
+          ${main}
+          <span class="recent-when">${esc(relTime(r.first_seen))}</span>
+          <span class="recent-meta">
+            <span class="recent-sum">${esc((r.value || r.summary || '').slice(0, 60))}</span>
+            ${r.domain ? `<span class="recent-tag">${esc(r.domain)}</span>` : ''}
+            ${open ? `<a class="recent-open" href="${esc(open)}">Obsidian ↗</a>` : ''}
+          </span>
+        </div>`);
+      });
+    });
+    box.innerHTML = parts.join('');
   } catch (e) {
     box.innerHTML = '<div class="empty">最近入库读取失败</div>';
   }
@@ -7899,6 +8378,10 @@ if (bootTab && bootTab !== 'today') loadToday();
 // 无 hash 落地时 switchTab 不执行（上面 else 分支只调 loadToday），
 // 主页的「最近入库」会一直空着。
 loadHome();
+// R333：主页 Crisp Pulse 皮肤——脉搏维度/筛选绑定 + 立体脉搏与日历热力图
+cpBindHome();
+loadCpPulse();
+loadCpHeat();
 
 /* ── R271：待拍板清单加载 + 会话内首次自动弹窗 ──────────────────────
    自动弹只在「本次会话第一次加载」且「存在未决项」时发生；点过

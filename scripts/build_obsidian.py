@@ -1499,24 +1499,27 @@ def write_bases(folder_stats: Counter,
     # 2026-12-13：「全部收藏」原过滤只认抖音，B站 接入后名不副实。
     # 2026-12-15 R210：平台视图迁移到 platform 字段口径（tag 兜底并存，
     # 旧笔记 frontmatter 尚无 platform 字段时仍能被 tag 命中——迁移期不空窗）。
-    filters = ('filters:\n  or:\n'
-               '    - \'platform == "douyin"\'\n'
-               '    - \'platform == "bilibili"\'\n'
-               '    - \'platform == "wechatfav"\'\n'
-               '    - \'file.hasTag("收藏/抖音")\'\n'
-               '    - \'file.hasTag("收藏/B站")\'\n'
-               '    - \'file.hasTag("收藏/微信")\'\n')
-    douyin_filter = ('filters:\n  or:\n'
-                     '    - \'platform == "douyin"\'\n'
-                     '    - \'file.hasTag("收藏/抖音")\'\n')
-    bili_filter = ('filters:\n  or:\n'
-                   '    - \'platform == "bilibili"\'\n'
-                   '    - \'file.hasTag("收藏/B站")\'\n')
-    wx_filter = ('filters:\n  or:\n'
-                 '    - \'platform == "wechatfav"\'\n'
-                 '    - \'file.hasTag("收藏/微信")\'\n')
-    gone_filter = 'filters:\n  and:\n    - \'status == "已离库"\'\n'
-    wps_filter = 'filters:\n  and:\n    - \'platform == "wps"\'\n'
+    # R328：Bases 默认扫描全库所有文件（含附件/非 md），笔记属性仅对 Markdown 有效；
+    # 顶层统一钉死 file.ext == "md"，避免「无法解析数据文件」提示。
+    md_only = '  and:\n    - \'file.ext == "md"\'\n'
+    filters = ('filters:\n' + md_only + '    - or:\n'
+               '        - \'platform == "douyin"\'\n'
+               '        - \'platform == "bilibili"\'\n'
+               '        - \'platform == "wechatfav"\'\n'
+               '        - \'file.hasTag("收藏/抖音")\'\n'
+               '        - \'file.hasTag("收藏/B站")\'\n'
+               '        - \'file.hasTag("收藏/微信")\'\n')
+    douyin_filter = ('filters:\n' + md_only + '    - or:\n'
+                     '        - \'platform == "douyin"\'\n'
+                     '        - \'file.hasTag("收藏/抖音")\'\n')
+    bili_filter = ('filters:\n' + md_only + '    - or:\n'
+                   '        - \'platform == "bilibili"\'\n'
+                   '        - \'file.hasTag("收藏/B站")\'\n')
+    wx_filter = ('filters:\n' + md_only + '    - or:\n'
+                 '        - \'platform == "wechatfav"\'\n'
+                 '        - \'file.hasTag("收藏/微信")\'\n')
+    gone_filter = 'filters:\n  and:\n    - \'file.ext == "md"\'\n    - \'status == "已离库"\'\n'
+    wps_filter = 'filters:\n  and:\n    - \'file.ext == "md"\'\n    - \'platform == "wps"\'\n'
 
     def _order_desc(primary: str, *rest: str) -> str:
         """R309：Bases 主排序 DESC（最新在前），其余字段 ASC。"""
@@ -1631,6 +1634,7 @@ def write_bases(folder_stats: Counter,
         encoding="utf-8")
     (NAV / "壁纸与头像.base").write_text(
         "filters:\n  and:\n"
+        "    - 'file.ext == \"md\"'\n"
         "    - or:\n"
         "        - file.inFolder(\"99-附件/手机壁纸\")\n"
         "        - file.inFolder(\"99-附件/头像\")\n"
@@ -1654,6 +1658,7 @@ def write_bases(folder_stats: Counter,
     # 避免把 59 张展示图塞进壁纸墙；与壁纸与头像.base 同构（Obsidian 官方 Bases cards）。
     (NAV / "展示图集.base").write_text(
         "filters:\n  and:\n"
+        "    - 'file.ext == \"md\"'\n"
         "    - file.inFolder(\"99-附件/展示图集\")\n"
         "    - 'type == \"asset\"'\n"
         "properties:\n"
@@ -1682,9 +1687,14 @@ def write_bases(folder_stats: Counter,
     synths = sorted(p.stem for p in synth_dir.glob("*.md")) if synth_dir.is_dir() else []
     synth_line = ("- 决策速查（综合页）：" + " · ".join(f"[[{s}|{s}]]" for s in synths) + "\n"
                   if synths else "")
-    (NAV / "首页.md").write_text(
-        "# 收藏知识库\n\n> [!tip] 从哪开始\n"
-        f"生成于 {datetime.now():%Y-%m-%d %H:%M}　共 {sum(folder_stats.values())} 条\n\n"
+    # R330（V3）：首页收敛为「4 个常用入口 + 折叠的全部视图」，不删任一 Base，
+    # 与 Obsidian Bases 多视图机制（help.obsidian.md/bases/views）一致；
+    # 全部既有入口与嵌入原样保留在折叠区，Q294/Q304/Q305 守卫不受影响。
+    def _fold(body: str) -> str:
+        return "\n".join("> " + ln if ln.strip() else ">"
+                         for ln in body.rstrip("\n").splitlines()) + "\n"
+
+    entry_body = (
         "- [[全部收藏.base|全部收藏]] · [[待复核.base|待复核]] · "
         "[[弃权待判断.base|弃权待判断]] · [[离库存档.base|离库存档]]\n"
         "- 按平台：[[抖音收藏.base|抖音]] · [[B站收藏.base|B站]] · [[微信收藏.base|微信]]\n"
@@ -1697,14 +1707,23 @@ def write_bases(folder_stats: Counter,
         "- 聚合分析：[[工具对比矩阵]]（跨条目工具用途与代表条目）\n"
         + synth_line +
         "- 规则与口径速查：[[收录标准]] · [[领域定义]] · [[命名与编号]] · [[排版规范]] · [[索引与日志协议]] · [[最新体检报告]]（99-规则/，定时体检）\n"
-        "- 每条笔记顶部的「我的笔记」区不会被程序覆盖，放心手写。\n\n"
+        "- 每条笔记顶部的「我的笔记」区不会被程序覆盖，放心手写。\n"
+    )
+    (NAV / "首页.md").write_text(
+        "# 收藏知识库\n\n> [!tip] 从哪开始\n"
+        f"生成于 {datetime.now():%Y-%m-%d %H:%M}　共 {sum(folder_stats.values())} 条\n\n"
+        "- 四个常用入口：[[全部收藏.base|全部收藏]] · [[待复核.base|待复核]] · "
+        "[[最近新增.base|最近新增]] · [[工作资料.base|工作资料]]\n\n"
+        "> [!note]- 全部视图与专题入口（点击展开）\n"
+        + _fold(entry_body) + "\n"
         "## 动态视图\n"
         "![[待复核.base]]\n\n"
         "![[最近新增.base]]\n\n"
         "![[壁纸与头像.base]]\n\n"
         "![[我的随笔.base]]\n\n"
         "## 领域地图（MOC）\n" + moc_links + "\n\n"
-        "## 领域\n" + (domains or "- （暂无）") + "\n\n"
+        "> [!note]- 领域分布（按条数，点击展开）\n"
+        + _fold(domains or "- （暂无）") + "\n"
         "## 使用约定\n"
         "- 文件夹只做粗分类（领域）；主题靠标签，关联靠 `[[双链]]`。\n"
         "- 摘要由模型生成，有出入以「口播原文」为准。\n"
@@ -1748,10 +1767,16 @@ def write_obsidian_config() -> None:
 
 
 def _enhance_tool_index_vault(text: str, concept_map: dict[str, str]) -> str:
-    """A1：vault 版工具清单给命中概念页的工具名加双链，并清掉空括号桶。
+    """A1 / R329：vault 版工具清单给命中概念页的工具名加双链，并清掉空括号桶。
 
+    R329：清单定位为「提及频次统计表」，不是概念入口；补一行定位说明，
+    不批量造概念页、不删已有有效双链。
     只改渲染到 vault 的副本；ima-export 原件保持纯文本（ima 不渲染 [[...]]）。
     """
+    POSITION_NOTE = (
+        "> 定位：本表是提及频次统计，不是概念入口；双链仅指向已存在的概念页，"
+        "其余工具按名称检索即可。"
+    )
     out = []
     for line in text.splitlines():
         if line.startswith("| ") and line.count("|") >= 5 and not line.startswith("| 工具 |") and not line.startswith("|---"):
@@ -1772,6 +1797,10 @@ def _enhance_tool_index_vault(text: str, concept_map: dict[str, str]) -> str:
                 cells[4] = f" {cell} "
             line = "|".join(cells)
         out.append(line)
+    if not any("定位：本表是提及频次统计" in ln for ln in out):
+        idx = next((i for i, ln in enumerate(out) if ln.startswith("> 生成于")),
+                   1 if out else 0)
+        out.insert(idx + 1, POSITION_NOTE)
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
 
